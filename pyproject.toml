@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loco-mujoco"
+version = "1.1.0"
+description = "Sensor-based AMP and DeepMimic training for the local LYT tendon robot"
+requires-python = ">=3.10"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Firas Al-Hafez"}]
+dependencies = [
+    "numpy>2.0",
+    "scipy>=1.14.0",
+    "mujoco>=3.5.0",
+    "mujoco-mjx>=3.5.0",
+    "jax",
+    "flax",
+    "optax",
+    "distrax",
+    "omegaconf",
+    "metrx",
+    "opencv-python",
+    "tqdm",
+    "wandb",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+warp = ["mujoco-warp>=3.5.0"]
+
+[project.scripts]
+lytrobot-train = "loco_mujoco.lytrobot.train:main"
+lytrobot-evaluate = "loco_mujoco.lytrobot.evaluate:main"
+lytrobot-export = "loco_mujoco.lytrobot.deploy:main"
+lytrobot-prepare-terrains = "loco_mujoco.lytrobot.prepare_terrains:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["loco_mujoco*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

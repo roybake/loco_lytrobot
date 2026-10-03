@@ -1,0 +1,8 @@
+<mujoco model="slope_down">
+  <asset>
+    <hfield name="slope_down" file="slope_down.bin" size="7.5 1.5 0.472969058696 0.1" />
+  </asset>
+  <worldbody>
+    <geom name="slope_down" type="hfield" hfield="slope_down" pos="1.5 0 0" condim="3" friction="1 0.01 0.001" group="2" />
+  </worldbody>
+</mujoco>

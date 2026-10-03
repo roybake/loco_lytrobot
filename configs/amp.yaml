@@ -1,0 +1,12 @@
+algorithm: amp
+environment:
+  task: amp
+  reference:
+    path: robot/reference_data/walk1_mjcf.npz
+  terrain:
+    types: [flat, slope_up, slope_down, rough]
+    smooth_ground_interfaces: true
+    files:
+      rough: robot/terrains/rough.xml
+      slope_up: robot/terrains/slope_up.xml
+      slope_down: robot/terrains/slope_down.xml

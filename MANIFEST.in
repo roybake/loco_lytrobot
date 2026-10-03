@@ -1,0 +1,6 @@
+include LICENSE README.md
+graft configs
+graft scripts
+graft robot
+prune tests
+global-exclude __pycache__ *.py[cod]

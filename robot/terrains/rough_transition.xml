@@ -1,0 +1,8 @@
+<mujoco model="rough_transition">
+  <asset>
+    <hfield name="rough_transition" file="rough_transition.bin" size="25 25 0.3 0.1" />
+  </asset>
+  <worldbody>
+    <geom name="rough_transition" type="hfield" hfield="rough_transition" pos="0 0 0" condim="3" friction="1 0.01 0.001" group="2" />
+  </worldbody>
+</mujoco>

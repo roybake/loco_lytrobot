@@ -1,0 +1,27 @@
+# Native PPO + pose/velocity/end-effector/root tracking (DeepMimic).
+# A single non-looping reference covers ascent, platform and descent at the
+# world positions in robot/terrains/stairs.xml.
+algorithm: deepmimic
+environment:
+  task: deepmimic
+  reference:
+    path: robot/reference_data/multimotion/stairs_supported.npz
+  horizon: 2400
+  rsi_probability: 0.9
+  reward:
+    pose_scale: 10.0
+    velocity_scale: 0.1
+    foot_scale: 40.0
+    route_scale: 12.0
+    action_rate_weight: 0.02
+  randomization:
+    mass_range: [0.95, 1.05]
+    friction_range: [0.85, 1.15]
+    damping_range: [0.95, 1.05]
+    strength_range: [0.95, 1.05]
+    push_force: 10.0
+experiment:
+  gamma: 0.999
+  gae_lambda: 0.97
+  ent_coef: 0.0005
+  total_timesteps: 100000000
