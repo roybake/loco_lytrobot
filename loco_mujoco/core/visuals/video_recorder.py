@@ -1,8 +1,8 @@
-import os
-import subprocess
 import cv2
 import datetime
 from pathlib import Path
+
+from .mp4 import MP4Writer
 
 
 class VideoRecorder(object):
@@ -19,7 +19,7 @@ class VideoRecorder(object):
             tag: Name of the directory at path in which the video will be stored. If None, a timestamp will be created.
             video_name: Name of the video without extension. Default is "recording".
             fps: Frame rate of the video.
-            compress: Whether to compress the video after recording.
+            compress: Use smaller H.264 files; False uses higher quality H.264.
         """
 
         if tag is None:
@@ -49,7 +49,7 @@ class VideoRecorder(object):
             height, width = frame.shape[:2]
             self._create_video_writer(height, width)
 
-        self._video_writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        self._video_writer.write(frame)
 
     def _create_video_writer(self, height, width):
 
@@ -64,38 +64,13 @@ class VideoRecorder(object):
         path = self._path / name
 
         self._video_writer_path = str(path)
-        self._video_writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc('m', 'p', '4', 'v'),
-                                             self._fps, (width, height))
+        self._video_writer = MP4Writer(path, self._fps, width, height, self._compress)
 
     def stop(self):
+        if self._video_writer is None:
+            return self._video_writer_path
         cv2.destroyAllWindows()
         self._video_writer.release()
-
-        # compress video
-        if self._compress:
-            try:
-                tmp_file = str(self._path / "tmp_") + self._video_name + ".mp4"
-                subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-i", self._video_writer_path,  # Input video
-                        "-c:v", "libx264",  # H.264 codec
-                        "-profile:v", "baseline",  # Set to Baseline profile (can change to main if needed)
-                        "-preset", "fast",  # Encoding preset
-                        "-crf", "23",  # Quality setting
-                        "-an",  # Remove audio
-                        "-r", "30",  # Frame rate
-                        "-y",  # Overwrite existing file
-                        tmp_file  # Output file
-                    ],
-                    stdout=subprocess.DEVNULL,  # Suppress standard output
-                    check=True  # Raise an error if ffmpeg fails
-                )
-                os.replace(tmp_file, self._video_writer_path)
-                print("Successfully compressed recorded video and saved at: ", self._video_writer_path)
-
-            except subprocess.CalledProcessError as e:
-                print(f"Video compression failed: {e}")
 
         self._video_writer = None
 

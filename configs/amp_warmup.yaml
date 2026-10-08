@@ -1,5 +1,6 @@
 # Optional first stage; resume with amp.yaml for sensor/physics robustness.
 algorithm: amp
+run_task: amp_warmup
 environment:
   task: amp
   reference:

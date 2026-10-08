@@ -68,3 +68,18 @@ def test_disabled_wandb_creates_no_run(tmp_path):
         tracker.log_updates(None, 0, 8, 0.0)
         tracker.log_checkpoint(tmp_path / "PPOJax_saved.pkl", 8)
     assert not (tmp_path / "wandb_run.json").exists()
+
+
+def test_changed_rollout_size_keeps_checkpoint_timestep_remainder(tmp_path):
+    config = load_config("deepmimic", ["experiment.num_envs=1024", "experiment.num_minibatches=64"])
+    batch = int(config.experiment.num_envs)*int(config.experiment.num_steps)
+    checkpoint_steps = 50_380_800
+    first_update, remainder = divmod(checkpoint_steps, batch)
+    rows = []
+    tracker = TrainingTracker(config, tmp_path, {}, resume=True, timestep_offset=remainder)
+    tracker.run = SimpleNamespace(log=lambda values: rows.append(values), summary={})
+    metrics = SimpleNamespace(mean_episode_return=np.array([0.5, 0.6]),
+                             mean_episode_length=np.array([20.0, 24.0]))
+    tracker.log_updates(metrics, first_update, batch, 1.0)
+    assert [row["train/timesteps"] for row in rows] == [
+        checkpoint_steps+batch, checkpoint_steps+2*batch]

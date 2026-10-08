@@ -378,6 +378,13 @@ class MujocoViewer:
 
         """
 
+        # Evaluation may switch between an offscreen video renderer and this
+        # viewer. Each draw must bind the context that owns its resources.
+        if self._headless:
+            self._opengl_context.make_current()
+        else:
+            glfw.make_context_current(self._window)
+
         def render_inner_loop(self):
 
             if not self._headless:

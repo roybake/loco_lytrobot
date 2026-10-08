@@ -1,4 +1,4 @@
-"""Export the local LYT actor and standalone NumPy runtime."""
+"""Export PT training state, an ONNX sensor actor and configuration."""
 import os
 from pathlib import Path
 import sys

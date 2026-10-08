@@ -10,9 +10,11 @@ from loco_mujoco.core.mujoco_mjx import Mjx
 from loco_mujoco.core.observations import StatefulObservation, ObservationType
 from loco_mujoco.core.utils import info_property
 from loco_mujoco.trajectory import TrajectoryTransitions
-from .components import LYTSensorHistory
+from .components import LYTSensorHistory, ground_contacts
 from .model import build_spec, surface_height, heightfield_surfaces, LANE_Y, PROJECT_ROOT
 from .motion import make_trajectory
+from .footsteps import (sole_corners, tread_contacts, reference_footsteps,
+                        footstep_observation)
 
 
 class LYTPrivileged(StatefulObservation):
@@ -20,7 +22,7 @@ class LYTPrivileged(StatefulObservation):
         super().__init__(obs_name, group="critic", allow_randomization=False, **kwargs)
 
     def _init_from_mj(self, env, model, data, current_obs_size):
-        self.dim = model.nq+model.nv+3+model.nu
+        self.dim = model.nq+model.nv+3+model.nu+(30 if env.task == "deepmimic" else 0)
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
         self._initialized_from_mj = True
@@ -32,7 +34,10 @@ class LYTPrivileged(StatefulObservation):
             command = backend.asarray([target/3, backend.sin(2*backend.pi*phase), backend.cos(2*backend.pi*phase)])
         else:
             command = backend.asarray([target/3, 0.0, 0.0])
-        return backend.concatenate((data.qpos, data.qvel, command, carry.control_func_state.applied)), carry
+        values = (data.qpos, data.qvel, command, carry.control_func_state.applied)
+        if env.task == "deepmimic":
+            values += (footstep_observation(env, data, carry, backend),)
+        return backend.concatenate(values), carry
 
 
 class LYTAMPFeatures(StatefulObservation):
@@ -66,7 +71,7 @@ class LYTRobot(LocoEnv):
     def __init__(self, task="amp", reference=None, sensors=None, control=None,
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
                  fixed_start=False, collision="box", target_speed=0.8, robot_dir=None,
-                 timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, **kwargs):
+                 timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, terminal=None, **kwargs):
         self.task, self.target_speed = task, target_speed
         self.fixed_start = fixed_start
         self.terrain_config = dict(terrain or {})
@@ -77,6 +82,8 @@ class LYTRobot(LocoEnv):
         if self.expert_samples < 2:
             raise ValueError("expert_samples must be >= 2")
         reference = dict(reference or {})
+        if task == "deepmimic" and collision != "box":
+            raise ValueError("Stair landing areas require collision=box to define the robot soles")
         if "path" in reference and not Path(reference["path"]).is_absolute():
             reference["path"] = str(PROJECT_ROOT / reference["path"])
         spec = build_spec(task, collision, terrain, robot_dir)
@@ -86,7 +93,8 @@ class LYTRobot(LocoEnv):
             control_type="LYTTendonControl", control_params=dict(control or {}),
             reward_type="LYTReward", reward_params=dict(reward or {}), goal_type="NoGoal",
             init_state_type="LYTInitialState", init_state_params={"rsi_probability": rsi_probability},
-            terminal_state_type="LYTTerminal", domain_randomization_type="LYTRandomizer",
+            terminal_state_type="LYTTerminal", terminal_state_params=dict(terminal or {}),
+            domain_randomization_type="LYTRandomizer",
             domain_randomization_params=dict(randomization or {}),
             th_params={"random_start": False, "fixed_start_conf": (0, 0)})
         core_params.update(kwargs)
@@ -95,6 +103,13 @@ class LYTRobot(LocoEnv):
                          **core_params)
         if self.model.nu != 14 or np.any(self.model.actuator_trntype != mujoco.mjtTrn.mjTRN_TENDON):
             raise ValueError("LYT requires the 14 supplied tendon length actuators")
+        tracking_joints = [self.model.joint(f"{joint}_{side}").id for side in ("r", "l")
+                           for joint in ("hip_flexion", "hip_adduction", "hip_rotation",
+                                         "knee_angle", "ankle_angle", "subtalar_angle")]
+        # Only angular leg DOFs define the demonstrated gait. Patella slides
+        # and unrecorded passive toes must not dilute the imitation objective.
+        self.tracking_qpos_indices = self.model.jnt_qposadr[tracking_joints].copy()
+        self.tracking_qvel_indices = self.model.jnt_dofadr[tracking_joints].copy()
         self.heightfields = heightfield_surfaces(self.model)
         self.spawn_offsets = []
         ray_data = mujoco.MjData(self.model)
@@ -119,13 +134,40 @@ class LYTRobot(LocoEnv):
         trajectory, self.reference_audit = make_trajectory(self.model, task, self.dt, reference)
         self.load_trajectory(trajectory)
         self.foot_body_ids = np.array([self.model.body("foot_r").id, self.model.body("foot_l").id])
+        self.foot_geom_ids = np.array([self.model.geom("foot_r").id, self.model.geom("foot_l").id])
+        self.ground_geom_ids = np.flatnonzero(self.model.geom_bodyid == 0)
+        self.foot_sole_corners = (np.array([[-1, -1, -1], [1, -1, -1],
+                                           [1, 1, -1], [-1, 1, -1]])[None]
+                                  * self.model.geom_size[self.foot_geom_ids, None])
         self.reference_feet = np.empty((len(trajectory.data.qpos), 2, 3), dtype=np.float32)
+        self.reference_contacts = None
+        self.reference_tendon_commands = None
         if task == "deepmimic":
             data = mujoco.MjData(self.model)
-            for i, q in enumerate(np.asarray(trajectory.data.qpos)):
-                data.qpos[:] = q
+            self.reference_tendon_commands = np.empty((len(trajectory.data.qpos), self.model.nu), dtype=np.float32)
+            self.reference_contacts = np.empty((len(trajectory.data.qpos), 2), dtype=bool)
+            corners = np.empty((len(trajectory.data.qpos), 2, 4, 3), dtype=np.float32)
+            supports = np.full((len(trajectory.data.qpos), 2), -1, dtype=np.int32)
+            heights = np.zeros((len(trajectory.data.qpos), 2), dtype=np.float32)
+            surface_heights = self.model.geom_pos[:, 2]+np.where(
+                self.model.geom_type == mujoco.mjtGeom.mjGEOM_BOX, self.model.geom_size[:, 2], 0)
+            velocity_offset = -self.model.actuator_biasprm[:, 2]/self.model.actuator_gainprm[:, 0]
+            for i, (q, v) in enumerate(zip(np.asarray(trajectory.data.qpos), np.asarray(trajectory.data.qvel))):
+                data.qpos[:], data.qvel[:] = q, v
                 mujoco.mj_forward(self.model, data)
                 self.reference_feet[i] = data.xpos[self.foot_body_ids]
+                self.reference_contacts[i] = ground_contacts(self, data, np)
+                corners[i] = sole_corners(self, data, np)
+                contacts, ground_ids = tread_contacts(self, data, np)
+                for side in range(2):
+                    candidates = ground_ids[contacts[:, side]]
+                    if len(candidates):
+                        support = candidates[np.argmax(surface_heights[candidates])]
+                        supports[i, side], heights[i, side] = support, surface_heights[support]
+                # The zero-force PD target at the demonstrated length/velocity.
+                self.reference_tendon_commands[i] = data.actuator_length+velocity_offset*data.actuator_velocity
+            (self.reference_footsteps, self.reference_footstep_supports,
+             self.reference_footstep_frames) = reference_footsteps(corners, supports, heights)
         self.stair_geoms = [(g.pos[0]-g.size[0], g.pos[0]+g.size[0], g.pos[2]+g.size[2])
                             for g in spec.geoms if g.name.startswith("stairs_") and g.type == mujoco.mjtGeom.mjGEOM_BOX]
         self.reference_audit["terrain_sources"] = [str(Path(self.terrain_config.get("files", {}).get(
@@ -164,6 +206,19 @@ class LYTRobot(LocoEnv):
 
     def terrain_height(self, x, y, backend):
         return surface_height(x, y, self.heightfields, backend)
+
+    def _reset_carry(self, model, data, carry):
+        data, carry = super()._reset_carry(model, data, carry)
+        # Control reset changes ctrl after initial-state/randomization forward.
+        # IMUs must describe the initialized length commands, not ctrl=0.
+        mujoco.mj_forward(model, data)
+        return data, carry
+
+    def _mjx_reset_carry(self, model, data, carry):
+        from mujoco import mjx
+        data, carry = super()._mjx_reset_carry(model, data, carry)
+        model, data, carry = self._domain_randomizer._apply(model, data, carry, jnp)
+        return mjx.forward(model, data), carry
 
     # LocoEnv normally recenters reference XY at each reset. Both these tasks
     # use fixed world geometry, so keep the original world coordinates.

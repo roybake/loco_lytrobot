@@ -8,11 +8,12 @@ from omegaconf import OmegaConf
 
 
 class TrainingTracker:
-    def __init__(self, config, output, contract, resume=False):
+    def __init__(self, config, output, contract, resume=False, timestep_offset=0):
         self.config = config
         self.output = Path(output)
         self.contract = contract
         self.resume = resume
+        self.timestep_offset = int(timestep_offset)
         self.run = None
         self.window_updates = int(config.get("wandb", {}).get("smoothing_window_updates", 20))
         if self.window_updates < 1:
@@ -39,7 +40,7 @@ class TrainingTracker:
                    and previous.get("requested_entity") == entity and previous.get("mode") == mode)
         self.run = wandb.init(
             project=project, entity=entity, mode=mode, dir=str(self.output),
-            name=settings.get("name") or self.output.name,
+            name=settings.get("name") or f"{self.output.parent.name}/{self.output.name}",
             group=group, tags=list(settings.get("tags", ["lytrobot"])),
             job_type=self.config.algorithm,
             id=previous.get("id") if restore else None,
@@ -48,7 +49,8 @@ class TrainingTracker:
             reinit="create_new",
         )
         try:
-            self.run.config.update({"observation_contract": self.contract}, allow_val_change=True)
+            self.run.config.update({**OmegaConf.to_container(self.config, resolve=True),
+                                    "observation_contract": self.contract}, allow_val_change=True)
             self.run.define_metric("train/timesteps")
             for pattern in ("train/*", "amp/*"):
                 self.run.define_metric(pattern, step_metric="train/timesteps")
@@ -77,7 +79,7 @@ class TrainingTracker:
             values["amp/discriminator_expert"] = np.atleast_1d(np.asarray(metrics.discriminator_output_expert))
         for index in range(len(values["train/episode_return"])):
             update = first_update + index + 1
-            record = {"train/timesteps": update * batch, "train/update": update}
+            record = {"train/timesteps": self.timestep_offset + update * batch, "train/update": update}
             for name, array in values.items():
                 value = float(array[index])
                 if np.isfinite(value):

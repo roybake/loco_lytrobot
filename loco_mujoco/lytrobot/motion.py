@@ -12,7 +12,65 @@ from loco_mujoco.trajectory import Trajectory, TrajectoryData, TrajectoryInfo, T
 from .model import ROBOT_ROOT
 
 
-def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0), preserve_root_xy_velocity=False):
+def audit_actuators(model, qpos, qvel):
+    """Check the force interval available from each length servo along a clip.
+
+    A joint-limit check alone cannot detect a tendon that cannot release or
+    pull. For the supplied P/PD servos, F = kp*(ctrl-length) - kv*velocity.
+    This audit evaluates the actual transmission at every reference frame.
+    """
+    data = mujoco.MjData(model)
+    length, velocity = [], []
+    for q, v in zip(qpos, qvel):
+        data.qpos[:], data.qvel[:] = q, v
+        mujoco.mj_forward(model, data)
+        length.append(data.actuator_length.copy())
+        velocity.append(data.actuator_velocity.copy())
+    length, velocity = np.asarray(length), np.asarray(velocity)
+    kp = model.actuator_gainprm[:, 0]
+    kv = -model.actuator_biasprm[:, 2]
+    neutral = length + velocity*kv/kp
+    low, high = model.actuator_ctrlrange.T
+    force_low, force_high = model.actuator_forcerange.T
+    at_low = np.clip(kp*(low-neutral), force_low, force_high)
+    at_high = np.clip(kp*(high-neutral), force_low, force_high)
+    return {model.actuator(i).name: {
+        "reference_length_range_m": [float(length[:, i].min()), float(length[:, i].max())],
+        "reference_velocity_range_m_s": [float(velocity[:, i].min()), float(velocity[:, i].max())],
+        "control_range_m": [float(low[i]), float(high[i])],
+        "kp_N_m": float(kp[i]), "kv_N_s_m": float(kv[i]),
+        "force_range_N": [float(force_low[i]), float(force_high[i])],
+        "required_control_range_m": [float((neutral[:, i]+force_low[i]/kp[i]).min()),
+                                     float(neutral[:, i].max())],
+        "cannot_release_fraction": float(np.mean(at_high[:, i] < -1e-4)),
+        "maximum_unavoidable_tension_N": float(np.maximum(-at_high[:, i], 0).max()),
+        "cannot_pull_fraction": float(np.mean(at_low[:, i] >= -1e-4)),
+        "full_force_unavailable_fraction": float(np.mean(at_low[:, i] > force_low[i]+1e-4)),
+    } for i in range(model.nu)}
+
+
+def reference_frame_times(knee_angles, frequency, slowdown=None):
+    """Stretch only intervals containing rapid knee flexion, for the whole pose."""
+    durations = np.full(len(knee_angles)-1, 1.0/frequency)
+    flexion_speed = np.maximum(knee_angles[:-1]-knee_angles[1:], 0).max(axis=1)*frequency
+    fast = np.zeros(len(durations), dtype=bool)
+    if slowdown is not None:
+        threshold, factor = float(slowdown["speed_threshold_rad_s"]), float(slowdown["factor"])
+        if not np.isfinite(threshold) or threshold <= 0 or not np.isfinite(factor) or factor < 1:
+            raise ValueError("knee_flexion_slowdown requires a positive finite speed threshold and factor >= 1")
+        fast = flexion_speed > threshold
+        durations[fast] *= factor
+    times = np.concatenate(([0.0], np.cumsum(durations)))
+    return times, {
+        "slowed_interval_indices": np.flatnonzero(fast).tolist(),
+        "slowed_intervals": int(fast.sum()),
+        "original_intervals": len(durations),
+        "added_duration_s": float(times[-1]-(len(knee_angles)-1)/frequency),
+    }
+
+
+def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
+              preserve_root_xy_velocity=False, knee_flexion_slowdown=None):
     # The user-supplied local walk1 file stores joint names as object arrays.
     with np.load(path, allow_pickle=True) as source:
         names = source["joint_names"].tolist()
@@ -41,8 +99,11 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0), pre
     unsupported_missing = [name for name in missing if not name.startswith("mtp_angle_")]
     if unsupported_missing:
         raise ValueError(f"{path}: missing required joints {unsupported_missing}")
-    times = np.arange(len(q)) / frequency
-    target = np.arange(int(np.floor(times[-1] / dt)) + 1) * dt
+    knees = [model.joint("knee_angle_"+side).qposadr[0] for side in ("r", "l")]
+    times, timing_audit = reference_frame_times(q[:, knees], frequency, knee_flexion_slowdown)
+    # Keep an endpoint that lands exactly on a control tick despite roundoff.
+    target = np.arange(int(np.floor(times[-1] / dt + 1e-9)) + 1) * dt
+    target = np.minimum(target, times[-1])
     resampled = interp1d(times, q, axis=0)(target)
     quaternion = q[:, 3:7]
     norm = np.linalg.norm(quaternion, axis=1, keepdims=True)
@@ -84,6 +145,9 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0), pre
         v[:, :2] = source_velocity[:, :2]
     return q.astype(np.float32), v.astype(np.float32), {
         "source": str(Path(path).resolve()), "source_frequency": frequency,
+        "source_duration_s": float((len(qpos)-1)/frequency),
+        "keyframe_duration_s": float(times[-1]), "playback_duration_s": float(target[-1]),
+        "knee_flexion_slowdown": {"settings": dict(knee_flexion_slowdown or {}), **timing_audit},
         "frames": len(q), "filled_passive_joints": missing,
         "projected": bool(clip_to_joint_limits and violations), "joint_limit_violations": violations,
         "anchored_xy": anchored_xy, "preserved_root_xy_velocity": bool(preserve_root_xy_velocity and anchored_xy),
@@ -92,14 +156,24 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0), pre
 
 def make_trajectory(model, task, dt, reference=None):
     reference = dict(reference or {})
+    if "time_scale" in reference:
+        raise ValueError("Global reference.time_scale was replaced by reference.knee_flexion_slowdown")
     root = Path(reference.get("directory", ROBOT_ROOT / "reference_data" / "multimotion"))
     kinds = ["flat"] if task == "amp" else ["stairs"]
+    # The stair clip was solved for a staircase 0.39 m further along x than the
+    # raw qpos origin; the authoring project applies that shift when loading.
+    # Without it the stance foot lands inside the step blocks (up to 131 mm).
+    root_x_offset = float(reference.get("root_x_offset", 0.0))
     qs, vs, split, reports = [], [], [0], []
     for kind in kinds:
         default_path = ROBOT_ROOT / "reference_data" / "walk1_mjcf.npz" if task == "amp" else root / "stairs_supported.npz"
         path = Path(reference.get("path", default_path))
         q, v, report = load_clip(path, model, dt, reference.get("clip_to_joint_limits", False),
-                                  preserve_root_xy_velocity=(task == "amp"))
+                                  offset=(root_x_offset, 0.0, 0.0),
+                                  preserve_root_xy_velocity=(task == "amp"),
+                                  knee_flexion_slowdown=reference.get("knee_flexion_slowdown"))
+        report["root_x_offset_m"] = root_x_offset
+        report["actuators"] = audit_actuators(model, q, v)
         qs.append(q); vs.append(v); split.append(split[-1] + len(q))
         reports.append({"terrain": kind, **report})
     info = TrajectoryInfo([model.joint(i).name for i in range(model.njnt)],

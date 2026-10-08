@@ -150,6 +150,7 @@ class PPOJax(JaxRLAlgorithmBase):
         # extract static agent info
         config, network, tx =\
             (agent_conf.config.experiment, agent_conf.network, agent_conf.tx)
+        finite_reference = agent_conf.config.get("algorithm") == "deepmimic"
 
         env = cls._wrap_env(env, config)
 
@@ -235,7 +236,11 @@ class PPOJax(JaxRLAlgorithmBase):
                         transition.obs
                     )
 
-                    delta = reward + config.gamma * next_value * (1 - absorbing) - value
+                    # A completed non-looping clip has zero future return.
+                    # MJX already reset the observation when done, so its next
+                    # value belongs to another RSI episode, not this motion.
+                    bootstrap_stop = done if finite_reference else absorbing
+                    delta = reward + config.gamma * next_value * (1 - bootstrap_stop) - value
                     gae = (
                         delta
                         + config.gamma * config.gae_lambda * (1 - done) * gae

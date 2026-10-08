@@ -1,0 +1,7 @@
+algorithm: amp
+environment:
+  task: amp
+  reference:
+    path: robot/reference_data/walk1_mjcf.npz
+  terrain:
+    types: [slope_up]

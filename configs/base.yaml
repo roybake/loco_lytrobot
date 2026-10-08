@@ -1,6 +1,8 @@
 # Shared deployable observation and tendon length control contract.
 seed: 1
-checkpoint_updates: 100
+run_timezone: Asia/Singapore
+control_frequency_hz: 100
+checkpoint_updates: 12
 console_interval_updates: 10
 wandb:
   enabled: true
@@ -50,11 +52,11 @@ experiment:
   activation: tanh
   lr: 0.0001
   disc_lr: 0.0001
-  num_envs: 128
+  num_envs: 1024
   num_steps: 32
   total_timesteps: 150000000
   update_epochs: 4
-  num_minibatches: 8
+  num_minibatches: 64
   disc_minibatch_size: 256
   n_disc_epochs: 4
   proportion_env_reward: 0.5

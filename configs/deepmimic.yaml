@@ -6,14 +6,27 @@ environment:
   task: deepmimic
   reference:
     path: robot/reference_data/multimotion/stairs_supported.npz
-  horizon: 2400
+    # The clip's qpos origin sits 0.39 m short of the staircase in
+    # robot/terrains/stairs.xml. The authoring project applies this shift on
+    # load; without it the stance foot lands inside the step blocks.
+    root_x_offset: -0.39
+    knee_flexion_slowdown:
+      speed_threshold_rad_s: 10.0 # only unusually rapid flexion of either knee
+      factor: 4.0                # stretch that whole-pose interval, keep other intervals at 40 Hz
+  horizon: 2400         # locally slowed route is 23.525 s at 100 Hz
   rsi_probability: 0.9
+  terminal: {}          # only falls/invalid physical states end learning episodes
   reward:
-    pose_scale: 10.0
+    pose_scale: 2.0       # exponential of summed angular errors, including root orientation
     velocity_scale: 0.1
     foot_scale: 40.0
+    stride_scale: 20.0    # signed right-minus-left foot vector follows the reference
+    contact_scale: 3.0    # support/swing timing follows the reference, never hard-terminates
     route_scale: 12.0
+    route_gate: true      # base imitation reward decays with fixed-route error
     action_rate_weight: 0.02
+    joint_error_weight: 2.0 # subtract weight * sum of 12 demonstrated joint angle errors squared
+    footstep_weight: 2.0    # same-foot sole/landing intersection area divided by landing area
   randomization:
     mass_range: [0.95, 1.05]
     friction_range: [0.85, 1.15]
