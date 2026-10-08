@@ -1,6 +1,8 @@
 """Real tensor formats, exact optimizer restoration and timestamped run discovery."""
 from datetime import datetime
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -21,13 +23,24 @@ from loco_mujoco.lytrobot.train import load_config
 from loco_mujoco.trajectory import TrajectoryTransitions
 
 
-def test_timestamp_collision_and_newest_completed_run(tmp_path):
+@pytest.mark.parametrize("with_config", [False, True])
+def test_timestamp_collision_and_newest_completed_run(tmp_path, monkeypatch, with_config):
     now = datetime(2026, 10, 4, 10, 35, tzinfo=ZoneInfo("Asia/Singapore"))
     first = timed_directory(tmp_path / "stairs", now=now)
     second = timed_directory(tmp_path / "stairs", now=now)
     assert first.name == "1004-10:35" and second.name == "1004-10:35_01"
     for path in (first / "latest.pt", first / "best.pt", second / "latest.pt", second / "best.pt"):
         path.touch()
+    # Fast CI filesystems can give both runs exactly the same timestamp.
+    timestamp = first.stat().st_mtime_ns
+    for run in (first, second):
+        target = run / "config.yaml" if with_config else run
+        if with_config:
+            target.touch()
+        os.utime(target, ns=(timestamp, timestamp))
+    # Directory iteration order must not decide which tied run is newest.
+    iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda path: iter(sorted(iterdir(path))))
     assert resolve_checkpoint(tmp_path / "stairs") == second / "latest.pt"
     assert resolve_checkpoint(tmp_path / "stairs", "best") == second / "best.pt"
     empty = timed_directory(tmp_path / "stairs", now=now)

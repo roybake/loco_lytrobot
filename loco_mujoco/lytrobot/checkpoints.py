@@ -57,8 +57,11 @@ def resolve_checkpoint(location, which="latest", allow_onnx=False):
             if candidate.is_file():
                 return candidate
         sessions = sorted((p for p in path.iterdir() if p.is_dir() and TIME_PATTERN.fullmatch(p.name)),
-                          key=lambda p: (p / "config.yaml").stat().st_mtime_ns
-                          if (p / "config.yaml").is_file() else p.stat().st_mtime_ns, reverse=True)
+                          key=lambda p: (
+                              (p / "config.yaml").stat().st_mtime_ns
+                              if (p / "config.yaml").is_file() else p.stat().st_mtime_ns,
+                              p.name.partition("_")[0],
+                              int(p.name.partition("_")[2] or 0)), reverse=True)
         for session in sessions:
             if (session / "latest.pt").is_file():
                 return resolve_checkpoint(session, which, allow_onnx)
