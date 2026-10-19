@@ -16,5 +16,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg libosmesa6
-      - run: python -m pip install -e ".[test]"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --no-cache-dir "torch>=2.6" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-cache-dir -e ".[test]"
       - run: python -m pytest -q
