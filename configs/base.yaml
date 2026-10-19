@@ -67,6 +67,7 @@ experiment:
   learnable_std: true
   ent_coef: 0.001
   disc_ent_coef: 0.0
+  disc_grad_penalty_coef: 5.0 # R1 regularization in normalized discriminator coordinates.
   vf_coef: 0.5
   max_grad_norm: 0.75
   weight_decay: 0.00001

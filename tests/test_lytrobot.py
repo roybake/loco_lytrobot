@@ -41,8 +41,8 @@ def walk_env():
 @pytest.fixture(scope="module")
 def stair_env():
     # Mirror configs/deepmimic.yaml: the stair clip is solved for a staircase
-    # 0.39 m ahead of its raw qpos origin, and the reference must load without
-    # joint-limit projection now that the model ranges match the clip.
+    # 0.39 m ahead of its raw qpos origin and loads unmodified, without
+    # retiming or joint-limit projection.
     config = load_config("deepmimic")
     environment = OmegaConf.to_container(config.environment, resolve=True)
     environment["randomization"] = {"enabled": False}
@@ -52,7 +52,7 @@ def stair_env():
 
 @pytest.mark.parametrize("profile", ["amp", "amp_warmup", "amp_flat", "amp_slope_up",
                                     "amp_slope_down", "amp_rough", "deepmimic"])
-def test_all_training_profiles_use_the_same_sensor_actor(profile, walk_env, stair_env):
+def test_training_profiles_use_sensor_history_and_deepmimic_clock(profile, walk_env, stair_env):
     config = load_config(profile)
     assert config.wandb.enabled is True
     assert config.wandb.mode == "online"
@@ -64,7 +64,9 @@ def test_all_training_profiles_use_the_same_sensor_actor(profile, walk_env, stai
     env = stair_env if profile == "deepmimic" else walk_env
     algorithm = PPOJax if profile == "deepmimic" else AMPJax
     conf = algorithm.init_agent_conf(env, config)
-    np.testing.assert_array_equal(conf.network.actor_obs_ind, np.arange(365))
+    actor_dim = 423 if profile == "deepmimic" else 365
+    np.testing.assert_array_equal(conf.network.actor_obs_ind, np.arange(actor_dim))
+    assert observation_contract(env)["actor_dim"] == actor_dim
     assert env.obs_container["sensors"].frame_dim == 73
 
 
@@ -130,33 +132,25 @@ def test_stair_reference_feet_rest_on_the_treads(stair_env):
     assert contacts > 1000, "reference feet barely touch the treads"
 
 
-def test_local_slowdown_preserves_source_poses_and_other_frame_intervals(stair_env):
+def test_stair_reference_keeps_original_poses_and_timing(stair_env):
     env = stair_env
     q = np.asarray(env.th.traj.data.qpos)
     report = env.reference_audit["clips"][0]
+    assert report["knee_flexion_slowdown"]["slowed_intervals"] == 0
+    assert not report["projected"] and not report["joint_limit_violations"]
     with np.load(ROBOT_ROOT / "reference_data" / "multimotion" / "stairs_supported.npz") as source:
         names, original = source["joint_names"].tolist(), source["qpos"].copy()
-        original[:, 0] += report["root_x_offset_m"]
-        knees = original[:, [6+names.index("knee_angle_"+s) for s in ("r", "l")]]
-        times, audit = reference_frame_times(knees, float(source["frequency"]),
-                                             report["knee_flexion_slowdown"]["settings"])
-        fast = audit["slowed_interval_indices"]
-        assert len(fast) == 10
-        intervals = np.diff(times)
-        np.testing.assert_allclose(intervals[fast], 0.1, atol=1e-12)
-        np.testing.assert_allclose(np.delete(intervals, fast), 0.025, atol=1e-12)
-        # Original poses whose timestamps coincide with the 100 Hz clock
-        # are retained exactly; other poses remain interpolation keyframes.
-        aligned = np.abs(times/env.dt-np.rint(times/env.dt)) < 1e-8
-        steps = np.rint(times[aligned]/env.dt).astype(int)
-        assert aligned.sum() > 400
-        np.testing.assert_allclose(q[steps, :7], original[aligned, :7], atol=1e-6)
-        for i, name in enumerate(names[1:], 1):
-            np.testing.assert_allclose(q[steps, env.model.joint(name).qposadr[0]],
-                                       original[aligned, 6+i], atol=1e-6)
-    assert report["keyframe_duration_s"] == pytest.approx(23.525)
-    assert report["playback_duration_s"] == pytest.approx(23.52)
-    assert (env.th.len_trajectory(0)-1)*env.dt == pytest.approx(23.52)
+        frequency = float(source["frequency"])
+    original[:, 0] += report["root_x_offset_m"]
+    # Every 40 Hz source pose whose timestamp lands on the 100 Hz clock is
+    # reproduced exactly (every second source frame, 0.05 s apart).
+    steps = np.arange(0, len(original), 2)
+    rows = np.rint(steps/frequency/env.dt).astype(int)
+    np.testing.assert_allclose(q[rows, :7], original[steps, :7], atol=1e-6)
+    for i, name in enumerate(names[1:], 1):
+        np.testing.assert_allclose(q[rows, env.model.joint(name).qposadr[0]], original[steps, 6+i], atol=1e-6)
+    assert report["keyframe_duration_s"] == pytest.approx((len(original)-1)/frequency)
+    assert (env.th.len_trajectory(0)-1)*env.dt == pytest.approx(report["playback_duration_s"])
     assert env.info.horizon*env.dt > report["keyframe_duration_s"]
 
 
@@ -255,7 +249,7 @@ def test_randomized_mjx_mass_keeps_subtree_mass_consistent(walk_env):
 
 
 def test_export_parity_and_privileged_state_invariance(stair_env, tmp_path):
-    config = load_config("deepmimic", ["experiment.hidden_layers=[16,16]", "experiment.total_timesteps=4096",
+    config = load_config("deepmimic", ["experiment.hidden_layers=[16,16]", "experiment.total_timesteps=8192",
                                      "experiment.num_envs=128"])
     conf = PPOJax.init_agent_conf(stair_env, config)
     observation = stair_env.reset(jax.random.PRNGKey(3))
@@ -278,7 +272,10 @@ def test_export_parity_and_privileged_state_invariance(stair_env, tmp_path):
     other, _ = conf.network.apply(variables, jnp.asarray(altered))
     np.testing.assert_allclose(other.mean(), distribution.mean(), atol=1e-6)
     assert "critic_indices" not in policy.manifest
-    assert policy.weights["mean"].shape == (365,)
+    assert policy.weights["mean"].shape == (423,)
+    assert policy.manifest["actor_dim"] == 423
+    np.testing.assert_allclose(policy.weights["reference_clock_features"][0],
+                               observation[stair_env.obs_container["clock"].obs_ind], atol=1e-6)
     sensors = stair_env.obs_container["sensors"]
     lengths = stair_env._data.ten_length[sensors.tendon_ids]
     commands = policy.step(stair_env._data.sensordata[sensors.sensor_ids].reshape(7, 6), lengths)

@@ -1,4 +1,5 @@
 """Live training progress without resetting episodes between PPO updates."""
+from collections import deque
 import json
 from pathlib import Path
 import threading
@@ -9,8 +10,8 @@ import numpy as np
 
 class TrainingProgress:
     def __init__(self, tracker, output, batch, total_updates, interval=10, heartbeat_seconds=30,
-                 timestep_offset=0):
-        if interval < 1 or heartbeat_seconds <= 0:
+                 timestep_offset=0, average_window=20):
+        if interval < 1 or heartbeat_seconds <= 0 or average_window < 1:
             raise ValueError("Progress intervals must be positive")
         self.tracker, self.output = tracker, Path(output)
         self.batch, self.total_updates, self.interval = batch, total_updates, interval
@@ -20,6 +21,7 @@ class TrainingProgress:
         self.phase = "准备"
         self.first_update = self.completed_updates = 0
         self.stop = threading.Event()
+        self.recent = deque(maxlen=average_window)
 
     @property
     def completed_timesteps(self):
@@ -70,9 +72,16 @@ class TrainingProgress:
         elapsed = time.monotonic()-self.started
         self.tracker.log_updates(metrics, update-1, self.batch, elapsed)
         self._save_status()
+        reward = float(np.asarray(metrics.mean_episode_return))
+        count = float(np.asarray(getattr(metrics, "completed_episodes", 1)))
+        if np.isfinite(reward) and count > 0:
+            self.recent.append((reward*count, count))
+        else:
+            self.recent.append((0.0, 0.0))
         if int(local_update) == 1 or update % self.interval == 0 or int(local_update) == self.chunk:
-            reward = float(np.asarray(metrics.mean_episode_return))
-            reward_text = f"{reward:.3f}" if np.isfinite(reward) else "等待完整回合"
+            total = sum(row[1] for row in self.recent)
+            average = sum(row[0] for row in self.recent)/total if total else None
+            reward_text = f"{average:.3f}" if average is not None else "等待完整回合"
             print(f"[训练] PPO 更新 {update:,}/{self.total_updates:,}；"
                   f"步数 {self.completed_timesteps:,}/{self.total_timesteps:,}；"
-                  f"回报 {reward_text}；耗时 {elapsed:.1f}s", flush=True)
+                  f"平均回报 {reward_text}（最近 {len(self.recent)} 次更新）；耗时 {elapsed:.1f}s", flush=True)

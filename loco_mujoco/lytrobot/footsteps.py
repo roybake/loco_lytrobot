@@ -1,6 +1,8 @@
 """Labelled reference landing regions and sole overlap, shared by CPU and MJX."""
 import numpy as np
 
+from .contacts import contact_geometry
+
 
 def sole_corners(env, data, backend):
     rotation = data.geom_xmat[env.foot_geom_ids].reshape((2, 3, 3))
@@ -65,14 +67,13 @@ def quadrilateral_intersection_area(first, second, backend):
 
 def tread_contacts(env, data, backend):
     """Contact mask (contact, right/left foot) and the contacted ground IDs."""
-    pairs = data.contact.geom
+    pairs, distances, normal_z = contact_geometry(env, data, backend)
     ground = backend.any(pairs[:, :, None] == backend.asarray(env.ground_geom_ids)[None, None, :], axis=-1)
     ground_ids = backend.where(ground[:, 0], pairs[:, 0], pairs[:, 1])
     # MuJoCo's normal points from geom1 to geom2. Require an upward ground
     # normal so that touching a stair riser does not count as a landing.
-    normal_z = data.contact.frame.reshape((-1, 3, 3))[:, 0, 2]
     normal_z = backend.where(ground[:, 0], normal_z, -normal_z)
-    active = backend.any(ground, axis=-1) & (data.contact.dist <= 0.001) & (normal_z > 0.5)
+    active = backend.any(ground, axis=-1) & (distances <= 0.001) & (normal_z > 0.5)
     feet = backend.any(pairs[:, :, None] == backend.asarray(env.foot_geom_ids)[None, None, :], axis=1)
     return feet & active[:, None], ground_ids
 

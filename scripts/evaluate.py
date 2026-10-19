@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
 if sys.platform == "linux":
     # Native GUI and video must use the same OpenGL backend in this process.
     # Select it before importing MuJoCo through the package.

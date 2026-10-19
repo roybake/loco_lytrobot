@@ -12,6 +12,7 @@ from loco_mujoco.core.initial_state_handler import InitialStateHandler
 from loco_mujoco.core.terminal_state_handler import TerminalStateHandler
 from loco_mujoco.core.reward import Reward
 from .model import IMU_NAMES
+from .contacts import contact_geometry
 from .footsteps import footstep_overlap
 
 
@@ -281,7 +282,10 @@ class LYTRandomizer(NoDomainRandomization):
         return model, data, carry
 
     def update(self, env, model, data, carry, backend):
-        model, data, carry = self._apply(model, data, carry, backend)
+        # Native MuJoCo keeps the model parameters applied at reset. MJX needs
+        # them in each step because its model is shared across environments.
+        if backend != np:
+            model, data, carry = self._apply(model, data, carry, backend)
         s = carry.domain_randomizer_state
         direction, carry = random_uniform(carry, (2,), -1, 1, backend)
         active = self.enabled & (s.step > 0) & (s.step % self.push_interval == 0)
@@ -306,17 +310,20 @@ def motion_tracking_errors(env, data, carry, backend):
 
 def ground_contacts(env, data, backend):
     """Geometric ground contact per labelled foot, usable on CPU and MJX."""
-    pairs = data.contact.geom
-    foot = backend.any(pairs[:, :, None] == backend.asarray(env.foot_geom_ids)[None, None, :], axis=1)
+    pairs, distances, _ = contact_geometry(env, data, backend)
+    bodies = backend.asarray(env.model.geom_bodyid)[backend.maximum(pairs, 0)]
+    foot = backend.any(bodies[:, :, None, None]
+                       == backend.asarray(env.foot_contact_body_ids)[None, None, :, :], axis=(1, 3))
     terrain = backend.any(pairs[:, :, None] == backend.asarray(env.ground_geom_ids)[None, None, :], axis=(1, 2))
-    active = terrain & (data.contact.dist <= 0.001)
+    active = terrain & backend.all(pairs >= 0, axis=1) & (distances <= 0.002)
     return backend.any(foot & active[:, None], axis=0)
 
 
 class LYTTerminal(TerminalStateHandler):
     """End failed physical episodes; all reference errors only assess quality."""
 
-    def __init__(self, env, max_root_error=0.75, max_foot_error=0.20, max_joint_error=0.60):
+    def __init__(self, env, max_root_error=0.75, max_foot_error=0.20, max_joint_error=0.60,
+                 fall_height=0.48, max_height=1.25, min_upright_z=0.35, reference_height=False):
         super().__init__(env)
         for name, value in (("max_root_error", max_root_error), ("max_foot_error", max_foot_error),
                             ("max_joint_error", max_joint_error)):
@@ -324,21 +331,30 @@ class LYTTerminal(TerminalStateHandler):
                 raise ValueError(f"{name} must be finite and positive")
         self.max_root_error = max_root_error
         self.max_foot_error, self.max_joint_error = max_foot_error, max_joint_error
+        self.fall_height, self.max_height = fall_height, max_height
+        self.min_upright_z, self.reference_height = min_upright_z, reference_height
+        self.nominal_root_height = float(env.model.qpos0[2])
 
     def reset(self, env, model, data, carry, backend):
         return data, carry
 
-    def health_failed(self, env, data, backend):
+    def health_failed(self, env, data, backend, carry=None):
         if env.task == "deepmimic":
             ground = backend.maximum(env.stair_height(data.qpos[0], backend),
                                      env.terrain_height(data.qpos[0], data.qpos[1], backend))
         else:
             ground = env.terrain_height(data.qpos[0], data.qpos[1], backend)
         height = data.qpos[2]-ground
+        if self.reference_height:
+            carry = env._additional_carry if carry is None else carry
+            ref = env.th.get_current_traj_data(carry, backend)
+            height = data.qpos[2]-ref.qpos[2]+self.nominal_root_height
         # z projection of pelvis local z for wxyz quaternion.
         upright = 1-2*(data.qpos[4]**2+data.qpos[5]**2)
         invalid = ~backend.all(backend.isfinite(data.qpos)) | ~backend.all(backend.isfinite(data.qvel))
-        return invalid | (height < 0.48) | (height > 1.25) | (upright < 0.35)
+        if self.reference_height:
+            invalid = invalid | ~backend.all(backend.isfinite(data.ctrl))
+        return invalid | (height < self.fall_height) | (height > self.max_height) | (upright < self.min_upright_z)
 
     def route_failed(self, env, data, carry, backend):
         if env.task != "deepmimic":
@@ -359,7 +375,7 @@ class LYTTerminal(TerminalStateHandler):
         return self.route_failed(env, data, carry, backend)
 
     def check(self, env, data, carry, backend):
-        return self.health_failed(env, data, backend)
+        return self.health_failed(env, data, backend, carry)
 
     def is_absorbing(self, env, obs, info, data, carry):
         return self.check(env, data, carry, np), carry
@@ -373,21 +389,34 @@ class LYTReward(Reward):
     def requires_trajectory(self):
         return self.task == "deepmimic"
 
+    TRACKING_TERMS = ("pose", "velocity", "foot", "root", "root_velocity", "contact", "footstep")
+
     def __init__(self, env, pose_scale=2.0, velocity_scale=0.1, foot_scale=40.0,
-                 route_scale=12.0, action_rate_weight=0.02, route_gate=True,
-                 stride_scale=20.0, contact_scale=3.0,
-                 joint_error_weight=2.0, footstep_weight=2.0):
+                 root_scale=20.0, root_velocity_scale=4.0, action_rate_weight=0.02,
+                 weights=None, flight_penalty_weight=1.0):
         super().__init__(env)
         self.task = env.task
         self.pose_scale, self.velocity_scale = pose_scale, velocity_scale
-        self.foot_scale, self.route_scale = foot_scale, route_scale
+        self.foot_scale, self.root_scale = foot_scale, root_scale
+        self.root_velocity_scale = root_velocity_scale
         self.action_rate_weight = action_rate_weight
-        self.route_gate = route_gate
-        self.stride_scale, self.contact_scale = stride_scale, contact_scale
-        for name, value in (("joint_error_weight", joint_error_weight), ("footstep_weight", footstep_weight)):
+        # DeepMimic pose/velocity/end-effector/root split, plus root linear
+        # velocity, reference contact timing and reference tread landing.
+        weights = {"pose": 0.45, "velocity": 0.10, "foot": 0.15, "root": 0.10,
+                   "root_velocity": 0.10, "contact": 0.05, "footstep": 0.05, **dict(weights or {})}
+        unknown = set(weights)-set(self.TRACKING_TERMS)
+        if unknown:
+            raise ValueError(f"Unknown reward weights {sorted(unknown)}")
+        for name, value in (*((f"weights.{k}", v) for k, v in weights.items()),
+                            ("flight_penalty_weight", flight_penalty_weight)):
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
-        self.joint_error_weight, self.footstep_weight = joint_error_weight, footstep_weight
+        total = sum(weights.values())
+        if total <= 0:
+            raise ValueError("At least one reward weight must be positive")
+        # Normalized so that exact reference tracking earns 1 per step.
+        self.weights = {name: float(weights[name])/total for name in self.TRACKING_TERMS}
+        self.flight_penalty_weight = flight_penalty_weight
 
     def __call__(self, state, action, next_state, absorbing, info, env, model, data, carry, backend):
         control = carry.control_func_state
@@ -396,7 +425,9 @@ class LYTReward(Reward):
             target = carry.observation_states.sensors.target_speed
             speed = backend.exp(-4*(data.qvel[0]-target)**2-4*data.qvel[1]**2)
             upright = backend.clip(1-2*(data.qpos[4]**2+data.qpos[5]**2), 0, 1)
-            reward = backend.maximum(0.7*speed+0.3*upright-smooth, 0)
+            supported = backend.any(ground_contacts(env, data, backend))
+            reward = backend.where(supported, backend.maximum(0.7*speed+0.3*upright-smooth, 0),
+                                   -self.flight_penalty_weight)
         else:
             ref = env.th.get_current_traj_data(carry, backend)
             joints, feet = motion_tracking_errors(env, data, carry, backend)
@@ -407,24 +438,24 @@ class LYTReward(Reward):
             joint_velocity = data.qvel[env.tracking_qvel_indices]-ref.qvel[env.tracking_qvel_indices]
             velocity = backend.exp(-self.velocity_scale*(backend.sum(joint_velocity**2)
                                       +backend.sum((data.qvel[3:6]-ref.qvel[3:6])**2)))
+            # Labelled world foot positions also reject swapped or collapsed legs.
             foot = backend.exp(-self.foot_scale*backend.sum(feet**2))
-            # Relative labelled foot position distinguishes alternating strides
-            # from moving both legs together. Contact timing rejects bunny hops.
-            stride_error = feet[0]-feet[1]
-            stride = backend.exp(-self.stride_scale*backend.sum(stride_error**2))
+            root = backend.exp(-self.root_scale*backend.sum((data.qpos[:3]-ref.qpos[:3])**2))
+            # World-frame linear root velocity: the route must be covered at
+            # the demonstrated speed, not merely reached later.
+            root_velocity = backend.exp(-self.root_velocity_scale*backend.sum((data.qvel[:3]-ref.qvel[:3])**2))
             contacts = ground_contacts(env, data, backend)
             expected_contacts = backend.asarray(env.reference_contacts)[carry.traj_state.subtraj_step_no]
-            contact = backend.exp(-self.contact_scale*backend.mean((contacts != expected_contacts).astype(float)))
-            route = backend.exp(-self.route_scale*backend.sum((data.qpos[:3]-ref.qpos[:3])**2))
-            # DeepMimic weights: pose/velocity/feet/root = .65/.10/.15/.10.
-            # Sum angular and foot errors; averaging rewards a collapsed gait.
-            tracking = 0.65*pose+0.10*velocity+0.15*foot+0.10*route
+            contact = 1-backend.mean((contacts != expected_contacts).astype(float))
             ratios = footstep_overlap(env, data, carry, backend)
             due = backend.asarray(env.reference_footstep_frames)[carry.traj_state.subtraj_step_no] == carry.traj_state.subtraj_step_no
-            landing = backend.sum(ratios)/backend.maximum(backend.sum(due), 1)
-            joint_penalty = self.joint_error_weight*backend.sum(joints**2)
-            reward = (tracking*(route if self.route_gate else 1)*stride*contact
-                      + self.footstep_weight*landing-joint_penalty-smooth)
+            # No labelled landing is due during flight: nothing to miss.
+            landing = backend.where(backend.any(due), backend.sum(ratios)/backend.maximum(backend.sum(due), 1), 1.0)
+            terms = {"pose": pose, "velocity": velocity, "foot": foot, "root": root,
+                     "root_velocity": root_velocity, "contact": contact, "footstep": landing}
+            tracking = sum(self.weights[name]*terms[name] for name in self.TRACKING_TERMS)
+            # Nonnegative, so ending the episode never beats continuing to track.
+            reward = backend.maximum(tracking-smooth, 0.0)
         return backend.where(absorbing, 0.0, reward), carry
 
 

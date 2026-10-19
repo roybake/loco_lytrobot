@@ -271,14 +271,18 @@ class PPOJax(JaxRLAlgorithmBase):
                         log_prob = pi.log_prob(traj_batch.action)
 
                         # CALCULATE VALUE LOSS
-                        value_pred_clipped = traj_batch.value + (
-                            value - traj_batch.value
-                        ).clip(-config.clip_eps, config.clip_eps)
+                        # Value clipping is only meaningful when returns are O(1).
+                        # vf_clip_eps <= 0 disables it (default keeps the old clip_eps).
+                        vf_clip_eps = config.get("vf_clip_eps", config.clip_eps)
                         value_losses = jnp.square(value - targets)
-                        value_losses_clipped = jnp.square(value_pred_clipped - targets)
-                        value_loss = (
-                            0.5 * jnp.maximum(value_losses, value_losses_clipped).mean()
-                        )
+                        if vf_clip_eps is not None and vf_clip_eps > 0:
+                            value_pred_clipped = traj_batch.value + (
+                                value - traj_batch.value
+                            ).clip(-vf_clip_eps, vf_clip_eps)
+                            value_losses_clipped = jnp.square(value_pred_clipped - targets)
+                            value_loss = 0.5 * jnp.maximum(value_losses, value_losses_clipped).mean()
+                        else:
+                            value_loss = 0.5 * value_losses.mean()
 
                         # CALCULATE PPO ACTOR LOSS
                         ratio = jnp.exp(log_prob - traj_batch.log_prob)

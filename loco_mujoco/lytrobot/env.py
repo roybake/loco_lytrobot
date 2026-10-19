@@ -2,6 +2,7 @@
 import mujoco
 import numpy as np
 import jax.numpy as jnp
+from flax import struct
 from pathlib import Path
 
 from loco_mujoco.environments.base import LocoEnv
@@ -10,11 +11,65 @@ from loco_mujoco.core.mujoco_mjx import Mjx
 from loco_mujoco.core.observations import StatefulObservation, ObservationType
 from loco_mujoco.core.utils import info_property
 from loco_mujoco.trajectory import TrajectoryTransitions
-from .components import LYTSensorHistory, ground_contacts
-from .model import build_spec, surface_height, heightfield_surfaces, LANE_Y, PROJECT_ROOT
+from .components import LYTSensorHistory, ground_contacts, motion_tracking_errors
+from .contacts import init_contact_indices
+from .model import (build_spec, surface_height, heightfield_surfaces, LANE_Y,
+                    MODEL_FILES, TERRAIN_FILES, PROJECT_ROOT, ROBOT_ROOT)
 from .motion import make_trajectory
 from .footsteps import (sole_corners, tread_contacts, reference_footsteps,
                         footstep_observation)
+from .feasibility import audit_dynamics
+from .reference_reward import LYTReferenceReward
+from .student_observations import LYTStudentSensors, LYTStudentContext
+
+
+CLOCK_OCTAVES = (1, 2, 4, 8, 16, 32, 64, 128)   # phase = t / T over the whole route
+CLOCK_LOOKAHEAD = (10, 20, 40)                  # frames at 100 Hz: 0.1 / 0.2 / 0.4 s
+CLOCK_COMMAND_LOOKAHEAD = (20, 40)
+
+
+class LYTClockFeatures(StatefulObservation):
+    """Feed-forward schedule that depends ONLY on the controller clock.
+
+    Fixed scene + fixed motion means the contact schedule, the stair heights the
+    feet will meet and the reference tendon commands are known constants of the
+    clock. They are deployable (no state estimate, no perception) and give the
+    blind actor the "where am I in the choreography" information that a single
+    sin/cos cycle over the 23.5 s route resolves very poorly.
+    """
+
+    def __init__(self, obs_name="clock", **kwargs):
+        super().__init__(obs_name, group="actor", allow_randomization=False, **kwargs)
+
+    def _init_from_mj(self, env, model, data, current_obs_size):
+        self.low, self.high = model.actuator_ctrlrange.T.copy()
+        self.dim = (2*len(CLOCK_OCTAVES) + 2*(1+len(CLOCK_LOOKAHEAD))
+                    + len(CLOCK_COMMAND_LOOKAHEAD)*model.nu + 2*len(CLOCK_LOOKAHEAD))
+        self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
+        self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
+        self._initialized_from_mj = True
+
+    def get_obs_and_update_state(self, env, model, data, carry, backend):
+        return self.features_at_step(env, carry.traj_state.subtraj_step_no, backend), carry
+
+    def reference_features(self, env):
+        return np.stack([self.features_at_step(env, index, np)
+                         for index in range(env.th.len_trajectory(0))]).astype(np.float32)
+
+    def features_at_step(self, env, index, backend):
+        n = env.th.len_trajectory(0)
+        angle = 2*backend.pi*backend.asarray(CLOCK_OCTAVES, dtype=float)*(index/(n-1))
+        fourier = backend.concatenate((backend.sin(angle), backend.cos(angle)))
+        offsets = backend.asarray((0,)+CLOCK_LOOKAHEAD)
+        idx = backend.minimum(index+offsets, n-1)
+        contacts = backend.asarray(env.reference_contacts.astype(np.float32))[idx].ravel()
+        low, high = backend.asarray(self.low), backend.asarray(self.high)
+        commands = (backend.asarray(env.reference_tendon_commands)-(high+low)/2)/((high-low)/2)
+        cmd_idx = backend.minimum(index+backend.asarray(CLOCK_COMMAND_LOOKAHEAD), n-1)
+        preview = commands[cmd_idx].ravel()
+        foot_z = backend.asarray(env.reference_feet[:, :, 2])
+        foot_dz = (foot_z[idx[1:]]-foot_z[index][None]).ravel()
+        return backend.concatenate((fourier, contacts, preview, foot_dz))
 
 
 class LYTPrivileged(StatefulObservation):
@@ -22,7 +77,9 @@ class LYTPrivileged(StatefulObservation):
         super().__init__(obs_name, group="critic", allow_randomization=False, **kwargs)
 
     def _init_from_mj(self, env, model, data, current_obs_size):
-        self.dim = model.nq+model.nv+3+model.nu+(30 if env.task == "deepmimic" else 0)
+        # +26: joint errors (12), root position error (3), root angle error (1),
+        # world foot errors (6), actual and reference contacts (2+2).
+        self.dim = model.nq+model.nv+3+model.nu+((30+26) if env.task == "deepmimic" else 0)
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
         self._initialized_from_mj = True
@@ -36,8 +93,23 @@ class LYTPrivileged(StatefulObservation):
             command = backend.asarray([target/3, 0.0, 0.0])
         values = (data.qpos, data.qvel, command, carry.control_func_state.applied)
         if env.task == "deepmimic":
-            values += (footstep_observation(env, data, carry, backend),)
+            index = carry.traj_state.subtraj_step_no
+            ref = env.th.get_current_traj_data(carry, backend)
+            joints, feet = motion_tracking_errors(env, data, carry, backend)
+            quat_dot = backend.clip(backend.abs(backend.dot(data.qpos[3:7], ref.qpos[3:7]))
+                                    / (backend.linalg.norm(data.qpos[3:7])*backend.linalg.norm(ref.qpos[3:7])), 0, 1)
+            errors = backend.concatenate((
+                joints, data.qpos[:3]-ref.qpos[:3], backend.asarray([2*backend.arccos(quat_dot)]), feet.ravel(),
+                ground_contacts(env, data, backend).astype(float),
+                backend.asarray(env.reference_contacts.astype(np.float32))[index]))
+            values += (footstep_observation(env, data, carry, backend), errors)
         return backend.concatenate(values), carry
+
+
+@struct.dataclass
+class AMPMotionState:
+    history: object
+    initialized: object
 
 
 class LYTAMPFeatures(StatefulObservation):
@@ -45,34 +117,102 @@ class LYTAMPFeatures(StatefulObservation):
         super().__init__(obs_name, group=["critic", "discriminator"], allow_randomization=False, **kwargs)
 
     def _init_from_mj(self, env, model, data, current_obs_size):
-        self.dim = model.nq-3+model.nv+6
+        self.history_offset = max(1, round(0.1/env.dt)) if env.task == "amp" else 0
+        self.frame_dim = model.nq-3+model.nv+6+(env.task == "amp")
+        self.dim = self.frame_dim*(2 if self.history_offset else 1)
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
         self.foot_ids = np.array([model.body("foot_r").id, model.body("foot_l").id])
         self.root_id = model.body("pelvis").id
         self._initialized_from_mj = True
 
-    def get_obs_and_update_state(self, env, model, data, carry, backend):
+    def init_state(self, env, key, model, data, backend):
+        if not self.history_offset:
+            return super().init_state(env, key, model, data, backend)
+        return AMPMotionState(backend.zeros((self.history_offset+1, self.frame_dim)),
+                              backend.asarray(False))
+
+    def reset_state(self, env, model, data, carry, backend):
+        if not self.history_offset:
+            return data, carry
+        state = self.init_state(env, carry.key, model, data, backend)
+        return data, carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
+
+    def kinematic_features(self, env, data, backend):
         rotation = data.xmat[self.root_id].reshape((3, 3))
         feet = (data.xpos[self.foot_ids]-data.xpos[self.root_id]) @ rotation
         velocity = backend.concatenate((data.qvel[:3] @ rotation, data.qvel[3:]))
-        return backend.concatenate((data.qpos[3:], velocity, feet.ravel())), carry
+        features = backend.concatenate((data.qpos[3:], velocity, feet.ravel()))
+        if env.task == "amp":
+            height = data.qpos[2]-env.terrain_height(data.qpos[0], data.qpos[1], backend)
+            features = backend.concatenate((backend.asarray([height]), features))
+        return features
+
+    def get_obs_and_update_state(self, env, model, data, carry, backend):
+        frame = self.kinematic_features(env, data, backend)
+        if not self.history_offset:
+            return frame, carry
+        state = getattr(carry.observation_states, self.name)
+        history = backend.concatenate((state.history[1:], frame[None]), axis=0)
+        history = backend.where(state.initialized, history, backend.broadcast_to(frame, history.shape))
+        state = state.replace(history=history, initialized=backend.asarray(True))
+        carry = carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
+        return backend.concatenate((history[0], history[-1])), carry
 
 
-for obs in (LYTPrivileged, LYTAMPFeatures):
+for obs in (LYTClockFeatures, LYTPrivileged, LYTAMPFeatures):
     obs.register()
     ObservationType.register(obs)
+
+
+def reference_tables(env, qpos, qvel):
+    """Declared contacts, sole corners, feet, steps and zero-force commands.
+
+    Rebuilt from scratch for any candidate motion, so a regenerated clip is
+    judged with exactly the geometry the environment will use at training time
+    (same scene, same contact test, same tendon zero-force table).
+    """
+    model = env.model
+    data = mujoco.MjData(model)
+    frames = len(qpos)
+    tables = {"contacts": np.empty((frames, 2), dtype=bool),
+              "corners": np.empty((frames, 2, 4, 3), dtype=np.float32),
+              "feet": np.empty((frames, 2, 3), dtype=np.float32),
+              "supports": np.full((frames, 2), -1, dtype=np.int32),
+              "heights": np.zeros((frames, 2), dtype=np.float32),
+              "tendon_commands": np.empty((frames, model.nu), dtype=np.float32)}
+    surface_heights = model.geom_pos[:, 2]+np.where(
+        model.geom_type == mujoco.mjtGeom.mjGEOM_BOX, model.geom_size[:, 2], 0)
+    velocity_offset = -model.actuator_biasprm[:, 2]/model.actuator_gainprm[:, 0]
+    for i, (q, v) in enumerate(zip(np.asarray(qpos), np.asarray(qvel))):
+        data.qpos[:], data.qvel[:] = q, v
+        mujoco.mj_forward(model, data)
+        tables["feet"][i] = data.xpos[env.foot_body_ids]
+        tables["contacts"][i] = ground_contacts(env, data, np)
+        tables["corners"][i] = sole_corners(env, data, np)
+        touching, ground_ids = tread_contacts(env, data, np)
+        for side in range(2):
+            candidates = ground_ids[touching[:, side]]
+            if len(candidates):
+                support = candidates[np.argmax(surface_heights[candidates])]
+                tables["supports"][i, side], tables["heights"][i, side] = support, surface_heights[support]
+        # The zero-force PD target at the demonstrated length/velocity.
+        tables["tendon_commands"][i] = data.actuator_length+velocity_offset*data.actuator_velocity
+    return tables
 
 
 class LYTRobot(LocoEnv):
     """CPU evaluation environment. MjxLYTRobot shares the same scene and sensors."""
     mjx_enabled = False
-
     def __init__(self, task="amp", reference=None, sensors=None, control=None,
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
                  fixed_start=False, collision="box", target_speed=0.8, robot_dir=None,
-                 timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, terminal=None, **kwargs):
+                 timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, terminal=None,
+                 student_policy=False, **kwargs):
         self.task, self.target_speed = task, target_speed
+        self.student_policy = student_policy
+        if student_policy and (task != "amp" or list((terrain or {}).get("types", [])) != ["flat"]):
+            raise ValueError("The recurrent student profile uses the flat AMP walking task")
         self.fixed_start = fixed_start
         self.terrain_config = dict(terrain or {})
         self.terrain_types = list(self.terrain_config.get("types", ["flat", "slope_up", "slope_down", "rough"]))
@@ -86,8 +226,13 @@ class LYTRobot(LocoEnv):
             raise ValueError("Stair landing areas require collision=box to define the robot soles")
         if "path" in reference and not Path(reference["path"]).is_absolute():
             reference["path"] = str(PROJECT_ROOT / reference["path"])
-        spec = build_spec(task, collision, terrain, robot_dir)
-        obs = [LYTSensorHistory(**dict(sensors or {})), LYTPrivileged(), LYTAMPFeatures()]
+        robot_root = Path(robot_dir).resolve() if robot_dir else ROBOT_ROOT
+        spec = build_spec(task, collision, terrain, robot_root)
+        sensor_type = LYTStudentSensors if student_policy else LYTSensorHistory
+        obs = [sensor_type(**dict(sensors or {}))]
+        if task == "deepmimic":
+            obs.append(LYTClockFeatures())
+        obs += [LYTStudentContext() if student_policy else LYTPrivileged(), LYTAMPFeatures()]
         actions = [act.name for act in spec.actuators]
         core_params = dict(
             control_type="LYTTendonControl", control_params=dict(control or {}),
@@ -103,6 +248,7 @@ class LYTRobot(LocoEnv):
                          **core_params)
         if self.model.nu != 14 or np.any(self.model.actuator_trntype != mujoco.mjtTrn.mjTRN_TENDON):
             raise ValueError("LYT requires the 14 supplied tendon length actuators")
+        init_contact_indices(self)
         tracking_joints = [self.model.joint(f"{joint}_{side}").id for side in ("r", "l")
                            for joint in ("hip_flexion", "hip_adduction", "hip_rotation",
                                          "knee_angle", "ankle_angle", "subtalar_angle")]
@@ -115,13 +261,13 @@ class LYTRobot(LocoEnv):
         ray_data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, ray_data)
         for kind in self.terrain_types:
-            default_x = {"slope_up": 3.0, "slope_down": 3.0}.get(kind, 0.0)
+            default_x = {"slope_up": 2.0, "slope_down": 5.0}.get(kind, 0.0)
             x = self.terrain_config.get("spawn_x", {}).get(kind, default_x)
             count = 1 if fixed_start else int(self.terrain_config.get("spawn_variants", 16))
             if count < 1:
                 raise ValueError("terrain.spawn_variants must be positive")
             bounds = self.terrain_config.get("spawn_x_ranges", {}).get(kind,
-                     {"rough": [-26.0, 24.0], "slope_up": [-1.0, 14.0], "slope_down": [-7.0, 8.0]}.get(kind, [x, x]))
+                     {"rough": [1.2, 6.0], "slope_up": [1.5, 2.5], "slope_down": [4.8, 5.8]}.get(kind, [x, x]))
             xs = [x] if count == 1 else np.linspace(*bounds, count)
             for x in xs:
                 y = LANE_Y[kind]
@@ -134,45 +280,59 @@ class LYTRobot(LocoEnv):
         trajectory, self.reference_audit = make_trajectory(self.model, task, self.dt, reference)
         self.load_trajectory(trajectory)
         self.foot_body_ids = np.array([self.model.body("foot_r").id, self.model.body("foot_l").id])
+        self.foot_contact_body_ids = np.array([[self.model.body(f"{part}_{side}").id
+                                                for part in ("foot", "toe")] for side in ("r", "l")])
         self.foot_geom_ids = np.array([self.model.geom("foot_r").id, self.model.geom("foot_l").id])
         self.ground_geom_ids = np.flatnonzero(self.model.geom_bodyid == 0)
         self.foot_sole_corners = (np.array([[-1, -1, -1], [1, -1, -1],
                                            [1, 1, -1], [-1, 1, -1]])[None]
                                   * self.model.geom_size[self.foot_geom_ids, None])
         self.reference_feet = np.empty((len(trajectory.data.qpos), 2, 3), dtype=np.float32)
-        self.reference_contacts = None
+        contact_labels = self.reference_audit["clips"][0]["foot_contact"]
+        self.reference_contacts = np.asarray(contact_labels, dtype=bool) if contact_labels is not None else None
         self.reference_tendon_commands = None
+        self.reference_sole_corners = None
+        self.reference_dynamics = None
         if task == "deepmimic":
-            data = mujoco.MjData(self.model)
-            self.reference_tendon_commands = np.empty((len(trajectory.data.qpos), self.model.nu), dtype=np.float32)
-            self.reference_contacts = np.empty((len(trajectory.data.qpos), 2), dtype=bool)
-            corners = np.empty((len(trajectory.data.qpos), 2, 4, 3), dtype=np.float32)
-            supports = np.full((len(trajectory.data.qpos), 2), -1, dtype=np.int32)
-            heights = np.zeros((len(trajectory.data.qpos), 2), dtype=np.float32)
-            surface_heights = self.model.geom_pos[:, 2]+np.where(
-                self.model.geom_type == mujoco.mjtGeom.mjGEOM_BOX, self.model.geom_size[:, 2], 0)
-            velocity_offset = -self.model.actuator_biasprm[:, 2]/self.model.actuator_gainprm[:, 0]
-            for i, (q, v) in enumerate(zip(np.asarray(trajectory.data.qpos), np.asarray(trajectory.data.qvel))):
-                data.qpos[:], data.qvel[:] = q, v
-                mujoco.mj_forward(self.model, data)
-                self.reference_feet[i] = data.xpos[self.foot_body_ids]
-                self.reference_contacts[i] = ground_contacts(self, data, np)
-                corners[i] = sole_corners(self, data, np)
-                contacts, ground_ids = tread_contacts(self, data, np)
-                for side in range(2):
-                    candidates = ground_ids[contacts[:, side]]
-                    if len(candidates):
-                        support = candidates[np.argmax(surface_heights[candidates])]
-                        supports[i, side], heights[i, side] = support, surface_heights[support]
-                # The zero-force PD target at the demonstrated length/velocity.
-                self.reference_tendon_commands[i] = data.actuator_length+velocity_offset*data.actuator_velocity
+            tables = reference_tables(self, np.asarray(trajectory.data.qpos),
+                                     np.asarray(trajectory.data.qvel))
+            corners = tables["corners"]
+            self.reference_feet = tables["feet"]
+            self.reference_contacts = tables["contacts"]
+            self.reference_tendon_commands = tables["tendon_commands"]
             (self.reference_footsteps, self.reference_footstep_supports,
-             self.reference_footstep_frames) = reference_footsteps(corners, supports, heights)
+             self.reference_footstep_frames) = reference_footsteps(corners, tables["supports"],
+                                                                   tables["heights"])
+            # Servo travel cannot prove that the demonstrated body motion is
+            # producible: the same clip is audited against CoP inside the
+            # declared contact polygon, capture-point consistency at touchdown
+            # and the tension-only force-limited tendon set.
+            self.reference_sole_corners = corners
+            settings = dict(reference.get("dynamics_audit", {}))
+            if settings.pop("enabled", True):
+                strict = settings.pop("strict", False)
+                self.reference_dynamics = audit_dynamics(
+                    self.model, np.asarray(trajectory.data.qpos), np.asarray(trajectory.data.qvel),
+                    self.dt, self.reference_contacts, corners, self.reference_tendon_commands,
+                    **settings)
+                self.reference_audit["clips"][0]["dynamics"] = self.reference_dynamics
+                if strict and not self.reference_dynamics["feasible"]:
+                    raise ValueError(
+                        f"{reference.get('path', 'reference')} is dynamically infeasible: "
+                        f"{self.reference_dynamics['violations']}. Regenerate the clip with "
+                        "python -m loco_mujoco.lytrobot.repair, or set "
+                        "reference.dynamics_audit.strict=false to train on it knowingly.")
         self.stair_geoms = [(g.pos[0]-g.size[0], g.pos[0]+g.size[0], g.pos[2]+g.size[2])
-                            for g in spec.geoms if g.name.startswith("stairs_") and g.type == mujoco.mjtGeom.mjGEOM_BOX]
-        self.reference_audit["terrain_sources"] = [str(Path(self.terrain_config.get("files", {}).get(
-            kind, PROJECT_ROOT / "robot" / "terrains" / (kind+".xml"))).resolve())
-            for kind in (["stairs"] if task == "deepmimic" else self.terrain_types) if kind != "flat"]
+                            for g in spec.worldbody.geoms
+                            if task == "deepmimic" and g.type == mujoco.mjtGeom.mjGEOM_BOX]
+        if task == "deepmimic":
+            self.reference_audit["terrain_sources"] = [str(robot_root / MODEL_FILES[task])]
+        else:
+            self.reference_audit["terrain_sources"] = [str(Path(self.terrain_config.get("files", {}).get(
+                kind, robot_root / "terrains" / TERRAIN_FILES[kind])).resolve())
+                for kind in self.terrain_types if kind != "flat"]
+        if isinstance(self._reward_function, LYTReferenceReward):
+            self._reward_function.initialize_reference(self)
 
     @info_property
     def root_body_name(self):
@@ -238,16 +398,28 @@ class LYTRobot(LocoEnv):
         data = mujoco.MjData(self.model)
         observations, next_observations, dones = [], [], []
         q, v = np.asarray(self.th.traj.data.qpos), np.asarray(self.th.traj.data.qvel)
-        for a, b in zip(self.th.traj.data.split_points[:-1], self.th.traj.data.split_points[1:]):
-            selected = np.unique(np.linspace(int(a), int(b)-2, min(self.expert_samples, int(b-a)-1)).astype(int))
+        for clip, (a, b) in enumerate(zip(self.th.traj.data.split_points[:-1], self.th.traj.data.split_points[1:])):
+            a, b = int(a), int(b)
+            loop = self.reference_audit["clips"][clip]["loop"]
+            count = b-a if loop else b-a-1
+            selected = np.unique(np.linspace(a, a+count-1, min(self.expert_samples, count)).astype(int))
             pairs = np.zeros((2, len(selected), full_dim), dtype=np.float32)
             for row, i in enumerate(selected):
                 for side in (0, 1):
-                    data.qpos[:], data.qvel[:] = q[i+side], v[i+side]
-                    mujoco.mj_forward(self.model, data)
-                    pairs[side, row, indices] = feature.get_obs_and_update_state(self, self.model, data, None, np)[0]
+                    # Take real temporal neighbours, including the walking
+                    # cycle boundary; never pair independent sampled rows.
+                    current = a+(i+side-a) % (b-a) if loop else i+side
+                    past = (a+(current-feature.history_offset-a) % (b-a) if loop
+                            else max(a, current-feature.history_offset))
+                    frames = (past, current) if feature.history_offset else (current,)
+                    motion = []
+                    for index in frames:
+                        data.qpos[:], data.qvel[:] = q[index], v[index]
+                        mujoco.mj_forward(self.model, data)
+                        motion.append(feature.kinematic_features(self, data, np))
+                    pairs[side, row, indices] = np.concatenate(motion)
             observations.append(pairs[0]); next_observations.append(pairs[1])
-            done = (selected == int(b)-2).astype(np.float32)
+            done = np.zeros(len(selected), dtype=np.float32) if loop else (selected == b-2).astype(np.float32)
             dones.append(done)
         done = jnp.asarray(np.concatenate(dones))
         return TrajectoryTransitions(jnp.asarray(np.concatenate(observations)),

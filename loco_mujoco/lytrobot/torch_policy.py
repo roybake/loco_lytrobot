@@ -26,8 +26,26 @@ class SensorActor(nn.Module):
         return x
 
 
+class RecurrentSensorActor(nn.Module):
+    def __init__(self, observation_dim, action_dim, hidden_layers, recurrent_hidden_dim=128, **unused):
+        super().__init__()
+        self.recurrent = nn.GRUCell(observation_dim, recurrent_hidden_dim)
+        sizes = [recurrent_hidden_dim, *hidden_layers, action_dim]
+        self.layers = nn.ModuleList(nn.Linear(a, b) for a, b in zip(sizes, sizes[1:]))
+
+    def forward(self, observations, hidden_state):
+        hidden = self.recurrent(observations, hidden_state)
+        x = hidden
+        for index, layer in enumerate(self.layers):
+            x = layer(x)
+            if index+1 < len(self.layers):
+                x = torch.nn.functional.elu(x)
+        return torch.tanh(x), hidden
+
+
 def load_actor(path):
     data = read_pt(path)
-    actor = SensorActor(**data["actor_config"])
+    actor_type = RecurrentSensorActor if data["actor_config"].get("recurrent", False) else SensorActor
+    actor = actor_type(**data["actor_config"])
     actor.load_state_dict(data["actor_state_dict"])
     return actor.eval(), data

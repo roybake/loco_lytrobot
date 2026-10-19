@@ -1,7 +1,9 @@
 algorithm: amp
 environment:
   task: amp
+  collision: mesh
   reference:
-    path: robot/reference_data/walk1_mjcf.npz
+    path: robot/reference_data/walk1_lyt_contact.npz
+    clip_to_joint_limits: false
   terrain:
     types: [slope_up]

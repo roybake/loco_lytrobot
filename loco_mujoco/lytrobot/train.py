@@ -1,5 +1,6 @@
 """Checkpointed training using the repository's AMPJax/PPOJax algorithms."""
 import argparse
+from collections import deque
 import gc
 import hashlib
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import time
+from types import SimpleNamespace
 
 # Set before the first JAX import, allowing coexistence with other GPU jobs.
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
@@ -17,6 +19,7 @@ from omegaconf import OmegaConf
 
 from loco_mujoco.algorithms import AMPJax, PPOJax
 from .env import LYTRobot, MjxLYTRobot
+from .amp import LYTReferenceAMPJax
 from .model import PROJECT_ROOT
 from .motion import save_audit
 from .checkpoints import (ACTIVATIONS, checkpoint_run_directory, create_run_directory,
@@ -55,6 +58,10 @@ def validate_config(config):
         raise ValueError("Training batch/checkpoint dimensions must be positive")
     if batch % e.num_minibatches or e.total_timesteps < batch:
         raise ValueError("Rollout batch must divide into minibatches; total_timesteps must cover one rollout")
+    if config.environment.get("student_policy", False) and e.num_envs % e.num_minibatches:
+        raise ValueError("Recurrent PPO minibatches must divide num_envs to preserve complete time sequences")
+    if config.environment.get("student_policy", False) and e.activation != "elu":
+        raise ValueError("The lytrobot-amp student architecture uses ELU hidden layers")
     if e.activation not in ACTIVATIONS:
         raise ValueError(f"PT/ONNX export supports activations: {', '.join(ACTIVATIONS)}")
     config.control_frequency_hz = float(config.get("control_frequency_hz", 100))
@@ -72,8 +79,8 @@ def observation_contract(env):
     controller = env._control_func
     reference_hash = (hashlib.sha256(np.asarray(env.reference_tendon_commands, dtype="<f4").tobytes()).hexdigest()
                       if env.task == "deepmimic" else None)
-    return {"imu_names": list(sensor.imu_names), "history_steps": sensor.history_steps,
-            "frame_dim": sensor.frame_dim, "actor_dim": sensor.dim,
+    contract = {"imu_names": list(sensor.imu_names), "history_steps": sensor.history_steps,
+            "frame_dim": sensor.frame_dim, "actor_dim": len(env.obs_container.get_obs_ind_by_group("actor")),
             "full_observation_dim": env.info.observation_space.shape[0],
             "actuator_names": [env.model.actuator(i).name for i in range(env.model.nu)],
             "control_ranges": env.model.actuator_ctrlrange.tolist(), "dt": env.dt,
@@ -92,8 +99,25 @@ def observation_contract(env):
             },
             "control_frequency_hz": 1/env.dt,
             "task": env.task, "actor_indices": env.obs_container.get_obs_ind_by_group("actor").tolist(),
-            "critic_indices": env.obs_container.get_obs_ind_by_group("critic").tolist(),
+            "critic_indices": env.obs_container.get_obs_ind_by_group(
+                "student_context" if env.student_policy else "critic").tolist(),
             "discriminator_indices": env.obs_container.get_obs_ind_by_group("discriminator").tolist()}
+    if env.student_policy:
+        contract.update({"recurrent": True,
+                         "include_tendon_velocity": True,
+                         "tendon_velocity_scale": sensor.tendon_velocity_scale,
+                         "tendon_velocity_filter_alpha": sensor.tendon_velocity_filter_alpha,
+                         "frame_order": ["imu", "tendon_lengths", "tendon_velocity", "previous_action", "gait_command"],
+                         "gait_lookahead_seconds": [0.0, 0.1, 0.2],
+                         "reference_commands_sha256": hashlib.sha256(
+                             env._reward_function.reference_tendon_commands.astype("<f4").tobytes()).hexdigest()})
+    return contract
+
+
+def weighted_mean(values, counts):
+    values, counts = np.asarray(values, dtype=float), np.asarray(counts, dtype=float)
+    valid = np.isfinite(values) & (counts > 0)
+    return float(np.average(values[valid], weights=counts[valid])) if valid.any() else None
 
 
 def run(config, output=None, dry_run=False, resume=None):
@@ -104,13 +128,21 @@ def run(config, output=None, dry_run=False, resume=None):
     devices = jax.devices()
     print(f"[设备] JAX backend={jax.default_backend()}；"
           f"{', '.join(device.device_kind for device in devices)}", flush=True)
-    cls = LYTRobot if dry_run else MjxLYTRobot
-    env = cls(**OmegaConf.to_container(config.environment, resolve=True), headless=True)
+    env_params = OmegaConf.to_container(config.environment, resolve=True)
+    env = (LYTRobot(**env_params, headless=True) if dry_run else
+           MjxLYTRobot(**env_params, headless=True, n_envs=int(config.experiment.num_envs)))
+    if not dry_run:
+        print(f"[仿真] MJX-{env.sys.impl.value}；"
+              "图模式 WARP_STAGED_EX；"
+              f"接触容量按 {config.experiment.num_envs} 个并行环境分配", flush=True)
     save_audit(env.reference_audit, output / "reference_audit.json")
     contract = observation_contract(env)
     (output / "observation_contract.json").write_text(json.dumps(contract, indent=2) + "\n")
     if env.task == "deepmimic":
-        np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands)
+        np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands,
+                 clock_features=env.obs_container["clock"].reference_features(env))
+    if env.student_policy:
+        np.savez(output / "control_reference.npz", normalized_commands=env._reward_function.reference_tendon_commands)
     projected = [r["terrain"] for r in env.reference_audit["clips"] if r["projected"]]
     print(f"{config.algorithm}: {contract['actor_dim']} actor inputs, {len(contract['actuator_names'])} tendon outputs, dt={env.dt}", flush=True)
     if projected:
@@ -126,6 +158,8 @@ def run(config, output=None, dry_run=False, resume=None):
         print("CPU reset/step and motion audit passed", flush=True)
         return output
     algorithm = AMPJax if config.algorithm == "amp" else PPOJax
+    if config.algorithm == "amp" and config.environment.get("reward_type") == "LYTReferenceReward":
+        algorithm = LYTReferenceAMPJax
     state = None
     rollout_state = None
     resume_rng = None
@@ -176,9 +210,14 @@ def run(config, output=None, dry_run=False, resume=None):
         start = time.monotonic()
         conf = executable = None
         conf_signature = executable_slot = None
+        # A single rollout only sees the episodes that happen to end inside it,
+        # so its mean return jumps with the episode-length mix. Report and
+        # select checkpoints by the episode-weighted average of recent updates.
+        average_window = int(config.get("wandb", {}).get("smoothing_window_updates", 20))
+        recent = deque(maxlen=average_window)
         progress = TrainingProgress(tracker, output, batch, total_updates,
                                     int(config.get("console_interval_updates", 10)),
-                                    timestep_offset=timestep_offset)
+                                    timestep_offset=timestep_offset, average_window=average_window)
         print(f"[计划] {config.experiment.num_envs} 个并行环境，每次 PPO 更新 {batch:,} 步；"
               f"每 {config.checkpoint_updates} 次更新保存检查点", flush=True)
         with progress:
@@ -235,7 +274,12 @@ def run(config, output=None, dry_run=False, resume=None):
                 completed_timesteps = timestep_offset+completed_updates*batch
                 progress.set_phase("保存检查点")
                 metrics = result["training_metrics"]
-                score = mean_episode_return(metrics)
+                chunk_return = weighted_mean(metrics.mean_episode_return, metrics.completed_episodes)
+                recent.extend(zip(np.atleast_1d(np.asarray(metrics.mean_episode_return)),
+                                  np.atleast_1d(np.asarray(metrics.mean_episode_length)),
+                                  np.atleast_1d(np.asarray(metrics.completed_episodes))))
+                returns, lengths, counts = (np.asarray(column) for column in zip(*recent))
+                score = mean_episode_return(SimpleNamespace(mean_episode_return=returns, completed_episodes=counts))
                 is_best = (not (output / "best.pt").exists()
                            or (score is not None and (best_score is None or score > best_score)))
                 if is_best:
@@ -255,11 +299,15 @@ def run(config, output=None, dry_run=False, resume=None):
                 temporary.write_text(json.dumps(progress_data, indent=2) + "\n")
                 temporary.replace(output / "progress.json")
                 with (output / "metrics.jsonl").open("a") as stream:
-                    def finite_mean(values):
-                        values = np.asarray(values)
-                        finite = values[np.isfinite(values)]
-                        return float(finite.mean()) if finite.size else None
-                    record = {**progress_data, "episode_length": finite_mean(metrics.mean_episode_length)}
+                    # episode_return/episode_length: averages over the last
+                    # average_window updates; *_chunk: this checkpoint only.
+                    record = {**progress_data, "episode_length": weighted_mean(lengths, counts),
+                              "average_window_updates": len(recent),
+                              "episode_return_chunk": chunk_return,
+                              "episode_length_chunk": weighted_mean(metrics.mean_episode_length,
+                                                                    metrics.completed_episodes),
+                              "completed_episodes": int(np.sum(metrics.completed_episodes)),
+                              "step_reward": float(np.mean(np.asarray(metrics.mean_step_reward)))}
                     if config.algorithm == "amp":
                         record["discriminator_policy"] = float(np.mean(np.asarray(metrics.discriminator_output_policy)))
                         record["discriminator_expert"] = float(np.mean(np.asarray(metrics.discriminator_output_expert)))

@@ -18,7 +18,7 @@ from loco_mujoco.lytrobot.train import load_config, observation_contract
 
 
 def save_test_models(tmp_path):
-    config = load_config("deepmimic", ["experiment.hidden_layers=[16,16]", "experiment.total_timesteps=4096",
+    config = load_config("deepmimic", ["experiment.hidden_layers=[16,16]", "experiment.total_timesteps=8192",
                                      "experiment.num_envs=128"])
     env = LYTRobot(**OmegaConf.to_container(config.environment, resolve=True), headless=True)
     conf = PPOJax.init_agent_conf(env, config)

@@ -40,28 +40,28 @@ def reference_state(env, phase):
 def cpu_and_jax(env, data, carry):
     terminal = env._terminal_state_handler
 
-    def measure(q, v, x, geom_xpos, geom_xmat, backend):
+    def measure(q, v, x, geom_xpos, geom_xmat, sensordata, backend):
         contacts = SimpleNamespace(geom=backend.asarray(data.contact.geom),
                                    dist=backend.asarray(data.contact.dist),
                                    frame=backend.asarray(data.contact.frame))
         d = SimpleNamespace(qpos=q, qvel=v, xpos=x, geom_xpos=geom_xpos,
-                            geom_xmat=geom_xmat, contact=contacts)
+                            geom_xmat=geom_xmat, sensordata=sensordata, contact=contacts)
         absorbing = terminal.check(env, d, carry, backend)
         reward = env._reward_function(None, None, None, absorbing, {}, env, env.model, d, carry, backend)[0]
         return (reward, absorbing, terminal.route_failed(env, d, carry, backend),
                 terminal.motion_failed(env, d, carry, backend))
 
-    cpu = measure(data.qpos, data.qvel, data.xpos, data.geom_xpos, data.geom_xmat, np)
-    compiled = jax.jit(lambda q, v, x, gx, gm: measure(q, v, x, gx, gm, jnp))
+    cpu = measure(data.qpos, data.qvel, data.xpos, data.geom_xpos, data.geom_xmat, data.sensordata, np)
+    compiled = jax.jit(lambda q, v, x, gx, gm, sd: measure(q, v, x, gx, gm, sd, jnp))
     gpu = compiled(*(jnp.asarray(value) for value in
-                     (data.qpos, data.qvel, data.xpos, data.geom_xpos, data.geom_xmat)))
+                     (data.qpos, data.qvel, data.xpos, data.geom_xpos, data.geom_xmat, data.sensordata)))
     np.testing.assert_allclose(cpu, gpu, atol=3e-5)
     return cpu
 
 
 def reference_reward(env, phase):
-    due = np.any(env.reference_footstep_frames[phase] == phase)
-    return 1.0+env._reward_function.footstep_weight*due
+    # Weights are normalized: exact tracking earns 1 at every phase.
+    return 1.0
 
 
 def test_route_lag_reduces_reward_without_terminating_on_cpu_and_jax(tracking_env):
@@ -91,7 +91,10 @@ def test_collapsed_legs_lose_reward_without_cutting_the_episode(tracking_env):
     mujoco.mj_forward(env.model, data)
     assert not env._terminal_state_handler.health_failed(env, data, np)
     reward, failed, route_failed, motion_failed = cpu_and_jax(env, data, carry)
-    assert reward < 0.5 and not failed and motion_failed and not route_failed
+    # Additive terms: the pose credit is lost, root route and speed are
+    # still tracked.
+    assert reward < 1-0.9*env._reward_function.weights["pose"]
+    assert not failed and motion_failed and not route_failed
 
 
 def test_left_and_right_feet_cannot_be_exchanged(tracking_env):
@@ -109,8 +112,7 @@ def test_one_bad_joint_cannot_be_hidden_by_other_joints(tracking_env):
     data.qpos[env.tracking_qpos_indices[3]] += 0.61
     # Keep foot errors zero to isolate the joint reward penalty.
     reward, failed, route_failed, motion_failed = cpu_and_jax(env, data, carry)
-    expected = (reference_reward(env, 500)-0.65*(1-np.exp(-2.0*0.61**2))
-                -env._reward_function.joint_error_weight*0.61**2)
+    expected = reference_reward(env, 500)-env._reward_function.weights["pose"]*(1-np.exp(-2.0*0.61**2))
     assert reward == pytest.approx(expected, abs=3e-5)
     assert not failed and motion_failed and not route_failed
 
@@ -144,7 +146,8 @@ def test_velocity_error_is_summed_over_the_demonstrated_hinges(tracking_env):
     data, carry = reference_state(env, 500)
     data.qvel[env.tracking_qvel_indices] += 2.0
     reward, failed, _, _ = cpu_and_jax(env, data, carry)
-    expected = reference_reward(env, 500)-0.1+0.1*np.exp(-0.1*12*2**2)
+    weight = env._reward_function.weights["velocity"]
+    expected = reference_reward(env, 500)-weight+weight*np.exp(-0.1*12*2**2)
     assert reward == pytest.approx(expected, abs=3e-5)
     assert not failed
 
@@ -222,11 +225,15 @@ def test_privileged_targets_follow_the_next_same_foot_landing(tracking_env):
                                    env.reference_footsteps[frame, side], atol=1e-7)
         np.testing.assert_allclose(features[side, 12:], [1, frame == phase, (frame-phase)*env.dt])
     obs, _ = env.obs_container["privileged"].get_obs_and_update_state(env, env.model, data, carry, np)
-    np.testing.assert_allclose(obs[-30:], features.ravel())
-    assert env.obs_container["privileged"].dim == env.model.nq+env.model.nv+3+env.model.nu+30
+    np.testing.assert_allclose(obs[-56:-26], features.ravel())
+    assert env.obs_container["privileged"].dim == env.model.nq+env.model.nv+3+env.model.nu+56
+    assert obs.shape == (env.obs_container["privileged"].dim,)
+    np.testing.assert_allclose(obs[-26:-4], 0, atol=1e-6)
+    np.testing.assert_array_equal(obs[-4:-2], env.reference_contacts[phase])
+    np.testing.assert_array_equal(obs[-2:], env.reference_contacts[phase])
     actor = env.obs_container.get_obs_ind_by_group("actor")
     critic = env.obs_container.get_obs_ind_by_group("critic")
-    np.testing.assert_array_equal(actor, np.arange(365))
+    np.testing.assert_array_equal(actor, np.arange(423))
     assert not set(actor).intersection(critic)
     # Reference-state initialization and the final route tick use these same
     # indices, without wrapping a target back to the start of the route.
@@ -234,6 +241,40 @@ def test_privileged_targets_follow_the_next_same_foot_landing(tracking_env):
         data, carry = reference_state(env, phase)
         observation = footstep_observation(env, data, carry, np)
         assert np.isfinite(observation).all()
+
+
+@pytest.mark.parametrize("phase", [0, 500, -1])
+def test_clock_and_tracking_observations_match_on_cpu_and_jax(tracking_env, phase):
+    from mujoco import mjx
+
+    env = tracking_env
+    phase = phase % env.th.len_trajectory(0)
+    data, carry = reference_state(env, phase)
+    clock = env.obs_container["clock"]
+    privileged = env.obs_container["privileged"]
+    original_clock = clock.get_obs_and_update_state(env, env.model, data, carry, np)[0]
+    data.qpos[env.tracking_qpos_indices[0]] += 0.1
+    data.qpos[:3] += [0.05, -0.03, 0.02]
+    mujoco.mju_mulQuat(data.qpos[3:7], np.array([np.cos(0.05), 0, 0, np.sin(0.05)]),
+                      data.qpos[3:7].copy())
+    mujoco.mj_forward(env.model, data)
+    cpu = (clock.get_obs_and_update_state(env, env.model, data, carry, np)[0],
+           privileged.get_obs_and_update_state(env, env.model, data, carry, np)[0])
+    np.testing.assert_array_equal(cpu[0], original_clock)
+    assert cpu[0].shape == (58,)
+    np.testing.assert_allclose(cpu[1][-26], 0.1, atol=1e-6)
+    np.testing.assert_allclose(cpu[1][-14:-11], [0.05, -0.03, 0.02], atol=1e-6)
+    np.testing.assert_allclose(cpu[1][-11], 0.1, atol=1e-5)
+    compiled = jax.jit(lambda d: (
+        clock.get_obs_and_update_state(env, env.model, d, carry, jnp)[0],
+        privileged.get_obs_and_update_state(env, env.model, d, carry, jnp)[0]))
+    gpu = compiled(mjx.put_data(env.model, data))
+    for actual, expected in zip(gpu, cpu):
+        np.testing.assert_allclose(actual, expected, atol=1e-4)
+    if phase == env.th.len_trajectory(0)-1:
+        np.testing.assert_array_equal(cpu[0][-6:], 0)
+        np.testing.assert_array_equal(cpu[0][16:24].reshape(4, 2),
+                                      np.tile(env.reference_contacts[-1], (4, 1)))
 
 
 def test_final_swing_has_no_fabricated_landing():
@@ -245,16 +286,36 @@ def test_final_swing_has_no_fabricated_landing():
     np.testing.assert_array_equal(targets[frames < 0], 0)
 
 
-def test_large_joint_errors_keep_their_signed_penalty(tracking_env):
+def test_large_joint_errors_lower_reward_but_never_below_zero(tracking_env):
+    # A negative step reward would make falling (reward 0) preferable to
+    # continuing after a deviation.
     env = tracking_env
     rewards = []
-    for error in (0.5, 1.0):
+    for error in (0.0, 0.5, 1.0):
         data, carry = reference_state(env, 500)
         data.qpos[env.tracking_qpos_indices] += error
         reward, failed, _, _ = cpu_and_jax(env, data, carry)
         assert not failed
         rewards.append(reward)
-    assert rewards[1] < rewards[0] < 0
+    assert 0 <= rewards[2] < rewards[1] < rewards[0]
+
+
+def test_root_speed_lag_lowers_reward(tracking_env):
+    env = tracking_env
+    data, carry = reference_state(env, 500)
+    data.qvel[0] -= 0.5
+    reward, failed, _, _ = cpu_and_jax(env, data, carry)
+    weight = env._reward_function.weights["root_velocity"]
+    assert reward == pytest.approx(reference_reward(env, 500)-weight+weight*np.exp(-4.0*0.5**2), abs=3e-5)
+    assert not failed
+
+
+def test_reward_weights_are_validated(tracking_env):
+    from loco_mujoco.lytrobot.components import LYTReward
+    with pytest.raises(ValueError, match="Unknown reward weights"):
+        LYTReward(tracking_env, weights={"stride": 1.0})
+    with pytest.raises(ValueError, match="weights.pose"):
+        LYTReward(tracking_env, weights={"pose": -1.0})
 
 
 @pytest.mark.parametrize("name", ["max_root_error", "max_foot_error", "max_joint_error"])

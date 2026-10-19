@@ -1,5 +1,6 @@
 """Name based conversion, resampling and mechanical-limit audit of local clips."""
 import json
+from fractions import Fraction
 from pathlib import Path
 
 import mujoco
@@ -76,6 +77,9 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
         names = source["joint_names"].tolist()
         qpos, qvel = source["qpos"].copy(), source["qvel"].copy()
         frequency = float(source["frequency"])
+        loop = bool(source["loop"]) if "loop" in source else False
+        translation = np.r_[source["cycle_translation"], 0.0] if loop else np.zeros(3)
+        contacts = source["foot_contact"].copy() if "foot_contact" in source else None
     if len(names) != len(set(names)) or names[0] != "root":
         raise ValueError(f"{path}: expected unique names and a root free joint first")
     if (qpos.shape[1] != 7 + len(names) - 1 or qvel.shape != (len(qpos), 6 + len(names) - 1)
@@ -99,11 +103,45 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
     unsupported_missing = [name for name in missing if not name.startswith("mtp_angle_")]
     if unsupported_missing:
         raise ValueError(f"{path}: missing required joints {unsupported_missing}")
+    if loop:
+        endpoint = q[0].copy()
+        endpoint[:3] += translation
+        q = np.concatenate((q, endpoint[None]))
+        v = np.concatenate((v, v[:1]))
+        if contacts is not None:
+            contacts = np.concatenate((contacts, contacts[:1]))
     knees = [model.joint("knee_angle_"+side).qposadr[0] for side in ("r", "l")]
     times, timing_audit = reference_frame_times(q[:, knees], frequency, knee_flexion_slowdown)
-    # Keep an endpoint that lands exactly on a control tick despite roundoff.
-    target = np.arange(int(np.floor(times[-1] / dt + 1e-9)) + 1) * dt
-    target = np.minimum(target, times[-1])
+    repetitions = 1
+    cycle_duration = float(times[-1])
+    if loop:
+        # Unique cycle samples need a translated endpoint for interpolation.
+        # Repeat whole cycles until the boundary lies on a control tick: the
+        # 0.765 s walking cycle repeats twice at 100 Hz, without retiming it.
+        ticks = Fraction(cycle_duration/dt).limit_denominator(1000)
+        repetitions = ticks.denominator
+        duration = cycle_duration*repetitions
+        if not np.isclose(duration/dt, round(duration/dt), rtol=0, atol=1e-8):
+            raise ValueError(f"{path}: loop duration does not align with control dt={dt}")
+        cycles = []
+        for i in range(repetitions):
+            cycle = q[:-1].copy()
+            cycle[:, :3] += i*translation
+            cycles.append(cycle)
+        endpoint = q[-1].copy()
+        endpoint[:3] += (repetitions-1)*translation
+        q = np.concatenate((*cycles, endpoint[None]))
+        v = np.concatenate((np.tile(v[:-1], (repetitions, 1)), v[-1:]))
+        if contacts is not None:
+            contacts = np.concatenate((np.tile(contacts[:-1], (repetitions, 1)), contacts[-1:]))
+        times = np.concatenate((*[times[:-1]+i*cycle_duration for i in range(repetitions)], [duration]))
+        target = np.arange(round(duration/dt))*dt
+    else:
+        # Keep an endpoint that lands exactly on a control tick despite roundoff.
+        target = np.arange(int(np.floor(times[-1] / dt + 1e-9)) + 1) * dt
+        target = np.minimum(target, times[-1])
+    if contacts is not None:
+        contacts = contacts[np.searchsorted(times, target, side="right")-1]
     resampled = interp1d(times, q, axis=0)(target)
     quaternion = q[:, 3:7]
     norm = np.linalg.norm(quaternion, axis=1, keepdims=True)
@@ -136,8 +174,16 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
     source_velocity = interp1d(times, v, axis=0)(target)
     v = np.empty((len(q), model.nv))
     for i in range(len(q)):
-        a, b = max(0, i-1), min(len(q)-1, i+1)
-        mujoco.mj_differentiatePos(model, v[i], (b-a)*dt, q[a], q[b])
+        if loop:
+            previous, following = q[(i-1) % len(q)].copy(), q[(i+1) % len(q)].copy()
+            if i == 0:
+                previous[:3] -= repetitions*translation
+            if i == len(q)-1:
+                following[:3] += repetitions*translation
+            mujoco.mj_differentiatePos(model, v[i], 2*dt, previous, following)
+        else:
+            a, b = max(0, i-1), min(len(q)-1, i+1)
+            mujoco.mj_differentiatePos(model, v[i], (b-a)*dt, q[a], q[b])
     anchored_xy = bool(np.max(np.ptp(qpos[:, :2], axis=0)) < 1e-6)
     if preserve_root_xy_velocity and anchored_xy:
         # walk1 stores its root at XY=0 but includes the original translational
@@ -145,8 +191,12 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
         v[:, :2] = source_velocity[:, :2]
     return q.astype(np.float32), v.astype(np.float32), {
         "source": str(Path(path).resolve()), "source_frequency": frequency,
-        "source_duration_s": float((len(qpos)-1)/frequency),
-        "keyframe_duration_s": float(times[-1]), "playback_duration_s": float(target[-1]),
+        "source_duration_s": float((len(qpos) if loop else len(qpos)-1)/frequency),
+        "keyframe_duration_s": float(times[-1]),
+        "playback_duration_s": float(times[-1] if loop else target[-1]),
+        "loop": loop, "cycle_duration_s": cycle_duration if loop else None,
+        "loop_repetitions": repetitions, "cycle_translation_m": translation.tolist() if loop else None,
+        "foot_contact": contacts.tolist() if contacts is not None else None,
         "knee_flexion_slowdown": {"settings": dict(knee_flexion_slowdown or {}), **timing_audit},
         "frames": len(q), "filled_passive_joints": missing,
         "projected": bool(clip_to_joint_limits and violations), "joint_limit_violations": violations,
@@ -166,7 +216,7 @@ def make_trajectory(model, task, dt, reference=None):
     root_x_offset = float(reference.get("root_x_offset", 0.0))
     qs, vs, split, reports = [], [], [0], []
     for kind in kinds:
-        default_path = ROBOT_ROOT / "reference_data" / "walk1_mjcf.npz" if task == "amp" else root / "stairs_supported.npz"
+        default_path = ROBOT_ROOT / "reference_data" / "walk1_lyt_contact.npz" if task == "amp" else root / "stairs_supported.npz"
         path = Path(reference.get("path", default_path))
         q, v, report = load_clip(path, model, dt, reference.get("clip_to_joint_limits", False),
                                   offset=(root_x_offset, 0.0, 0.0),

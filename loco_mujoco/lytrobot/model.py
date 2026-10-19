@@ -5,37 +5,27 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 
+from .contacts import FOOT_GEOM_NAMES, add_contact_sensors
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ROBOT_ROOT = PROJECT_ROOT / "robot"
+MODEL_FILES = {"amp": "MJCFmodelfinal.xml", "deepmimic": "MJCFmodel_stair.xml"}
 IMU_NAMES = ("root", "femur_r", "tibia_r", "foot_r", "femur_l", "tibia_l", "foot_l")
 LANE_Y = {"flat": 0.0, "rough": 60.0, "slope_up": 120.0, "slope_down": 140.0}
+TERRAIN_FILES = {"rough": "rough.xml", "slope_up": "slope.xml", "slope_down": "slope.xml"}
 
 
-def import_terrain(spec, path, prefix, y_offset=0.0, rough_transition=True):
-    """Import terrain assets/geoms while ignoring foreign robot includes.
-
-    The supplied rough/gap/pit XMLs include a G1 model that isn't in this
-    project. Loading their world geometry separately preserves the LYT robot.
-    """
+def import_terrain(spec, path, prefix, y_offset=0.0):
+    """Import the current terrain's inline heightfields and world geometry."""
     path = Path(path).resolve()
     xml = ET.parse(path)
     assets = {}
     for field in xml.findall("./asset/hfield"):
-        if path.name == "rough.xml" and rough_transition:
-            transition = path.parent / "rough_transition.bin"
-            if not transition.is_file():
-                raise FileNotFoundError(f"{transition}; run python -m loco_mujoco.lytrobot.prepare_terrains")
-            field.set("file", str(transition))
-        asset_path = (path.parent / field.get("file")).resolve()
-        if not asset_path.is_file():
-            # rough.xml refers to ../height_field.png; the delivered image is
-            # beside the XML. Resolve the relocated asset, preserving samples.
-            asset_path = path.parent / Path(field.get("file")).name
-        if not asset_path.is_file():
-            raise FileNotFoundError(asset_path)
         name = prefix + "_" + field.get("name")
-        spec.add_hfield(name=name, file=str(asset_path), size=np.fromstring(field.get("size"), sep=" "))
+        spec.add_hfield(name=name, size=np.fromstring(field.get("size"), sep=" "),
+                        nrow=int(field.get("nrow")), ncol=int(field.get("ncol")),
+                        userdata=np.fromstring(field.get("elevation"), sep=" "))
         assets[field.get("name")] = name
     for index, geom in enumerate(xml.findall("./worldbody/geom")):
         if geom.get("name") == "floor":
@@ -63,11 +53,19 @@ def import_terrain(spec, path, prefix, y_offset=0.0, rough_transition=True):
 
 
 def build_spec(task="amp", collision="box", terrain=None, robot_dir=None):
+    if task not in MODEL_FILES:
+        raise ValueError("task must be amp or deepmimic")
     root = Path(robot_dir).resolve() if robot_dir else ROBOT_ROOT
-    spec = mujoco.MjSpec.from_file(str(root / "MJCFmodelposition.xml"))
+    spec = mujoco.MjSpec.from_file(str(root / MODEL_FILES[task]))
     # Always resolve assets independently of the working directory.
     for mesh in spec.meshes:
         mesh.file = str(root / Path(mesh.file).name)
+    # Use the foot mesh names for collision lookup and contact sensors.
+    for geom in spec.geoms:
+        if geom.type == mujoco.mjtGeom.mjGEOM_MESH and geom.meshname in FOOT_GEOM_NAMES:
+            geom.name = geom.meshname
+    for geom in spec.worldbody.geoms:
+        geom.group = 2
     if collision not in ("box", "mesh"):
         raise ValueError("collision must be box or mesh")
     if collision == "box":
@@ -85,26 +83,30 @@ def build_spec(task="amp", collision="box", terrain=None, robot_dir=None):
                 pos=[0.06163, -0.002783 if side == "r" else 0.002783, -0.00899],
                 quat=quat, mass=0, contype=1, conaffinity=1, condim=3,
                 margin=0.0, gap=0.0,
-                friction=[1, 0.01, 0.001], rgba=[0.8, 0.5, 0.1, 0.25])
+                friction=[1, 0.01, 0.001], rgba=[0.8, 0.5, 0.1, 0.0])
     floor = spec.geom("floor")
     floor.condim = 3
     floor.friction = [1.0, 0.01, 0.001]
     terrain = dict(terrain or {})
-    if task == "deepmimic":
-        # Import only terrain: the stair XML contains another robot with
-        # different joint limits and must never replace the physical model.
-        import_terrain(spec, root / "terrains" / "stairs.xml", "stairs")
-    elif task == "amp":
+    # The DeepMimic model already contains its staircase and platform.
+    if task == "amp":
         for kind in terrain.get("types", ["flat", "slope_up", "slope_down", "rough"]):
             if kind == "flat":
                 continue
-            file = terrain.get("files", {}).get(kind, root / "terrains" / (kind + ".xml"))
+            file = terrain.get("files", {}).get(kind, root / "terrains" / TERRAIN_FILES[kind])
             file = Path(file)
             if not file.is_absolute():
                 file = PROJECT_ROOT / file
-            import_terrain(spec, file, kind, LANE_Y[kind], terrain.get("smooth_ground_interfaces", True))
-    else:
-        raise ValueError("task must be amp or deepmimic")
+            import_terrain(spec, file, kind, LANE_Y[kind])
+    # Robot contact geometry is restricted to the supplied feet and toes.
+    for geom in spec.geoms:
+        if geom.parent.name != "world" and geom.name not in FOOT_GEOM_NAMES:
+            geom.contype = geom.conaffinity = 0
+        # Warp MULTICCD requires zero margins for box/mesh contacts. Apply
+        # after terrain assembly so CPU and GPU use the same contact surface.
+        if geom.contype or geom.conaffinity:
+            geom.margin = geom.gap = 0.0
+    add_contact_sensors(spec)
     return spec
 
 

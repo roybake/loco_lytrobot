@@ -55,7 +55,9 @@ class CounterEnvironment:
         return observation, reward, zero.astype(bool), zero.astype(bool), {}, next_state
 
 
-def test_finished_reference_does_not_bootstrap_from_next_episode(monkeypatch):
+@pytest.mark.parametrize("epochs,vf_clip_eps,expected", [
+    (1, 0.0, 4.8), (3, 0.0, 4.4295), (3, None, 4.4295), (3, 0.05, 4.8)])
+def test_finished_reference_does_not_bootstrap_from_next_episode(monkeypatch, epochs, vf_clip_eps, expected):
     from loco_mujoco.algorithms.common.dataclasses import TrainState
 
     class OneStepReference(CounterEnvironment):
@@ -68,7 +70,8 @@ def test_finished_reference_does_not_bootstrap_from_next_episode(monkeypatch):
     config = load_config("deepmimic", ["experiment.actor_obs_group=null", "experiment.critic_obs_group=null",
         "experiment.hidden_layers=[8,8]", "experiment.num_envs=2", "experiment.num_steps=1",
         "experiment.num_minibatches=1", "experiment.total_timesteps=2",
-        "experiment.update_epochs=1", "experiment.ent_coef=0"])
+        f"experiment.update_epochs={epochs}", "experiment.ent_coef=0",
+        f"experiment.vf_clip_eps={'null' if vf_clip_eps is None else vf_clip_eps}"])
     conf = PPOJax.init_agent_conf(env, config)
     conf = conf.__class__(config=conf.config, network=conf.network, tx=optax.sgd(0.1))
     variables = conf.network.init(jax.random.PRNGKey(0), jnp.zeros(4))
@@ -81,7 +84,7 @@ def test_finished_reference_does_not_bootstrap_from_next_episode(monkeypatch):
     value_bias = result["agent_state"].train_state.params["FullyConnectedNet_1"]["Dense_2"]["bias"]
     # One final reward of 1 must pull V=5 down. Bootstrapping from the next
     # episode's V=5 would instead increase the estimate toward 1 + gamma*5.
-    assert float(value_bias[0]) == pytest.approx(4.8, abs=1e-6)
+    assert float(value_bias[0]) == pytest.approx(expected, abs=1e-6)
 
 
 @pytest.mark.parametrize("algorithm,profile", [(PPOJax, "deepmimic"), (AMPJax, "amp")])

@@ -214,7 +214,7 @@ class Mujoco:
 
         # reset all stateful entities
         self._data, self._additional_carry = self.obs_container.reset_state(self, self._model, self._data,
-                                                                            self._additional_carry, jnp)
+                                                                            self._additional_carry, np)
         self._obs, self._additional_carry = self._create_observation(self._model, self._data, self._additional_carry)
         self._info = self._reset_info_dictionary(self._obs, self._data, subkey)
         self._cur_step_in_episode = 0

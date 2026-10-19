@@ -134,10 +134,17 @@ def load_checkpoint(location, which="latest"):
         return conf, state, metadata
     data = read_pt(path)
     algorithm = AMPJax if data["algorithm"] == "amp" else PPOJax
+    if data["algorithm"] == "amp" and data["config"]["environment"].get("reward_type") == "LYTReferenceReward":
+        from .amp import LYTReferenceAMPJax
+        algorithm = LYTReferenceAMPJax
     # The serialized optimizer recipe describes the actual saved state. Keep
     # the full requested recipe separately, including chunked LR annealing.
     serialized = _numpy_tree(data["agent"])
-    serialized["agent_conf"]["network"] = ActorCritic(**serialized["agent_conf"]["network"])
+    if data["config"]["environment"].get("student_policy", False):
+        from .student import StudentActorCritic
+        serialized["agent_conf"]["network"] = StudentActorCritic(**serialized["agent_conf"]["network"])
+    else:
+        serialized["agent_conf"]["network"] = ActorCritic(**serialized["agent_conf"]["network"])
     if "discriminator" in serialized["agent_conf"]:
         serialized["agent_conf"]["discriminator"] = FullyConnectedNet(**serialized["agent_conf"]["discriminator"])
     conf, state = algorithm.from_dict(serialized)
@@ -148,6 +155,15 @@ def load_checkpoint(location, which="latest"):
 
 
 def actor_arrays(conf, state):
+    if conf.config.environment.get("student_policy", False):
+        params = state.train_state.params
+        arrays = {f"gru_{name}": np.asarray(value, dtype=np.float32)
+                  for name, value in params["recurrent"].items()}
+        for i in range(len(conf.network.hidden_layer_dims)+1):
+            layer = params["actor"][f"Dense_{i}"]
+            arrays[f"kernel_{i}"] = np.asarray(layer["kernel"], dtype=np.float32)
+            arrays[f"bias_{i}"] = np.asarray(layer["bias"], dtype=np.float32)
+        return arrays
     indices = np.asarray(conf.network.actor_obs_ind, dtype=int)
     stats = state.train_state.run_stats["RunningMeanStd_0"]
     layers = state.train_state.params["FullyConnectedNet_0"]
@@ -161,6 +177,15 @@ def actor_arrays(conf, state):
 
 def _actor_state_dict(arrays):
     import torch
+    if "gru_weight_ih" in arrays:
+        weights = {}
+        for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
+            value = arrays[f"gru_{name}"]
+            weights[f"recurrent.{name}"] = torch.from_numpy((value.T if name.startswith("weight") else value).copy())
+        for i in range(sum(name.startswith("kernel_") for name in arrays)):
+            weights[f"layers.{i}.weight"] = torch.from_numpy(arrays[f"kernel_{i}"].T.copy())
+            weights[f"layers.{i}.bias"] = torch.from_numpy(arrays[f"bias_{i}"].copy())
+        return weights
     weights = {"mean": torch.from_numpy(arrays["mean"].copy()),
                "variance": torch.from_numpy(arrays["variance"].copy())}
     for i in range((len(arrays)-2)//2):
@@ -175,6 +200,9 @@ def _module_config(module):
 
 
 def write_onnx(path, arrays, activation, config, contract, actor_indices):
+    if "gru_weight_ih" in arrays:
+        from .student_export import write_student_onnx
+        return write_student_onnx(path, arrays, config, contract, actor_indices)
     import onnx
     from onnx import TensorProto, helper, numpy_helper
     if activation not in ACTIVATIONS:
@@ -205,7 +233,9 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
     helper.set_model_props(model, {"config": json.dumps(config),
         "actor_indices": json.dumps(actor_indices),
         "observation_contract": json.dumps(contract),
-        "input": "actor sensor history only; oldest frame first",
+        "input": ("actor sensor history (oldest frame first), then controller clock features"
+                  if contract.get("task") == "deepmimic" else
+                  "actor sensor history only; oldest frame first"),
         "output": ("normalized tendon length residuals about the phase reference; apply control_contract.json"
                    if contract.get("control_mode") == "reference_length_residual" else
                    "normalized tendon actions before control smoothing and rate limits")})
@@ -224,9 +254,12 @@ def save_checkpoint(output, name, algorithm, conf, state, config, contract, meta
     arrays = actor_arrays(conf, state)
     actor_config = {"activation": str(config.experiment.activation),
                     "hidden_layers": list(config.experiment.hidden_layers),
-                    "observation_dim": len(arrays["mean"]),
+                    "observation_dim": (arrays["gru_weight_ih"].shape[0] if "gru_weight_ih" in arrays
+                                        else len(arrays["mean"])),
                     "action_dim": arrays[f"bias_{len(config.experiment.hidden_layers)}"].size,
                     "actor_indices": np.asarray(conf.network.actor_obs_ind).tolist()}
+    if "gru_weight_ih" in arrays:
+        actor_config.update({"recurrent": True, "recurrent_hidden_dim": conf.network.recurrent_hidden_dim})
     serialized = algorithm.serialize(conf, state)
     serialized["agent_conf"]["network"] = _module_config(conf.network)
     if hasattr(conf, "discriminator"):

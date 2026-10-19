@@ -8,6 +8,7 @@ from flax import struct
 import numpy as np
 import jax
 import jax.numpy as jnp
+import warp as wp
 
 from loco_mujoco.core.mujoco_base import Mujoco, AdditionalCarry
 from loco_mujoco.core.visuals import MujocoViewer
@@ -50,21 +51,20 @@ class MjxState:
 
 class Mjx(Mujoco):
     """
-    Base class for Mujoco environments using JAX.
+    Base class for MuJoCo environments using MJX-Warp through JAX.
 
     Args:
         n_envs (int): Number of environments to run in parallel.
-        use_mjwarp (bool): If True, MjWarp will be used as the simulation backend instead of Mjx.
-        nconmax (int): Maximum number of contacts to allocate for warp
-        njmax (int): Maximum number of constraints to allocate for warp
+        nconmax (int): Contact capacity per environment, pooled across all environments.
+        njmax (int): Constraint capacity per environment.
         **kwargs: Additional arguments to pass to the Mujoco base class.
 
     """
 
     def __init__(self,
-                 use_mjwarp=False,
-                 nconmax=None,
-                 njmax=None,
+                 n_envs=1,
+                 nconmax=256,
+                 njmax=1024,
                  **kwargs):
 
         # call base mujoco env
@@ -73,27 +73,13 @@ class Mjx(Mujoco):
         # add information to mdp_info
         self._mdp_info.mjx_env = True
 
-        # time put model and data
-        self._use_mjwarp = use_mjwarp
-        if self._use_mjwarp:
-            import warnings
-            import time
-            # todo: fix once mjwarp is stable
-            warnings.warn(
-                "mjwarp is experimental and may not work with all environments. "
-                "Resetting is error prone. Training might work, but will not be optimal.",
-                UserWarning
-            )
-            time.sleep(3)
-            self.sys = mjx.put_model(self._model, impl='warp')
-            try:
-                # mujoco-mjx >= 3.14 renamed nconmax to naconmax
-                self._first_data = mjx.make_data(self._model, impl='warp', naconmax=nconmax, njmax=njmax)
-            except TypeError:
-                self._first_data = mjx.make_data(self._model, impl='warp', nconmax=nconmax, njmax=njmax)
-        else:
-            self.sys = mjx.put_model(self._model)
-            self._first_data = mjx.put_data(self._model, self._data)
+        # Stable staging buffers reuse one graph per compiled physics call.
+        # Copy outside the graph so changing XLA addresses does not require
+        # updating CUDA graph memcpy nodes.
+        self.sys = mjx.put_model(
+            self._model, impl='warp', graph_mode=wp.JaxCallableGraphMode.WARP_STAGED_EX)
+        self._first_data = mjx.make_data(
+            self._model, impl='warp', naconmax=int(n_envs)*int(nconmax), njmax=njmax)
 
     def mjx_reset(self, key: jax.random.PRNGKey) -> MjxState:
         """
@@ -143,14 +129,8 @@ class Mjx(Mujoco):
 
         carry = state.additional_carry
 
-        # reset data
-        if self._use_mjwarp:
-            # todo: this is not a good way of resetting the data, all other entities should be reset as well!
-            # there is an issue with the warp backend that does not allow to reset the data properly
-            data = state.data.replace(qpos=jnp.zeros_like(state.data.qpos),
-                                qvel=jnp.zeros_like(state.data.qvel))
-        else:
-            data = self._first_data
+        # Restore all per-world fields while retaining Warp's shared buffers.
+        data = state.data.where(jnp.array(True), self._first_data)
 
         data, carry = self._mjx_reset_carry(self.sys, data, carry)
 
@@ -240,8 +220,14 @@ class Mjx(Mujoco):
         state = state.replace(data=data, observation=cur_obs, reward=reward,
                               absorbing=absorbing, done=done, info=cur_info, additional_carry=carry)
 
-        # reset state if done
-        state = jax.lax.cond(state.done, self._mjx_reset_in_step, lambda x: x, state)
+        # Data.where preserves Warp's shared contact buffers under vmap.
+        reset_state = self._mjx_reset_in_step(state)
+        state = state.replace(
+            data=state.data.where(state.done, reset_state.data),
+            observation=jnp.where(state.done, reset_state.observation, state.observation),
+            additional_carry=jax.tree.map(
+                lambda reset, current: jnp.where(state.done, reset, current),
+                reset_state.additional_carry, state.additional_carry))
 
         return state
 

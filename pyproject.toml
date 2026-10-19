@@ -13,8 +13,9 @@ authors = [{name = "Firas Al-Hafez"}]
 dependencies = [
     "numpy>2.0",
     "scipy>=1.14.0",
-    "mujoco>=3.5.0",
-    "mujoco-mjx>=3.5.0",
+    "mujoco>=3.14.0",
+    "mujoco-mjx[warp]>=3.14.0",
+    "warp-lang @ https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0+cu13-py3-none-manylinux_2_28_x86_64.whl",
     "jax",
     "flax",
     "optax",
@@ -31,7 +32,6 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest"]
-warp = ["mujoco-warp>=3.5.0"]
 
 [project.scripts]
 lytrobot-train = "loco_mujoco.lytrobot.train:main"

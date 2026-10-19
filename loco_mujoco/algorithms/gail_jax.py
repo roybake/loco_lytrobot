@@ -298,7 +298,9 @@ class GAILJax(JaxRLAlgorithmBase):
 
                     # compute proportion of each reward
                     reward = (config.proportion_env_reward * reward +
-                              (1 - config.proportion_env_reward) * discrim_reward)
+                              (1 - config.proportion_env_reward) *
+                              config.get("amp_reward_coef", 1.0) * discrim_reward)
+                    reward = config.get("reward_scale", 1.0) * reward
 
                     delta = reward + config.gamma * next_value * (1 - absorbing) - value
                     gae = (
@@ -419,6 +421,10 @@ class GAILJax(JaxRLAlgorithmBase):
 
                     # calculate loss
                     total_loss, discrim_out = cls._discriminator_loss(config, logits, targets)
+                    if config.get("disc_grad_penalty_coef", 0.0) > 0:
+                        expert_inputs = inputs[config.disc_minibatch_size:]
+                        total_loss += config.disc_grad_penalty_coef * cls._discriminator_gradient_penalty(
+                            discriminator, params, disc_train_state.run_stats, expert_inputs)
 
                     # calculate some stats
                     plcy_idxs = jnp.arange(0, config.disc_minibatch_size)
@@ -590,6 +596,21 @@ class GAILJax(JaxRLAlgorithmBase):
         total_loss = bce_loss - bernoulli_ent
 
         return total_loss, discrim_prob
+
+    @staticmethod
+    def _discriminator_gradient_penalty(discriminator, params, run_stats, expert_inputs):
+        # R1 in normalized feature coordinates. Freeze normalization while
+        # differentiating, so samples cannot change each other's statistics.
+        run_stats = jax.tree.map(jax.lax.stop_gradient, run_stats)
+        variables = {"params": params, "run_stats": run_stats}
+        def score(observation):
+            return jnp.squeeze(discriminator.apply(variables, observation))
+        gradients = jax.vmap(jax.grad(score))(expert_inputs)
+        if discriminator.input_obs_ind is not None:
+            gradients = gradients[..., discriminator.input_obs_ind]
+        if discriminator.use_running_mean_stand:
+            gradients *= jnp.sqrt(run_stats["RunningMeanStd_0"]["var"]+1e-8)
+        return jnp.mean(jnp.sum(jnp.square(gradients), axis=-1))
 
     @classmethod
     def _get_discriminator_targets(cls, plcy_batch_size, expert_batch_size):

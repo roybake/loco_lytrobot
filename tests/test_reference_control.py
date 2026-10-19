@@ -22,9 +22,10 @@ def env():
     e.stop()
 
 
-@pytest.mark.parametrize("phase", [0, 140, 500, 1600, 2352])
+@pytest.mark.parametrize("phase", [0, 140, 500, 1600, -1])
 @pytest.mark.parametrize("residual", [0.0, -0.25, 0.25])
 def test_reference_and_residual_are_processed_identically_on_cpu_and_jax(env, phase, residual):
+    phase = phase % len(env.reference_tendon_commands)
     carry = env._additional_carry.replace(traj_state=env._additional_carry.traj_state.replace(
         subtraj_step_no=phase))
     action = np.full(env.model.nu, residual)
@@ -39,7 +40,12 @@ def test_reference_and_residual_are_processed_identically_on_cpu_and_jax(env, ph
 
 
 def test_zero_residual_is_the_reference_pd_target_not_the_control_midpoint(env):
-    phase = 500
+    # Use a frame whose zero-force commands lie inside the servo range;
+    # outside it the clamped command necessarily produces tension.
+    low, high = env.model.actuator_ctrlrange.T
+    commands = env.reference_tendon_commands
+    inside = np.flatnonzero(np.all((commands >= low) & (commands <= high), axis=1))
+    phase = int(inside[np.argmin(np.abs(inside-500))])
     data = mujoco.MjData(env.model)
     data.qpos[:] = env.th.traj.data.qpos[phase]
     data.qvel[:] = env.th.traj.data.qvel[phase]
@@ -71,21 +77,29 @@ def test_knee_flexor_keeps_original_routing_and_symmetric_pull_direction(env):
     np.testing.assert_allclose(arms[0], arms[1], atol=1e-6)
 
 
-def test_numpy_runtime_uses_the_same_reference_clock_and_residual_units(env, tmp_path):
+@pytest.mark.parametrize("phase", [0, 140, 500, 1600, -1])
+def test_numpy_runtime_uses_the_same_reference_clock_and_residual_units(env, tmp_path, phase):
+    phase = phase % len(env.reference_tendon_commands)
     contract = observation_contract(env)
     manifest = {**contract, "layers": 1, "task": "deepmimic", "default_target_speed": 1.28,
         "route_duration": (len(env.reference_tendon_commands)-1)*env.dt,
         "control": {"smoothing": 1, "max_length_rate": 100}}
     import json
     (tmp_path/"manifest.json").write_text(json.dumps(manifest))
-    np.savez(tmp_path/"actor.npz", mean=np.zeros(365), variance=np.ones(365),
-        kernel_0=np.zeros((365, 14)), bias_0=np.full(14, -0.25),
-        reference_commands_m=env.reference_tendon_commands)
+    kernel = np.zeros((423, 14))
+    kernel[365:381] = 0.02
+    np.savez(tmp_path/"actor.npz", mean=np.zeros(423), variance=np.ones(423),
+        kernel_0=kernel, bias_0=np.full(14, -0.25),
+        reference_commands_m=env.reference_tendon_commands,
+        reference_clock_features=env.obs_container["clock"].reference_features(env))
     policy = SensorPolicy(tmp_path)
     lengths = env._data.actuator_length.copy()
     policy.reset(lengths)
-    target = policy.step(np.zeros((7, 6)), lengths, elapsed=5.0)
-    expected = np.clip(env.reference_tendon_commands[501]-0.25*env._control_func.residual_scale,
+    target = policy.step(np.zeros((7, 6)), lengths, elapsed=phase*env.dt)
+    angle = 2*np.pi*np.asarray([1, 2, 4, 8, 16, 32, 64, 128])*phase/(len(env.reference_tendon_commands)-1)
+    residual = -0.25+0.02*np.sum(np.sin(angle)+np.cos(angle))
+    expected = np.clip(env.reference_tendon_commands[min(phase+1, len(env.reference_tendon_commands)-1)]
+                       +residual*env._control_func.residual_scale,
                        env.model.actuator_ctrlrange[:, 0], env.model.actuator_ctrlrange[:, 1])
     np.testing.assert_allclose(target, expected, atol=1e-6)
     assert contract["control_mode"] == "reference_length_residual"

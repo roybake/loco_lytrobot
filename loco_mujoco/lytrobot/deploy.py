@@ -1,4 +1,4 @@
-"""Export PT/ONNX models or a standalone sensor-only NumPy runtime."""
+"""Export PT/ONNX models or a standalone sensor and clock NumPy runtime."""
 import argparse
 import json
 import inspect
@@ -18,6 +18,9 @@ def export_actor(checkpoint, output, numpy_runtime=False):
     conf, state, metadata = load_checkpoint(checkpoint)
     config = OmegaConf.create(metadata.get("training_config", OmegaConf.to_container(conf.config, resolve=True)))
     algorithm = AMPJax if conf.config.algorithm == "amp" else PPOJax
+    if config.environment.get("student_policy", False):
+        from .amp import LYTReferenceAMPJax
+        algorithm = LYTReferenceAMPJax
     env = LYTRobot(**OmegaConf.to_container(conf.config.environment, resolve=True), headless=True)
     contract = observation_contract(env)
     if metadata.get("observation_contract") != contract:
@@ -27,7 +30,10 @@ def export_actor(checkpoint, output, numpy_runtime=False):
     save_checkpoint(output, "model", algorithm, conf, state, config,
                     contract, metadata)
     if env.task == "deepmimic":
-        np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands)
+        np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands,
+                 clock_features=env.obs_container["clock"].reference_features(env))
+    if env.student_policy:
+        np.savez(output / "control_reference.npz", normalized_commands=env._reward_function.reference_tendon_commands)
     (output / "control_contract.json").write_text(json.dumps({
         "mode": contract["control_mode"], "dt": env.dt,
         "control_ranges": contract["control_ranges"], "residual_scale_m": contract["residual_scale_m"],
@@ -42,7 +48,7 @@ def _export_numpy_actor(checkpoint, output):
     from .env import LYTRobot
     from .train import observation_contract
     from omegaconf import OmegaConf
-    from .checkpoints import load_checkpoint
+    from .checkpoints import load_checkpoint, actor_arrays
 
     conf, state, metadata = load_checkpoint(checkpoint)
     env = LYTRobot(**OmegaConf.to_container(conf.config.environment, resolve=True), headless=True)
@@ -50,23 +56,22 @@ def _export_numpy_actor(checkpoint, output):
     if metadata.get("observation_contract") != contract:
         raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
                          "export a model trained with the current controller")
-    if conf.config.experiment.activation != "tanh":
+    recurrent = bool(conf.config.environment.get("student_policy", False))
+    if not recurrent and conf.config.experiment.activation != "tanh":
         raise ValueError("The NumPy export currently supports tanh policies")
-    actor = state.train_state.params["FullyConnectedNet_0"]
-    stats = state.train_state.run_stats["RunningMeanStd_0"]
-    indices = np.asarray(contract["actor_indices"])
-    arrays = {"mean": np.asarray(stats["mean"])[indices], "variance": np.asarray(stats["var"])[indices]}
-    for i in range(len(conf.config.experiment.hidden_layers)+1):
-        arrays[f"kernel_{i}"] = np.asarray(actor[f"Dense_{i}"]["kernel"])
-        arrays[f"bias_{i}"] = np.asarray(actor[f"Dense_{i}"]["bias"])
+    arrays = actor_arrays(conf, state)
+    if recurrent:
+        arrays["gait_reference_commands"] = env._reward_function.reference_tendon_commands
     if env.task == "deepmimic":
         arrays["reference_commands_m"] = env.reference_tendon_commands
+        arrays["reference_clock_features"] = env.obs_container["clock"].reference_features(env)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     np.savez(output / "actor.npz", **arrays)
     sensor = env.obs_container["sensors"]
     manifest = {key: value for key, value in contract.items() if not key.endswith("indices") and key != "full_observation_dim"}
-    manifest.update({"format": "lytrobot_numpy_actor_v2", "activation": "tanh", "layers": len(actor),
+    manifest.update({"format": "lytrobot_numpy_actor_v2", "activation": str(conf.config.experiment.activation),
+                     "layers": len(conf.config.experiment.hidden_layers)+1,
                      "frame_order": ["imu_accel_xyz_gyro_xyz_per_imu", "tendon_lengths", "previous_applied_action", "command"],
                      "history_order": "oldest_to_newest", "imu_units": ["m/s^2", "rad/s"],
                      "length_units": "m", "command": "target_speed/3, sin(2*pi*route_phase), cos(2*pi*route_phase); phase terms zero for AMP",
@@ -75,12 +80,16 @@ def _export_numpy_actor(checkpoint, output):
                      "route_duration": float((env.th.len_trajectory(0)-1)*env.dt) if env.task == "deepmimic" else None,
                      "reference_source": env.reference_audit["clips"][0]["source"],
                      "sensor_noise_in_export": False, "imu_names": list(sensor.imu_names)})
+    if recurrent:
+        manifest.update({"recurrent": True, "recurrent_hidden_dim": conf.network.recurrent_hidden_dim,
+                         "frame_order": contract["frame_order"],
+                         "command": "phase sin/cos, progress=1, target_speed/3, tendon commands at 0/0.1/0.2s"})
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (output / "sensor_policy.py").write_text(
         '"""Standalone LYT inference runtime; requires NumPy only."""\n'
         'import json\nfrom pathlib import Path\nimport numpy as np\n\n'
         + inspect.getsource(SensorPolicy))
-    print(f"Exported sensor-only actor to {output}")
+    print(f"Exported actor to {output}")
     return output
 
 
@@ -105,6 +114,10 @@ class SensorPolicy:
         self.history = None
         self.applied = None
         self.elapsed = 0.0
+        self.hidden = None
+        self.previous_lengths = None
+        self.tendon_velocity = None
+        self.previous_action = None
 
     def reset(self, lengths, elapsed=0.0):
         lengths = np.asarray(lengths, dtype=np.float32)
@@ -113,17 +126,33 @@ class SensorPolicy:
         self.applied = np.clip((lengths-self.mid)/self.half, -1, 1)
         self.history = None
         self.elapsed = float(elapsed)
+        if self.manifest.get("recurrent", False):
+            self.hidden = np.zeros(self.manifest["recurrent_hidden_dim"], dtype=np.float32)
+            self.previous_lengths = lengths.copy()
+            self.tendon_velocity = np.zeros_like(lengths)
+            self.previous_action = np.zeros_like(lengths)
 
-    def actor(self, history):
-        x = np.asarray(history, dtype=np.float32).ravel()
-        if x.shape != self.weights["mean"].shape:
-            raise ValueError("Sensor history shape differs from the exported policy")
-        x = (x-self.weights["mean"])/np.sqrt(self.weights["variance"]+1e-8)
+    def actor(self, observation):
+        x = np.asarray(observation, dtype=np.float32).ravel()
+        recurrent = self.manifest.get("recurrent", False)
+        expected = (self.weights["gru_weight_ih"].shape[0],) if recurrent else self.weights["mean"].shape
+        if x.shape != expected:
+            raise ValueError("Actor observation shape differs from the exported policy")
+        if recurrent:
+            ir, iz, candidate = np.split(x @ self.weights["gru_weight_ih"]+self.weights["gru_bias_ih"], 3)
+            hr, hz, hidden_candidate = np.split(self.hidden @ self.weights["gru_weight_hh"]+self.weights["gru_bias_hh"], 3)
+            reset = 1/(1+np.exp(-(ir+hr)))
+            update = 1/(1+np.exp(-(iz+hz)))
+            candidate = np.tanh(candidate+reset*hidden_candidate)
+            self.hidden = (1-update)*candidate+update*self.hidden
+            x = self.hidden
+        else:
+            x = (x-self.weights["mean"])/np.sqrt(self.weights["variance"]+1e-8)
         for i in range(self.manifest["layers"]):
             x = x @ self.weights[f"kernel_{i}"] + self.weights[f"bias_{i}"]
             if i+1 < self.manifest["layers"]:
-                x = np.tanh(x)
-        return x
+                x = np.maximum(x, 0)+np.expm1(np.minimum(x, 0)) if recurrent else np.tanh(x)
+        return np.tanh(x) if recurrent else x
 
     def step(self, imu, lengths, target_speed=None, elapsed=None):
         imu, lengths = np.asarray(imu, dtype=np.float32), np.asarray(lengths, dtype=np.float32)
@@ -140,12 +169,34 @@ class SensorPolicy:
         phase = 0.0 if self.manifest["task"] == "amp" else np.clip(clock/self.manifest["route_duration"], 0, 1)
         command = [target/3, np.sin(2*np.pi*phase), np.cos(2*np.pi*phase)] if self.manifest["task"] == "deepmimic" else [target/3, 0, 0]
         normalized_imu = imu / np.asarray([9.81, 9.81, 9.81, 10, 10, 10])
-        frame = np.clip(np.concatenate((normalized_imu.ravel(), (lengths-self.mid)/self.half, self.applied, command)), -20, 20)
+        if self.manifest.get("recurrent", False):
+            velocity_scale = self.manifest["tendon_velocity_scale"]
+            alpha = self.manifest["tendon_velocity_filter_alpha"]
+            derivative = np.clip((lengths-self.previous_lengths)/self.manifest["dt"], -20*velocity_scale, 20*velocity_scale)
+            self.tendon_velocity = alpha*derivative+(1-alpha)*self.tendon_velocity
+            if self.history is None:
+                self.tendon_velocity.fill(0)
+            self.previous_lengths = lengths.copy()
+            table = self.weights["gait_reference_commands"]
+            index = int(round(clock/self.manifest["dt"])) % len(table)
+            angle = 2*np.pi*index/len(table)
+            offsets = np.round(np.asarray(self.manifest["gait_lookahead_seconds"])/self.manifest["dt"]).astype(int)
+            command = np.concatenate(([np.sin(angle), np.cos(angle), 1.0, target/3], table[(index+offsets) % len(table)].ravel()))
+            frame = np.clip(np.concatenate((normalized_imu.ravel(), (lengths-self.mid)/self.half,
+                                            self.tendon_velocity/velocity_scale, self.previous_action, command)), -20, 20)
+        else:
+            frame = np.clip(np.concatenate((normalized_imu.ravel(), (lengths-self.mid)/self.half, self.applied, command)), -20, 20)
         if self.history is None:
             self.history = np.tile(frame, (self.manifest["history_steps"], 1))
         else:
             self.history = np.concatenate((self.history[1:], frame[None]), axis=0)
-        requested = np.clip(self.actor(self.history), -1, 1)
+        observation = self.history.ravel()
+        if self.manifest["task"] == "deepmimic":
+            index = min(int(round(clock/self.manifest["dt"])), len(self.reference)-1)
+            observation = np.concatenate((observation, self.weights["reference_clock_features"][index]))
+        requested = np.clip(self.actor(observation), -1, 1)
+        if self.manifest.get("recurrent", False):
+            self.previous_action = requested.copy()
         if self.control_mode == "reference_length_residual":
             step = min(int(round(clock/self.manifest["dt"]))+1, len(self.reference)-1)
             lengths = self.reference[step]+requested*self.residual_scale

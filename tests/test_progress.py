@@ -25,3 +25,21 @@ def test_live_progress_uses_resumed_update_offset(tmp_path, capsys, timestep_off
         assert not (tmp_path / "progress.json").exists()
     assert "101/1,000" in capsys.readouterr().out
     assert json.loads((tmp_path / "training_status.json").read_text())["phase"] == "完成"
+
+
+def test_console_return_is_episode_weighted_window_average(tmp_path, capsys):
+    tracker = SimpleNamespace(log_updates=lambda *args: None)
+    progress = TrainingProgress(tracker, tmp_path, batch=1, total_updates=10, interval=1,
+                                heartbeat_seconds=3600, average_window=2)
+    with progress:
+        progress.begin_chunk(0, 10)
+        for value, count in ((1000.0, 1), (100.0, 3), (np.nan, 0), (200.0, 1)):
+            progress.on_update(np.asarray(progress.completed_updates-progress.first_update+1),
+                               SimpleNamespace(mean_episode_return=np.asarray(value),
+                                               completed_episodes=np.asarray(count)))
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[训练]")]
+    # Window of two updates: (1000*1+100*3)/4, then 100 (NaN update has no episodes), then 200.
+    assert "平均回报 1000.000" in lines[0]
+    assert "平均回报 325.000" in lines[1]
+    assert "平均回报 100.000" in lines[2]
+    assert "平均回报 200.000" in lines[3]
