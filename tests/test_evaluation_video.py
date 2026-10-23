@@ -78,6 +78,14 @@ def test_live_evaluation_repeats_until_window_closed_and_saves_partial_video(tmp
     from contextlib import nullcontext
     save_test_models(tmp_path)
     viewers = []
+    steps = [0]
+    original_step = evaluation.EvaluationEpisode.step
+
+    def counted_step(episode):
+        original_step(episode)
+        steps[0] += 1
+
+    monkeypatch.setattr(evaluation.EvaluationEpisode, "step", counted_step)
 
     class ClosingViewer:
         def __init__(self, env):
@@ -89,7 +97,7 @@ def test_live_evaluation_repeats_until_window_closed_and_saves_partial_video(tmp
             return nullcontext()
 
         def is_running(self):
-            return self.updates < 7
+            return steps[0] < 7
 
         def sync(self):
             self.updates += 1

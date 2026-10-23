@@ -13,6 +13,8 @@ def test_wandb_offline_records_metrics_and_checkpoint(tmp_path):
     metrics = SimpleNamespace(
         mean_episode_return=np.array([np.nan, 0.75]),
         mean_episode_length=np.array([np.nan, 32]),
+        mean_step_reward=np.array([0.2, 0.3]),
+        mean_amp_reward=np.array([1.0, 1.2]),
         discriminator_output_policy=np.array([0.1, 0.2]),
         discriminator_output_expert=np.array([0.9, 0.95]),
     )
@@ -34,6 +36,8 @@ def test_update_logging_keeps_global_steps_and_omits_nonfinite_rewards(tmp_path)
     metrics = SimpleNamespace(
         mean_episode_return=np.array([np.nan, 0.75]),
         mean_episode_length=np.array([np.nan, 32]),
+        mean_step_reward=np.array([0.2, 0.3]),
+        mean_amp_reward=np.array([1.0, 1.2]),
         discriminator_output_policy=np.array([0.1, 0.2]),
         discriminator_output_expert=np.array([0.9, 0.95]),
     )

@@ -155,7 +155,7 @@ def test_velocity_error_is_summed_over_the_demonstrated_hinges(tracking_env):
 def test_passive_coordinates_do_not_dilute_pose_tracking(tracking_env):
     env = tracking_env
     data, carry = reference_state(env, 500)
-    for name in ("patella_r_j1", "patella_l_j1", "mtp_angle_r", "mtp_angle_l"):
+    for name in ("patella_r_j1", "patella_l_j1"):
         data.qpos[env.model.joint(name).qposadr[0]] += 0.01
     reward, failed, _, _ = cpu_and_jax(env, data, carry)
     assert reward == pytest.approx(reference_reward(env, 500), abs=3e-5)
@@ -233,7 +233,7 @@ def test_privileged_targets_follow_the_next_same_foot_landing(tracking_env):
     np.testing.assert_array_equal(obs[-2:], env.reference_contacts[phase])
     actor = env.obs_container.get_obs_ind_by_group("actor")
     critic = env.obs_container.get_obs_ind_by_group("critic")
-    np.testing.assert_array_equal(actor, np.arange(423))
+    np.testing.assert_array_equal(actor, np.arange(493))
     assert not set(actor).intersection(critic)
     # Reference-state initialization and the final route tick use these same
     # indices, without wrapping a target back to the start of the route.

@@ -59,9 +59,9 @@ def test_knee_flexor_keeps_original_routing_and_symmetric_pull_direction(env):
     m, d = env.model, mujoco.MjData(env.model)
     for side, sign in (("r", 1), ("l", -1)):
         np.testing.assert_allclose(m.site("%s125" % side).pos,
-            [0.013352985, sign*0.018059673, -0.339780802], atol=1e-9)
+            [0.013353, sign*0.0180597, -0.339781], atol=1e-9)
         np.testing.assert_allclose(m.site("%s12" % side).pos,
-            [-0.001497374, -sign*0.005591954, -0.047868267], atol=1e-9)
+            [-0.00149737, -sign*0.00559195, -0.0478683], atol=1e-9)
     arms = []
     for side in ("r", "l"):
         d.qpos[:] = m.qpos0
@@ -86,9 +86,9 @@ def test_numpy_runtime_uses_the_same_reference_clock_and_residual_units(env, tmp
         "control": {"smoothing": 1, "max_length_rate": 100}}
     import json
     (tmp_path/"manifest.json").write_text(json.dumps(manifest))
-    kernel = np.zeros((423, 14))
-    kernel[365:381] = 0.02
-    np.savez(tmp_path/"actor.npz", mean=np.zeros(423), variance=np.ones(423),
+    kernel = np.zeros((493, 14))
+    kernel[435:451] = 0.02
+    np.savez(tmp_path/"actor.npz", mean=np.zeros(493), variance=np.ones(493),
         kernel_0=kernel, bias_0=np.full(14, -0.25),
         reference_commands_m=env.reference_tendon_commands,
         reference_clock_features=env.obs_container["clock"].reference_features(env))

@@ -33,6 +33,9 @@ class CounterEnvironment:
     def __init__(self):
         self.num_envs = 2
         self.task = "counter"
+        self.sys = SimpleNamespace(impl=SimpleNamespace(value="jax"))
+        self.walking_commands = None
+        self.student_policy = False
         self.info = self.mdp_info = SimpleNamespace(
             observation_space=SimpleNamespace(shape=(4,)), action_space=SimpleNamespace(shape=(1,)))
         self.reset_calls = 0
