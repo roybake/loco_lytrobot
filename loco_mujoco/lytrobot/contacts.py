@@ -54,9 +54,10 @@ def reference_ground_contacts(env, data):
     when a demonstrated stance foot lies within the support tolerance.
     """
     tolerance = 0.002
+    pairs = np.unique(env.contact_geom_pairs, axis=0)
     return np.asarray([
         any(mujoco.mj_geomDistance(env.model, data, int(ground),
-                                  env.model.geom(f"{part}_{side}").id,
+                                  int(foot),
                                   2*tolerance, None) <= tolerance
-            for ground in env.ground_geom_ids for part in ("foot", "toe"))
-        for side in ("r", "l")], dtype=bool)
+            for ground, foot in pairs if env.model.geom_bodyid[foot] in bodies)
+        for bodies in env.foot_contact_body_ids], dtype=bool)
