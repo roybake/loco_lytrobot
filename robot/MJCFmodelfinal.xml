@@ -82,7 +82,7 @@
       <site name="r96" pos="-0.03619943 -0.071209309 -0.062923286"/>
       <site name="r97" pos="-0.033517273 -0.074577463 -0.072079718"/>
       <site name="r98" pos="-0.030835116 -0.077945616 -0.08123615"/>
-      <joint name="root" type="free"/>
+      <joint name="root" type="free" damping="0" stiffness="0" armature="0" frictionloss="0"/>
       <body name="femur_r" pos="0.012032 -0.082674 -0.074584">
         <!-- <inertial pos="0.0156247 -0.00487359 -0.189091" quat="0.993704 0.0428057 -0.0542725 -0.0881704" mass="0.427701" diaginertia="0.0067199 0.00667435 0.000132055"/> -->
         <joint name="hip_flexion_r" damping="3" stiffness="10" pos="0 0 0" axis="0 -1 0" range="-1 1" ref="-0.08"/>

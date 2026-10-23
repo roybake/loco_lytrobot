@@ -31,6 +31,9 @@ environment:
     imu_bias: 0.02
     length_bias: 0.001
     delay_max_steps: 2
+    include_tendon_velocity: true
+    tendon_velocity_scale: 1.0
+    tendon_velocity_filter_alpha: 1.0
   control:
     smoothing: 0.5
     max_length_rate: 1.0    # metres/second

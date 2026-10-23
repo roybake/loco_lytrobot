@@ -137,6 +137,9 @@ def load_checkpoint(location, which="latest"):
     if data["algorithm"] == "amp" and data["config"]["environment"].get("reward_type") == "LYTReferenceReward":
         from .amp import LYTReferenceAMPJax
         algorithm = LYTReferenceAMPJax
+    elif data["algorithm"] == "amp" and data["config"]["environment"].get("walking_commands") is not None:
+        from .amp import LYTWalkingAMPJax
+        algorithm = LYTWalkingAMPJax
     # The serialized optimizer recipe describes the actual saved state. Keep
     # the full requested recipe separately, including chunked LR annealing.
     serialized = _numpy_tree(data["agent"])

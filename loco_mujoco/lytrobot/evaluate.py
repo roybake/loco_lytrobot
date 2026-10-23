@@ -20,7 +20,7 @@ from omegaconf import OmegaConf
 
 from .env import LYTRobot
 from .checkpoints import checkpoint_run_directory, load_checkpoint, resolve_checkpoint, timed_directory
-from .preview import PolicyViewer
+from .preview import KeyboardPolicyViewer, PolicyViewer
 from .components import motion_tracking_errors
 
 
@@ -84,6 +84,8 @@ class EvaluationEpisode:
         self.video_path = directory / "videos" / f"{kind}_{seed+1:03d}.mp4" if record else None
         with viewer.lock() if viewer is not None else nullcontext():
             self.obs = env.reset(jax.random.PRNGKey(seed))
+            if isinstance(viewer, KeyboardPolicyViewer):
+                self.obs = env.set_walking_command(viewer.speed, viewer.yaw_rate)
         if hasattr(apply, "reset"):
             apply.reset(robot_index)
         self.initial = env._data.qpos[:3].copy()
@@ -150,7 +152,9 @@ class EvaluationEpisode:
         if stop_reason is not None:
             termination_reason = stop_reason
         elif self.absorbing:
-            termination_reason = "health_failed"
+            termination_reason = ("insufficient_progress" if env.walking_commands is not None
+                                  and env._additional_carry.observation_states.sensors.stalled and not fell
+                                  else "health_failed")
         elif env.task == "deepmimic" and env._additional_carry.traj_state.subtraj_step_no >= env.th.len_trajectory(0)-1:
             termination_reason = "reference_complete"
         else:
@@ -192,11 +196,15 @@ def run_episodes(envs, apply, start_seed, episodes, kind, directory, limit, reco
         ticks = 0
         try:
             while any(episode is not None for episode in active):
+                command = (viewer.update_commands(envs[0].dt)
+                           if isinstance(viewer, KeyboardPolicyViewer) else None)
                 if viewer is not None and not viewer.is_running():
                     stop_reason = "window_closed"
                     break
                 for episode in active:
                     if episode is not None:
+                        if command is not None:
+                            episode.obs = episode.env.set_walking_command(*command)
                         episode.step()
                 ticks += 1
                 now = time.monotonic()
@@ -256,7 +264,7 @@ def save_report(report, path):
 
 def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False, terrain=None,
              record=True, output=None, checkpoint_kind="best", video_fps=30, until_closed=False,
-             num_robots=1):
+             num_robots=1, keyboard=False):
     if episodes < 1:
         raise ValueError("episodes must be positive")
     if steps is not None and steps < 1:
@@ -265,10 +273,17 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
         raise ValueError("num_robots must be positive")
     if until_closed and not render:
         raise ValueError("until_closed requires a MuJoCo window (render=True)")
+    if keyboard and not render:
+        raise ValueError("Keyboard control requires a MuJoCo window (render=True); remove --headless")
     checkpoint = resolve_checkpoint(checkpoint, checkpoint_kind, allow_onnx=True)
     config, apply, saved_contract = load_evaluation_policy(checkpoint, num_robots)
     task = config.environment.task
+    commanded_walking = config.environment.get("walking_commands") is not None
+    if keyboard and not commanded_walking:
+        raise ValueError("Keyboard control requires a commanded walking checkpoint trained with amp_command")
     terrains = ["flat", "slope_up", "slope_down", "rough"] if task == "amp" else ["stairs"]
+    if commanded_walking:
+        terrains = ["flat"]
     if terrain is not None:
         if terrain not in terrains:
             raise ValueError(f"{terrain} is not supported by this {task} checkpoint")
@@ -284,6 +299,8 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
     print(f"[机器人] 同时运行 {num_robots} 台，分别统计回合与保存视频", flush=True)
     if until_closed:
         print("[测试] 持续循环，关闭 MuJoCo 窗口后停止并保存视频、报告", flush=True)
+    if keyboard:
+        print("[键盘] 点击 MuJoCo 窗口后，↑/↓ 调整速度，←/→ 转向，长按持续控制，Esc 退出", flush=True)
     environments, results = {}, {kind: [] for kind in terrains}
     viewer, active_kind, stop_reason = None, None, None
     try:
@@ -299,7 +316,9 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                     if not randomized:
                         env_config["randomization"] = {"enabled": False}
                         env_config["sensors"].update(imu_noise_std=0, length_noise_std=0, imu_bias=0,
-                            length_bias=0, delay_max_steps=0, speed_range=[env_config["target_speed"]]*2)
+                            length_bias=0, delay_max_steps=0)
+                        if not commanded_walking:
+                            env_config["sensors"]["speed_range"] = [env_config["target_speed"]]*2
                         env_config["control"]["delay_max_steps"] = 0
                     if task == "amp":
                         env_config.setdefault("terrain", {})["types"] = [kind]
@@ -315,7 +334,7 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                 if render and active_kind != kind:
                     if viewer is not None:
                         viewer.close()
-                    viewer = PolicyViewer(envs)
+                    viewer = KeyboardPolicyViewer(envs) if keyboard else PolicyViewer(envs)
                     active_kind = kind
                 limit = steps if steps is not None else (
                     int(envs[0].th.len_trajectory(0))+10 if task == "deepmimic" else 1000)
@@ -362,6 +381,7 @@ def main():
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--render", action="store_true", help="Open MuJoCo (the default)")
     display.add_argument("--headless", action="store_true", help="Run a fixed number of episodes without a window")
+    parser.add_argument("--keyboard", action="store_true", help="Control an amp_command policy with the arrow keys")
     parser.add_argument("--randomized", action="store_true")
     parser.add_argument("--terrain", choices=("flat", "slope_up", "slope_down", "rough", "stairs"))
     parser.add_argument("--output", help="Optional report JSON path; videos are saved inside the selected run")
@@ -371,7 +391,8 @@ def main():
     args = parser.parse_args()
     result = evaluate(args.checkpoint, args.episodes, args.steps, not args.headless, args.randomized, args.terrain,
                       record=not args.no_video, output=args.output, checkpoint_kind=args.checkpoint_kind,
-                      video_fps=args.video_fps, until_closed=not args.headless, num_robots=args.num_robots)
+                      video_fps=args.video_fps, until_closed=not args.headless, num_robots=args.num_robots,
+                      keyboard=args.keyboard)
     print(json.dumps({name: {k: v for k, v in entry.items() if k != "episodes"}
                       for name, entry in result["terrains"].items()}, indent=2))
 

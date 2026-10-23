@@ -19,12 +19,12 @@ from omegaconf import OmegaConf
 
 from loco_mujoco.algorithms import AMPJax, PPOJax
 from .env import LYTRobot, MjxLYTRobot
-from .amp import LYTReferenceAMPJax
+from .amp import LYTReferenceAMPJax, LYTWalkingAMPJax
 from .model import PROJECT_ROOT
 from .motion import save_audit
 from .checkpoints import (ACTIVATIONS, checkpoint_run_directory, create_run_directory,
                           load_checkpoint, mean_episode_return, read_pt, resolve_checkpoint, save_checkpoint)
-from .tracking import TrainingTracker
+from .tracking import TrainingTracker, reward_breakdown
 from .progress import TrainingProgress
 
 
@@ -78,15 +78,24 @@ def observation_contract(env):
     sensor = env.obs_container["sensors"]
     controller = env._control_func
     reference_hash = (hashlib.sha256(np.asarray(env.reference_tendon_commands, dtype="<f4").tobytes()).hexdigest()
-                      if env.task == "deepmimic" else None)
+                      if controller.mode == "reference_length_residual" else None)
     contract = {"imu_names": list(sensor.imu_names), "history_steps": sensor.history_steps,
             "frame_dim": sensor.frame_dim, "actor_dim": len(env.obs_container.get_obs_ind_by_group("actor")),
             "full_observation_dim": env.info.observation_space.shape[0],
             "actuator_names": [env.model.actuator(i).name for i in range(env.model.nu)],
             "control_ranges": env.model.actuator_ctrlrange.tolist(), "dt": env.dt,
             "control_mode": controller.mode,
-            "residual_scale_m": controller.residual_scale.tolist() if env.task == "deepmimic" else None,
+            "residual_scale_m": controller.residual_scale.tolist()
+                                if controller.mode == "reference_length_residual" else None,
             "reference_commands_sha256": reference_hash,
+            "include_tendon_velocity": sensor.include_tendon_velocity,
+            "tendon_velocity_scale": sensor.tendon_velocity_scale,
+            "tendon_velocity_filter_alpha": sensor.tendon_velocity_filter_alpha,
+            "frame_order": ["imu", "tendon_lengths"]
+                           +(["tendon_velocity"] if sensor.include_tendon_velocity else [])
+                           +["previous_applied_action", "command"],
+            "control_smoothing": controller.smoothing,
+            "max_length_rate_m_s": controller.max_length_rate,
             "dynamics": {
                 "integrator": int(env.model.opt.integrator),
                 "force_ranges": env.model.actuator_forcerange.tolist(),
@@ -96,6 +105,7 @@ def observation_contract(env):
                 "joint_reference": env.model.qpos0.tolist(),
                 "joint_stiffness": env.model.jnt_stiffness.tolist(),
                 "dof_damping": env.model.dof_damping.tolist(),
+                "dof_armature": env.model.dof_armature.tolist(),
             },
             "control_frequency_hz": 1/env.dt,
             "task": env.task, "actor_indices": env.obs_container.get_obs_ind_by_group("actor").tolist(),
@@ -111,6 +121,19 @@ def observation_contract(env):
                          "gait_lookahead_seconds": [0.0, 0.1, 0.2],
                          "reference_commands_sha256": hashlib.sha256(
                              env._reward_function.reference_tendon_commands.astype("<f4").tobytes()).hexdigest()})
+    if env.walking_commands is not None:
+        contract["walking_commands"] = {
+            "speed_range_m_s": [0.6, 1.28], "max_yaw_rate_rad_s": env.walking_commands["max_yaw_rate"],
+            "reference_speed_m_s": env.reference_speed,
+            "gait_frames": int(env.th.len_trajectory(0)),
+            "frame_command": ["speed/3", "yaw_rate_rad_s", "sin(heading_error)",
+                              "cos(heading_error)", "sin(gait_phase)", "cos(gait_phase)",
+                              "next_reference_tendon_commands_normalized[14]"],
+            "phase_units": "reference_frames",
+            "phase_advance": "speed/reference_speed per control step",
+            "reference_interpolation": "linear_cyclic",
+            "heading_input": "root IMU heading estimate in radians, in the command heading frame",
+            "amp_heading_invariant": True}
     return contract
 
 
@@ -141,6 +164,8 @@ def run(config, output=None, dry_run=False, resume=None):
     if env.task == "deepmimic":
         np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands,
                  clock_features=env.obs_container["clock"].reference_features(env))
+    elif env.walking_commands is not None:
+        np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands)
     if env.student_policy:
         np.savez(output / "control_reference.npz", normalized_commands=env._reward_function.reference_tendon_commands)
     projected = [r["terrain"] for r in env.reference_audit["clips"] if r["projected"]]
@@ -160,6 +185,8 @@ def run(config, output=None, dry_run=False, resume=None):
     algorithm = AMPJax if config.algorithm == "amp" else PPOJax
     if config.algorithm == "amp" and config.environment.get("reward_type") == "LYTReferenceReward":
         algorithm = LYTReferenceAMPJax
+    elif config.algorithm == "amp" and env.walking_commands is not None:
+        algorithm = LYTWalkingAMPJax
     state = None
     rollout_state = None
     resume_rng = None
@@ -311,6 +338,8 @@ def run(config, output=None, dry_run=False, resume=None):
                     if config.algorithm == "amp":
                         record["discriminator_policy"] = float(np.mean(np.asarray(metrics.discriminator_output_policy)))
                         record["discriminator_expert"] = float(np.mean(np.asarray(metrics.discriminator_output_expert)))
+                        record.update(reward_breakdown(record["step_reward"],
+                            np.mean(np.asarray(metrics.mean_amp_reward)), config.experiment))
                     stream.write(json.dumps(record) + "\n")
                 tracker.log_checkpoint(path, completed_timesteps)
                 print(f"{completed_timesteps:,}/{timestep_offset+total_updates*batch:,} steps; checkpoint {path}", flush=True)

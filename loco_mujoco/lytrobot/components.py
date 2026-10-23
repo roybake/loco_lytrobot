@@ -22,11 +22,35 @@ def random_uniform(carry, shape, low, high, backend):
     return backend.asarray(values), carry.replace(key=key)
 
 
-def sensor_frame(imu, lengths, last_action, command, low, high, backend=np):
+def sensor_frame(imu, lengths, last_action, command, low, high, backend=np, tendon_velocity=None):
     """Shared simulation/hardware preprocessing; IMU is Nx6 (accel, gyro)."""
     imu = backend.asarray(imu) / backend.asarray([9.81, 9.81, 9.81, 10, 10, 10])
     length_obs = (backend.asarray(lengths) - (high+low)/2) / ((high-low)/2)
-    return backend.clip(backend.concatenate((imu.ravel(), length_obs, last_action, command)), -20, 20)
+    components = [imu.ravel(), length_obs]
+    if tendon_velocity is not None:
+        components.append(backend.asarray(tendon_velocity))
+    components.extend([last_action, command])
+    return backend.clip(backend.concatenate(components), -20, 20)
+
+
+def reference_at_phase(table, phase, backend=np):
+    """Interpolate a cyclic control table in control-frame units."""
+    table = backend.asarray(table)
+    phase = phase % len(table)
+    index = backend.floor(phase).astype(int)
+    fraction = phase-index
+    return (1-fraction)*table[index]+fraction*table[(index+1) % len(table)]
+
+
+def tendon_velocity_from_lengths(lengths, previous, velocity, initialized, dt, scale, alpha, backend=np):
+    derivative = backend.clip((lengths-previous)/dt, -20*scale, 20*scale)
+    return backend.where(initialized, alpha*derivative+(1-alpha)*velocity, backend.zeros_like(lengths))
+
+
+def filter_tendon_action(requested, applied, smoothing, max_length_rate, dt, half_range, backend=np):
+    filtered = applied+smoothing*(requested-applied)
+    delta = max_length_rate*dt/half_range
+    return backend.clip(applied+backend.clip(filtered-applied, -delta, delta), -1, 1)
 
 
 @struct.dataclass
@@ -37,12 +61,16 @@ class SensorState:
     delay: object
     target_speed: object
     initialized: object
+    previous_lengths: object
+    tendon_velocity: object
 
 
 class LYTSensorHistory(StatefulObservation):
     def __init__(self, obs_name="sensors", imu_names=IMU_NAMES, history_steps=5,
                  imu_noise_std=0.0, length_noise_std=0.0, imu_bias=0.0,
-                 length_bias=0.0, delay_max_steps=0, speed_range=(0.6, 1.0), **kwargs):
+                 length_bias=0.0, delay_max_steps=0, speed_range=(0.6, 1.0),
+                 tendon_velocity_scale=1.0, tendon_velocity_filter_alpha=1.0,
+                 include_tendon_velocity=True, **kwargs):
         super().__init__(obs_name, group="actor", allow_randomization=False, **kwargs)
         if history_steps < 1 or not 0 <= delay_max_steps <= 2:
             raise ValueError("history_steps >= 1 and delay_max_steps in [0, 2] are required")
@@ -57,6 +85,13 @@ class LYTSensorHistory(StatefulObservation):
         self.imu_noise_std, self.length_noise_std = imu_noise_std, length_noise_std
         self.imu_bias, self.length_bias = imu_bias, length_bias
         self.delay_max_steps, self.speed_range = delay_max_steps, tuple(speed_range)
+        self.tendon_velocity_scale = tendon_velocity_scale
+        self.tendon_velocity_filter_alpha = tendon_velocity_filter_alpha
+        self.include_tendon_velocity = include_tendon_velocity
+        if not np.isfinite(tendon_velocity_scale) or tendon_velocity_scale <= 0:
+            raise ValueError("tendon_velocity_scale must be finite and positive")
+        if not 0 < tendon_velocity_filter_alpha <= 1:
+            raise ValueError("tendon_velocity_filter_alpha must be in (0, 1]")
 
     def _init_from_mj(self, env, model, data, current_obs_size):
         self.sensor_ids = np.concatenate([
@@ -66,7 +101,9 @@ class LYTSensorHistory(StatefulObservation):
         self.tendon_ids = model.actuator_trnid[:, 0].copy()
         self.low, self.high = model.actuator_ctrlrange.T.copy()
         self.measurement_dim = len(self.sensor_ids) + model.nu
-        self.frame_dim = self.measurement_dim + model.nu + 3
+        # Frame: IMU + lengths + [velocity] + last_action + command
+        velocity_dim = model.nu if self.include_tendon_velocity else 0
+        self.frame_dim = self.measurement_dim + velocity_dim + model.nu + 3
         self.dim = self.history_steps * self.frame_dim
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-20.0]*self.dim, [20.0]*self.dim
@@ -75,7 +112,8 @@ class LYTSensorHistory(StatefulObservation):
     def init_state(self, env, key, model, data, backend):
         return SensorState(backend.zeros((self.history_steps, self.frame_dim)),
                            backend.zeros((3, self.measurement_dim)), backend.zeros(self.measurement_dim),
-                           backend.asarray(0, dtype=int), backend.asarray(env.target_speed), backend.asarray(False))
+                           backend.asarray(0, dtype=int), backend.asarray(env.target_speed), backend.asarray(False),
+                           backend.zeros(model.nu), backend.zeros(model.nu))
 
     def reset_state(self, env, model, data, carry, backend):
         state = self.init_state(env, carry.key, model, data, backend)
@@ -86,7 +124,8 @@ class LYTSensorHistory(StatefulObservation):
         speed, carry = random_uniform(carry, (), *self.speed_range, backend)
         if env.task == "deepmimic":
             speed = backend.asarray(env.target_speed)
-        state = state.replace(bias=bias*backend.asarray(bias_scale), delay=delay.astype(int), target_speed=speed)
+        state = state.replace(bias=bias*backend.asarray(bias_scale), delay=delay.astype(int), target_speed=speed,
+                             previous_lengths=backend.zeros(model.nu), tendon_velocity=backend.zeros(model.nu))
         states = carry.observation_states.replace(**{self.name: state})
         return data, carry.replace(observation_states=states)
 
@@ -100,19 +139,39 @@ class LYTSensorHistory(StatefulObservation):
         pipeline = backend.concatenate((measurement[None], state.pipeline[:-1]), axis=0)
         pipeline = backend.where(state.initialized, pipeline, backend.broadcast_to(measurement, pipeline.shape))
         measured = pipeline[state.delay]
-        if env.task == "deepmimic":
-            phase = carry.traj_state.subtraj_step_no / (env.th.len_trajectory(0)-1)
-            command = backend.asarray([state.target_speed/3, backend.sin(2*backend.pi*phase), backend.cos(2*backend.pi*phase)])
-        else:
-            command = backend.asarray([state.target_speed/3, 0.0, 0.0])
+
+        # Calculate tendon velocity if enabled
+        tendon_velocity = None
+        lengths = measured[len(self.sensor_ids):]
+        if self.include_tendon_velocity:
+            tendon_velocity = tendon_velocity_from_lengths(
+                lengths, state.previous_lengths, state.tendon_velocity, state.initialized,
+                env.dt, self.tendon_velocity_scale, self.tendon_velocity_filter_alpha, backend)
+            tendon_velocity = tendon_velocity/self.tendon_velocity_scale
+
+        command = self.command(env, data, carry, backend)
         frame = sensor_frame(measured[:len(self.sensor_ids)].reshape((-1, 6)),
                              measured[len(self.sensor_ids):], carry.control_func_state.applied,
-                             command, backend.asarray(self.low), backend.asarray(self.high), backend)
+                             command, backend.asarray(self.low), backend.asarray(self.high), backend,
+                             tendon_velocity=tendon_velocity)
         history = backend.concatenate((state.history[1:], frame[None]), axis=0)
         history = backend.where(state.initialized, history, backend.broadcast_to(frame, history.shape))
-        state = state.replace(history=history, pipeline=pipeline, initialized=backend.asarray(True))
-        carry = carry.replace(key=key, observation_states=carry.observation_states.replace(**{self.name: state}))
+
+        # Update state with new tendon velocity info
+        new_state = state.replace(history=history, pipeline=pipeline, initialized=backend.asarray(True))
+        if self.include_tendon_velocity:
+            new_state = new_state.replace(previous_lengths=lengths,
+                                         tendon_velocity=tendon_velocity * self.tendon_velocity_scale)
+
+        carry = carry.replace(key=key, observation_states=carry.observation_states.replace(**{self.name: new_state}))
         return history.ravel(), carry
+
+    def command(self, env, data, carry, backend):
+        speed = carry.observation_states.sensors.target_speed
+        if env.task == "deepmimic":
+            phase = carry.traj_state.subtraj_step_no / (env.th.len_trajectory(0)-1)
+            return backend.asarray([speed/3, backend.sin(2*backend.pi*phase), backend.cos(2*backend.pi*phase)])
+        return backend.asarray([speed/3, 0.0, 0.0])
 
 
 @struct.dataclass
@@ -129,7 +188,8 @@ class LYTTendonControl(DefaultControl):
             raise ValueError("Invalid tendon smoothing/rate/delay configuration")
         self.smoothing, self.max_length_rate, self.delay_max_steps = smoothing, max_length_rate, delay_max_steps
         self.tendon_ids = env.model.actuator_trnid[:, 0].copy()
-        self.mode = "reference_length_residual" if env.task == "deepmimic" else "absolute_length"
+        self.mode = ("reference_length_residual"
+                     if env.task == "deepmimic" or env.walking_commands is not None else "absolute_length")
         self.residual_scale = -env.model.actuator_forcerange[:, 0]/env.model.actuator_gainprm[:, 0]
         super().__init__(env)
 
@@ -153,17 +213,21 @@ class LYTTendonControl(DefaultControl):
         state = carry.control_func_state
         requested = backend.clip(action, -1, 1)
         if self.mode == "reference_length_residual":
-            index = backend.minimum(carry.traj_state.subtraj_step_no+1, len(env.reference_tendon_commands)-1)
-            base = backend.asarray(env.reference_tendon_commands)[index]
+            if env.walking_commands is not None:
+                sensor = carry.observation_states.sensors
+                phase = sensor.phase+sensor.target_speed/env.reference_speed
+                base = reference_at_phase(env.reference_tendon_commands, phase, backend)
+            else:
+                index = backend.minimum(carry.traj_state.subtraj_step_no+1, len(env.reference_tendon_commands)-1)
+                base = backend.asarray(env.reference_tendon_commands)[index]
             lengths = base+requested*backend.asarray(self.residual_scale)
             requested = backend.clip((lengths-self.norm_act_mean)/self.norm_act_delta, -1, 1)
         # Delay/smooth/rate-limit the complete physical command, including the
         # reference. Sensor history always records that absolute command.
         queue = backend.concatenate((requested[None], state.queue[:-1]), axis=0)
         requested = queue[state.delay]
-        filtered = state.applied + self.smoothing*(requested-state.applied)
-        max_delta = self.max_length_rate*env.dt/backend.asarray(self.norm_act_delta)
-        applied = backend.clip(state.applied+backend.clip(filtered-state.applied, -max_delta, max_delta), -1, 1)
+        applied = filter_tendon_action(requested, state.applied, self.smoothing, self.max_length_rate,
+                                      env.dt, backend.asarray(self.norm_act_delta), backend)
         state = state.replace(applied=applied, previous=state.applied, queue=queue)
         return self.norm_act_mean+applied*self.norm_act_delta, carry.replace(control_func_state=state)
 
@@ -187,6 +251,7 @@ class LYTInitialState(InitialStateHandler):
                 subtraj_step_no=step, subtraj_step_no_init=step))
         sample = env.th.get_current_traj_data(carry, backend)
         qpos = backend.array(sample.qpos)
+        qvel = backend.array(sample.qvel)
         if env.task == "amp":
             choice, carry = random_uniform(carry, (), 0, len(env.spawn_offsets), backend)
             if env.fixed_start:
@@ -201,13 +266,31 @@ class LYTInitialState(InitialStateHandler):
                 qpos[2] += surface
             else:
                 qpos = qpos.at[:2].set(xy).at[2].add(surface)
+            if env.walking_commands is not None:
+                from .walking import SPEED_RANGE, rotate_quaternion
+                speed, carry = random_uniform(carry, (), *SPEED_RANGE, backend)
+                heading, carry = random_uniform(carry, (), -np.pi, np.pi, backend)
+                if env.fixed_start:
+                    speed = backend.asarray(env.target_speed)
+                    heading = backend.asarray(0.0)
+                qvel = qvel*(speed/env.reference_speed)
+                sensor = carry.observation_states.sensors.replace(target_speed=speed)
+                carry = carry.replace(observation_states=carry.observation_states.replace(sensors=sensor))
+                c, s = backend.cos(heading), backend.sin(heading)
+                velocity = backend.stack((c*qvel[0]-s*qvel[1], s*qvel[0]+c*qvel[1]))
+                quaternion = rotate_quaternion(qpos[3:7], heading, backend)
+                if backend == np:
+                    qpos[3:7], qvel[:2] = quaternion, velocity
+                else:
+                    qpos = qpos.at[3:7].set(quaternion)
+                    qvel = qvel.at[:2].set(velocity)
         if backend == np:
             data.qpos[:] = qpos
-            data.qvel[:] = sample.qvel
+            data.qvel[:] = qvel
             mujoco.mj_forward(model, data)
         else:
             from mujoco import mjx
-            data = mjx.forward(model, data.replace(qpos=qpos, qvel=sample.qvel))
+            data = mjx.forward(model, data.replace(qpos=qpos, qvel=qvel))
         return data, carry
 
 

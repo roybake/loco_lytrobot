@@ -71,14 +71,12 @@ def reference_frame_times(knee_angles, frequency, slowdown=None):
 
 
 def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
-              preserve_root_xy_velocity=False, knee_flexion_slowdown=None):
-    # The user-supplied local walk1 file stores joint names as object arrays.
+              preserve_root_xy_velocity=False, knee_flexion_slowdown=None, loop=False):
+    """Resample an endpoint-inclusive clip; walking repeats its full duration."""
     with np.load(path, allow_pickle=True) as source:
         names = source["joint_names"].tolist()
         qpos, qvel = source["qpos"].copy(), source["qvel"].copy()
         frequency = float(source["frequency"])
-        loop = bool(source["loop"]) if "loop" in source else False
-        translation = np.r_[source["cycle_translation"], 0.0] if loop else np.zeros(3)
         contacts = source["foot_contact"].copy() if "foot_contact" in source else None
     if len(names) != len(set(names)) or names[0] != "root":
         raise ValueError(f"{path}: expected unique names and a root free joint first")
@@ -103,21 +101,16 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
     unsupported_missing = [name for name in missing if not name.startswith("mtp_angle_")]
     if unsupported_missing:
         raise ValueError(f"{path}: missing required joints {unsupported_missing}")
+    translation = np.zeros(3)
     if loop:
-        endpoint = q[0].copy()
-        endpoint[:3] += translation
-        q = np.concatenate((q, endpoint[None]))
-        v = np.concatenate((v, v[:1]))
-        if contacts is not None:
-            contacts = np.concatenate((contacts, contacts[:1]))
+        translation[:2] = q[-1, :2]-q[0, :2]
     knees = [model.joint("knee_angle_"+side).qposadr[0] for side in ("r", "l")]
     times, timing_audit = reference_frame_times(q[:, knees], frequency, knee_flexion_slowdown)
     repetitions = 1
     cycle_duration = float(times[-1])
     if loop:
-        # Unique cycle samples need a translated endpoint for interpolation.
-        # Repeat whole cycles until the boundary lies on a control tick: the
-        # 0.765 s walking cycle repeats twice at 100 Hz, without retiming it.
+        # The final source frame is the translated endpoint. Repeat whole
+        # clips until the boundary lies on a control tick, without retiming.
         ticks = Fraction(cycle_duration/dt).limit_denominator(1000)
         repetitions = ticks.denominator
         duration = cycle_duration*repetitions
@@ -191,7 +184,7 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
         v[:, :2] = source_velocity[:, :2]
     return q.astype(np.float32), v.astype(np.float32), {
         "source": str(Path(path).resolve()), "source_frequency": frequency,
-        "source_duration_s": float((len(qpos) if loop else len(qpos)-1)/frequency),
+        "source_duration_s": float((len(qpos)-1)/frequency),
         "keyframe_duration_s": float(times[-1]),
         "playback_duration_s": float(times[-1] if loop else target[-1]),
         "loop": loop, "cycle_duration_s": cycle_duration if loop else None,
@@ -216,12 +209,13 @@ def make_trajectory(model, task, dt, reference=None):
     root_x_offset = float(reference.get("root_x_offset", 0.0))
     qs, vs, split, reports = [], [], [0], []
     for kind in kinds:
-        default_path = ROBOT_ROOT / "reference_data" / "walk1_lyt_contact.npz" if task == "amp" else root / "stairs_supported.npz"
+        default_path = ROBOT_ROOT / "reference_data" / "walk_1p0mps_40hz.npz" if task == "amp" else root / "stairs_supported.npz"
         path = Path(reference.get("path", default_path))
         q, v, report = load_clip(path, model, dt, reference.get("clip_to_joint_limits", False),
                                   offset=(root_x_offset, 0.0, 0.0),
                                   preserve_root_xy_velocity=(task == "amp"),
-                                  knee_flexion_slowdown=reference.get("knee_flexion_slowdown"))
+                                  knee_flexion_slowdown=reference.get("knee_flexion_slowdown"),
+                                  loop=(task == "amp"))
         report["root_x_offset_m"] = root_x_offset
         report["actuators"] = audit_actuators(model, q, v)
         qs.append(q); vs.append(v); split.append(split[-1] + len(q))

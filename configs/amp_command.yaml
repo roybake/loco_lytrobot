@@ -1,0 +1,67 @@
+algorithm: amp
+run_task: amp_command
+environment:
+  task: amp
+  collision: mesh
+  reward_type: LYTWalkingReward
+  target_speed: 0.6
+  walking_commands:
+    resample_time: [2.0, 4.0]
+    acceleration: 0.2       # m/s^2; also used when holding Up/Down
+    max_yaw_rate: 0.6       # rad/s; positive turns left
+    yaw_acceleration: 1.2  # rad/s^2
+  sensors:
+    history_steps: 5
+    speed_range: [0.6, 1.28]
+    include_tendon_velocity: true
+    tendon_velocity_scale: 1.0
+    tendon_velocity_filter_alpha: 0.25
+  reference:
+    path: robot/reference_data/walk_1p0mps_40hz.npz
+    clip_to_joint_limits: false
+  terrain:
+    types: [flat]
+  terminal:
+    reference_height: true
+    fall_height: 0.45
+    max_height: 1.55
+    min_upright_z: 0.45
+    min_forward_progress_speed: 0.15
+    forward_progress_window_steps: 50 # 0.5 s at 100 Hz, following the Teacher recipe.
+  reward:
+    velocity_range: [0.6, 1.28]
+    reference_joint_position_reward_coef: 1.4
+    reference_joint_velocity_reward_coef: 0.45
+    reference_root_velocity_reward_coef: 0.9
+    reference_foot_position_reward_coef: 1.25
+    forward_velocity_reward_coef: 2.0
+    forward_velocity_tracking_sigma: 0.25
+    forward_progress_reward_coef: 1.0
+    forward_velocity_deficit_penalty_coef: 1.0
+    forward_velocity_excess_penalty_coef: 0.0
+    forward_progress_termination_penalty: 2.0
+    foot_vel_reward_coef: 0.35
+    foot_vel_tracking_sigma: 1.0
+    stance_foot_reward_coef: 1.0
+    stance_foot_vel_sigma: 0.15
+    contact_reward_coef: 0.7
+    missed_contact_penalty_coef: 0.8
+    distal_joint_vel_sigma: 2.0
+    symmetry_reward_coef: 0.0 # The reference gait defines left/right timing and motion.
+    symmetry_foot_pos_sigma: 0.08
+    symmetry_balance_sigma: 0.25
+    symmetry_ema_decay: 0.99
+    symmetry_foot_weight: 0.6
+    symmetry_contact_weight: 0.25
+    symmetry_action_weight: 0.15
+    torque_penalty_coef: 0.0004
+    knee_cocontraction_penalty_coef: 1.0 # Penalize avoidable opposing tension, excluding travel-limit preload.
+    action_rate_penalty_coef: 0.1
+    distal_action_rate_penalty_coef: 0.12
+    fall_penalty: 10.0
+experiment:
+  # Direct PPO: sensor Actor, privileged Critic, no Teacher or distillation.
+  init_std: 0.075 # Residual commands around the reference tendon lengths.
+  total_timesteps: 300000000
+  proportion_env_reward: 0.8 # Same task-reward proportion as the Stage1 Teacher.
+  amp_reward_coef: 1.0

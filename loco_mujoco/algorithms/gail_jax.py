@@ -25,6 +25,7 @@ from loco_mujoco.trajectory import TrajectoryTransitions
 class GailSummaryMetrics(SummaryMetrics):
     discriminator_output_policy: float = 0.0
     discriminator_output_expert: float = 0.0
+    mean_amp_reward: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -307,18 +308,18 @@ class GAILJax(JaxRLAlgorithmBase):
                         delta
                         + config.gamma * config.gae_lambda * (1 - done) * gae
                     )
-                    return (gae, value), gae
+                    return (gae, value), (gae, discrim_reward)
 
-                _, advantages = jax.lax.scan(
+                _, (advantages, amp_rewards) = jax.lax.scan(
                     _get_advantages,
                     (jnp.zeros_like(last_val), last_val),
                     traj_batch,
                     reverse=True,
                     unroll=16,
                 )
-                return advantages, advantages + traj_batch.value
+                return advantages, advantages + traj_batch.value, jnp.mean(amp_rewards)
 
-            advantages, targets = _calculate_gae(traj_batch, last_val, disc_train_state)
+            advantages, targets, mean_amp_reward = _calculate_gae(traj_batch, last_val, disc_train_state)
 
             # UPDATE ACTOR & CRITIC NETWORK
             def _update_epoch(update_state, unused):
@@ -482,6 +483,7 @@ class GAILJax(JaxRLAlgorithmBase):
                 mean_episode_length=jnp.sum(jnp.where(logged_metrics.done, logged_metrics.returned_episode_lengths, 0.0)) / jnp.sum(logged_metrics.done),
                 max_timestep=jnp.max(logged_metrics.timestep * config.num_envs),
                 mean_step_reward=jnp.mean(traj_batch.reward),
+                mean_amp_reward=mean_amp_reward,
                 completed_episodes=jnp.sum(logged_metrics.done),
             )
 

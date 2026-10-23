@@ -5,7 +5,7 @@ environment:
   task: amp
   collision: mesh
   reference:
-    path: robot/reference_data/walk1_lyt_contact.npz
+    path: robot/reference_data/walk_1p0mps_40hz.npz
     clip_to_joint_limits: false
   terrain:
     types: [flat]

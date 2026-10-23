@@ -12,7 +12,7 @@ from loco_mujoco.core.observations import StatefulObservation, ObservationType
 from loco_mujoco.core.utils import info_property
 from loco_mujoco.trajectory import TrajectoryTransitions
 from .components import LYTSensorHistory, ground_contacts, motion_tracking_errors
-from .contacts import init_contact_indices
+from .contacts import init_contact_indices, reference_ground_contacts
 from .model import (build_spec, surface_height, heightfield_surfaces, LANE_Y,
                     MODEL_FILES, TERRAIN_FILES, PROJECT_ROOT, ROBOT_ROOT)
 from .motion import make_trajectory
@@ -21,6 +21,8 @@ from .footsteps import (sole_corners, tread_contacts, reference_footsteps,
 from .feasibility import audit_dynamics
 from .reference_reward import LYTReferenceReward
 from .student_observations import LYTStudentSensors, LYTStudentContext
+from .walking import (LYTWalkingSensors, SPEED_RANGE, advance_commands, rotate_quaternion,
+                      wrap_angle, yaw)
 
 
 CLOCK_OCTAVES = (1, 2, 4, 8, 16, 32, 64, 128)   # phase = t / T over the whole route
@@ -79,7 +81,8 @@ class LYTPrivileged(StatefulObservation):
     def _init_from_mj(self, env, model, data, current_obs_size):
         # +26: joint errors (12), root position error (3), root angle error (1),
         # world foot errors (6), actual and reference contacts (2+2).
-        self.dim = model.nq+model.nv+3+model.nu+((30+26) if env.task == "deepmimic" else 0)
+        command_dim = 6+model.nu if env.walking_commands is not None else 3
+        self.dim = model.nq+model.nv+command_dim+model.nu+((30+26) if env.task == "deepmimic" else 0)
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
         self._initialized_from_mj = True
@@ -89,6 +92,8 @@ class LYTPrivileged(StatefulObservation):
         if env.task == "deepmimic":
             phase = carry.traj_state.subtraj_step_no/(env.th.len_trajectory(0)-1)
             command = backend.asarray([target/3, backend.sin(2*backend.pi*phase), backend.cos(2*backend.pi*phase)])
+        elif env.walking_commands is not None:
+            command = env.obs_container["sensors"].command(env, data, carry, backend)
         else:
             command = backend.asarray([target/3, 0.0, 0.0])
         values = (data.qpos, data.qvel, command, carry.control_func_state.applied)
@@ -118,7 +123,17 @@ class LYTAMPFeatures(StatefulObservation):
 
     def _init_from_mj(self, env, model, data, current_obs_size):
         self.history_offset = max(1, round(0.1/env.dt)) if env.task == "amp" else 0
-        self.frame_dim = model.nq-3+model.nv+6+(env.task == "amp")
+        if env.walking_commands is not None:
+            joints = [model.joint(f"{name}_{side}").id for side in ("r", "l")
+                      for name in ("hip_flexion", "hip_adduction", "hip_rotation",
+                                   "knee_angle", "ankle_angle", "subtalar_angle")]
+            # Passive patella/toe states are not demonstrated gait targets.
+            self.joint_qpos = model.jnt_qposadr[joints].copy()
+            self.joint_qvel = model.jnt_dofadr[joints].copy()
+        else:
+            self.joint_qpos = np.arange(7, model.nq)
+            self.joint_qvel = np.arange(6, model.nv)
+        self.frame_dim = 4+len(self.joint_qpos)+6+len(self.joint_qvel)+6+(env.task == "amp")
         self.dim = self.frame_dim*(2 if self.history_offset else 1)
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
@@ -141,8 +156,16 @@ class LYTAMPFeatures(StatefulObservation):
     def kinematic_features(self, env, data, backend):
         rotation = data.xmat[self.root_id].reshape((3, 3))
         feet = (data.xpos[self.foot_ids]-data.xpos[self.root_id]) @ rotation
-        velocity = backend.concatenate((data.qvel[:3] @ rotation, data.qvel[3:]))
-        features = backend.concatenate((data.qpos[3:], velocity, feet.ravel()))
+        orientation = data.qpos[3:7]
+        angular = data.qvel[3:6]
+        if env.walking_commands is not None:
+            # The gait prior judges tilt and leg motion independently of the
+            # world heading and commanded rotation about the vertical axis.
+            orientation = rotate_quaternion(orientation, -yaw(orientation, backend), backend)
+            orientation = backend.where(orientation[0] < 0, -orientation, orientation)
+            angular = angular-rotation[2]*(rotation @ angular)[2]
+        velocity = backend.concatenate((data.qvel[:3] @ rotation, angular, data.qvel[self.joint_qvel]))
+        features = backend.concatenate((orientation, data.qpos[self.joint_qpos], velocity, feet.ravel()))
         if env.task == "amp":
             height = data.qpos[2]-env.terrain_height(data.qpos[0], data.qpos[1], backend)
             features = backend.concatenate((backend.asarray([height]), features))
@@ -208,9 +231,30 @@ class LYTRobot(LocoEnv):
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
                  fixed_start=False, collision="box", target_speed=0.8, robot_dir=None,
                  timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, terminal=None,
-                 student_policy=False, **kwargs):
+                 student_policy=False, walking_commands=None, **kwargs):
         self.task, self.target_speed = task, target_speed
         self.student_policy = student_policy
+        self.manual_commands = False
+        self.walking_commands = None
+        if walking_commands is not None:
+            if task != "amp" or student_policy or list((terrain or {}).get("types", [])) != ["flat"]:
+                raise ValueError("walking_commands requires the flat AMP task without student_policy")
+            self.walking_commands = {"resample_time": [2.0, 4.0], "acceleration": 0.2,
+                                     "max_yaw_rate": 0.6, "yaw_acceleration": 1.2,
+                                     **dict(walking_commands)}
+            settings = self.walking_commands
+            duration = settings["resample_time"]
+            if (len(duration) != 2 or not np.isfinite(duration).all()
+                    or not 0 < duration[0] <= duration[1]
+                    or any(not np.isfinite(settings[k]) or settings[k] <= 0
+                           for k in ("acceleration", "max_yaw_rate", "yaw_acceleration"))):
+                raise ValueError("Walking command durations, acceleration and turn limits must be finite and positive")
+            if not np.isfinite(target_speed) or not SPEED_RANGE[0] <= target_speed <= SPEED_RANGE[1]:
+                raise ValueError("Walking target_speed must be in [0.6, 1.28] m/s")
+            sensors = dict(sensors or {})
+            if tuple(sensors.get("speed_range", SPEED_RANGE)) != SPEED_RANGE:
+                raise ValueError("Commanded walking speed_range must be [0.6, 1.28] m/s")
+            sensors["speed_range"] = SPEED_RANGE
         if student_policy and (task != "amp" or list((terrain or {}).get("types", [])) != ["flat"]):
             raise ValueError("The recurrent student profile uses the flat AMP walking task")
         self.fixed_start = fixed_start
@@ -228,7 +272,8 @@ class LYTRobot(LocoEnv):
             reference["path"] = str(PROJECT_ROOT / reference["path"])
         robot_root = Path(robot_dir).resolve() if robot_dir else ROBOT_ROOT
         spec = build_spec(task, collision, terrain, robot_root)
-        sensor_type = LYTStudentSensors if student_policy else LYTSensorHistory
+        sensor_type = (LYTWalkingSensors if self.walking_commands is not None else
+                       LYTStudentSensors if student_policy else LYTSensorHistory)
         obs = [sensor_type(**dict(sensors or {}))]
         if task == "deepmimic":
             obs.append(LYTClockFeatures())
@@ -236,9 +281,11 @@ class LYTRobot(LocoEnv):
         actions = [act.name for act in spec.actuators]
         core_params = dict(
             control_type="LYTTendonControl", control_params=dict(control or {}),
-            reward_type="LYTReward", reward_params=dict(reward or {}), goal_type="NoGoal",
+            reward_type="LYTWalkingReward" if self.walking_commands is not None else "LYTReward",
+            reward_params=dict(reward or {}), goal_type="NoGoal",
             init_state_type="LYTInitialState", init_state_params={"rsi_probability": rsi_probability},
-            terminal_state_type="LYTTerminal", terminal_state_params=dict(terminal or {}),
+            terminal_state_type="LYTWalkingTerminal" if self.walking_commands is not None else "LYTTerminal",
+            terminal_state_params=dict(terminal or {}),
             domain_randomization_type="LYTRandomizer",
             domain_randomization_params=dict(randomization or {}),
             th_params={"random_start": False, "fixed_start_conf": (0, 0)})
@@ -279,6 +326,12 @@ class LYTRobot(LocoEnv):
                 self.spawn_offsets.append([x, y, 5.0-distance])
         trajectory, self.reference_audit = make_trajectory(self.model, task, self.dt, reference)
         self.load_trajectory(trajectory)
+        if self.walking_commands is not None:
+            if not self.reference_audit["clips"][0]["loop"]:
+                raise ValueError("Commanded walking requires a looping gait reference")
+            self.reference_speed = float(np.linalg.norm(np.mean(np.asarray(trajectory.data.qvel)[:, :2], axis=0)))
+            if not np.isfinite(self.reference_speed) or self.reference_speed <= 0:
+                raise ValueError("Walking reference must have positive mean horizontal speed")
         self.foot_body_ids = np.array([self.model.body("foot_r").id, self.model.body("foot_l").id])
         self.foot_contact_body_ids = np.array([[self.model.body(f"{part}_{side}").id
                                                 for part in ("foot", "toe")] for side in ("r", "l")])
@@ -293,6 +346,18 @@ class LYTRobot(LocoEnv):
         self.reference_tendon_commands = None
         self.reference_sole_corners = None
         self.reference_dynamics = None
+        if task == "amp":
+            # The walking archive contains poses and velocities. Derive its
+            # support labels from collider distances, including small positive
+            # gaps that zero collision margins omit from the contact list.
+            contact_data = mujoco.MjData(self.model)
+            contacts = []
+            for q, v in zip(np.asarray(trajectory.data.qpos), np.asarray(trajectory.data.qvel)):
+                contact_data.qpos[:], contact_data.qvel[:] = q, v
+                mujoco.mj_forward(self.model, contact_data)
+                contacts.append(reference_ground_contacts(self, contact_data))
+            self.reference_contacts = np.asarray(contacts, dtype=bool)
+            self.reference_audit["clips"][0]["foot_contact"] = self.reference_contacts.tolist()
         if task == "deepmimic":
             tables = reference_tables(self, np.asarray(trajectory.data.qpos),
                                      np.asarray(trajectory.data.qvel))
@@ -333,6 +398,11 @@ class LYTRobot(LocoEnv):
                 for kind in self.terrain_types if kind != "flat"]
         if isinstance(self._reward_function, LYTReferenceReward):
             self._reward_function.initialize_reference(self)
+            if self.walking_commands is not None:
+                low, high = self.model.actuator_ctrlrange.T
+                self.reference_tendon_commands = (
+                    (high+low)/2+self._reward_function.reference_tendon_commands*((high-low)/2)
+                ).astype(np.float32)
 
     @info_property
     def root_body_name(self):
@@ -366,6 +436,44 @@ class LYTRobot(LocoEnv):
 
     def terrain_height(self, x, y, backend):
         return surface_height(x, y, self.heightfields, backend)
+
+    def set_walking_command(self, speed, yaw_rate, heading_delta=0.0):
+        """Update the current observation without taking an extra sensor sample."""
+        if self.walking_commands is None:
+            raise ValueError("Keyboard control requires a commanded walking checkpoint")
+        if not np.isfinite([speed, yaw_rate, heading_delta]).all():
+            raise ValueError("Walking commands must be finite")
+        self.manual_commands = True
+        carry = self._additional_carry
+        state = carry.observation_states.sensors
+        maximum = self.walking_commands["max_yaw_rate"]
+        state = state.replace(target_speed=np.asarray(np.clip(speed, *SPEED_RANGE)),
+                              yaw_rate=np.asarray(np.clip(yaw_rate, -maximum, maximum)),
+                              heading=wrap_angle(state.heading+heading_delta, np))
+        carry = carry.replace(observation_states=carry.observation_states.replace(sensors=state))
+        sensor = self.obs_container["sensors"]
+        history = state.history.copy()
+        history[-1, -sensor.command_dim:] = sensor.command(self, self._data, carry, np)
+        state = state.replace(history=history)
+        self._additional_carry = carry.replace(observation_states=carry.observation_states.replace(sensors=state))
+        self._obs = self._obs.copy()
+        self._obs[sensor.obs_ind] = history.ravel()
+        privileged, _ = self.obs_container["privileged"].get_obs_and_update_state(
+            self, self.model, self._data, self._additional_carry, np)
+        self._obs[self.obs_container["privileged"].obs_ind] = privileged
+        return self._obs
+
+    def _simulation_post_step(self, model, data, carry):
+        data, carry = super()._simulation_post_step(model, data, carry)
+        if self.walking_commands is not None:
+            carry = advance_commands(self, data, carry, np)
+        return data, carry
+
+    def _mjx_simulation_post_step(self, model, data, carry):
+        data, carry = super()._mjx_simulation_post_step(model, data, carry)
+        if self.walking_commands is not None:
+            carry = advance_commands(self, data, carry, jnp)
+        return data, carry
 
     def _reset_carry(self, model, data, carry):
         data, carry = super()._reset_carry(model, data, carry)
@@ -403,24 +511,34 @@ class LYTRobot(LocoEnv):
             loop = self.reference_audit["clips"][clip]["loop"]
             count = b-a if loop else b-a-1
             selected = np.unique(np.linspace(a, a+count-1, min(self.expert_samples, count)).astype(int))
-            pairs = np.zeros((2, len(selected), full_dim), dtype=np.float32)
-            for row, i in enumerate(selected):
-                for side in (0, 1):
-                    # Take real temporal neighbours, including the walking
-                    # cycle boundary; never pair independent sampled rows.
-                    current = a+(i+side-a) % (b-a) if loop else i+side
-                    past = (a+(current-feature.history_offset-a) % (b-a) if loop
-                            else max(a, current-feature.history_offset))
-                    frames = (past, current) if feature.history_offset else (current,)
-                    motion = []
-                    for index in frames:
-                        data.qpos[:], data.qvel[:] = q[index], v[index]
-                        mujoco.mj_forward(self.model, data)
-                        motion.append(feature.kinematic_features(self, data, np))
-                    pairs[side, row, indices] = np.concatenate(motion)
-            observations.append(pairs[0]); next_observations.append(pairs[1])
-            done = np.zeros(len(selected), dtype=np.float32) if loop else (selected == b-2).astype(np.float32)
-            dones.append(done)
+            rates = (np.linspace(*SPEED_RANGE, 5)/self.reference_speed
+                     if self.walking_commands is not None else [1.0])
+            for rate in rates:
+                pairs = np.zeros((2, len(selected), full_dim), dtype=np.float32)
+                for row, i in enumerate(selected):
+                    for side in (0, 1):
+                        current = a+(i+side*rate-a) % (b-a) if loop else i+side
+                        past = (a+(current-feature.history_offset*rate-a) % (b-a) if loop
+                                else max(a, current-feature.history_offset))
+                        frames = (past, current) if feature.history_offset else (current,)
+                        motion = []
+                        for frame in frames:
+                            index = int(np.floor(frame))
+                            following = a+(index+1-a) % (b-a) if loop else min(index+1, b-1)
+                            fraction = frame-index
+                            position = (1-fraction)*q[index]+fraction*q[following]
+                            # Interpolate the shortest quaternion arc.
+                            sign = 1 if np.dot(q[index, 3:7], q[following, 3:7]) >= 0 else -1
+                            position[3:7] = (1-fraction)*q[index, 3:7]+fraction*sign*q[following, 3:7]
+                            position[3:7] /= np.linalg.norm(position[3:7])
+                            data.qpos[:] = position
+                            data.qvel[:] = ((1-fraction)*v[index]+fraction*v[following])*rate
+                            mujoco.mj_forward(self.model, data)
+                            motion.append(feature.kinematic_features(self, data, np))
+                        pairs[side, row, indices] = np.concatenate(motion)
+                observations.append(pairs[0]); next_observations.append(pairs[1])
+                done = np.zeros(len(selected), dtype=np.float32) if loop else (selected == b-2).astype(np.float32)
+                dones.append(done)
         done = jnp.asarray(np.concatenate(dones))
         return TrajectoryTransitions(jnp.asarray(np.concatenate(observations)),
                                      jnp.asarray(np.concatenate(next_observations)), jnp.zeros_like(done), done)

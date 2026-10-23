@@ -45,3 +45,18 @@ def contact_geometry(env, data, backend):
     values = data.sensordata[env.contact_sensor_indices].reshape((-1, CONTACT_WIDTH))
     pairs = backend.where(values[:, :1] > 0, backend.asarray(env.contact_geom_pairs), -1)
     return pairs, values[:, 1], values[:, 4]
+
+
+def reference_ground_contacts(env, data):
+    """Label reference support within 2 mm, including positive mesh gaps.
+
+    Zero collision margins omit separated geometries from data.contact, even
+    when a demonstrated stance foot lies within the support tolerance.
+    """
+    tolerance = 0.002
+    return np.asarray([
+        any(mujoco.mj_geomDistance(env.model, data, int(ground),
+                                  env.model.geom(f"{part}_{side}").id,
+                                  2*tolerance, None) <= tolerance
+            for ground in env.ground_geom_ids for part in ("foot", "toe"))
+        for side in ("r", "l")], dtype=bool)

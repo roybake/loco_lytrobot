@@ -153,7 +153,8 @@ def train_student(algorithm, rng, env, conf, agent_state=None, mh=None,
             reward = config.reward_scale*(config.proportion_env_reward*task_reward+
                        (1-config.proportion_env_reward)*config.amp_reward_coef*style)
             transition = dict(obs=obs, action=action, value=value, log_prob=pi.log_prob(action),
-                              reward=reward, next_value=next_value, done=done, absorbing=absorbing,
+                              reward=reward, task_reward=task_reward, amp_reward=style,
+                              next_value=next_value, done=done, absorbing=absorbing,
                               metrics=next_env.find(LogEnvState).metrics)
             next_obs = jnp.where(done[:, None], next_env.observation, terminal_obs)
             next_hidden = jnp.where(done[:, None], 0.0, next_hidden)
@@ -240,7 +241,8 @@ def train_student(algorithm, rng, env, conf, agent_state=None, mh=None,
             mean_episode_return=jnp.where(completed > 0, jnp.where(metrics.done, metrics.returned_episode_returns, 0).sum()/jnp.maximum(completed, 1), jnp.nan),
             mean_episode_length=jnp.where(completed > 0, jnp.where(metrics.done, metrics.returned_episode_lengths, 0).sum()/jnp.maximum(completed, 1), jnp.nan),
             max_timestep=jnp.max(metrics.timestep)*config.num_envs,
-            mean_step_reward=trajectory["reward"].mean(), completed_episodes=completed)
+            mean_step_reward=trajectory["task_reward"].mean(),
+            mean_amp_reward=trajectory["amp_reward"].mean(), completed_episodes=completed)
         if progress_callback is not None:
             jax.debug.callback(progress_callback, update_index+1, summary, ordered=True)
         return (policy, disc, env_state, observation, hidden, rng), (summary, ValidationSummary())

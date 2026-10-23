@@ -7,6 +7,20 @@ import numpy as np
 from omegaconf import OmegaConf
 
 
+def reward_breakdown(task_reward, amp_reward, experiment):
+    """Contributions actually used in GAE; no inference from mean D output."""
+    proportion = float(experiment.proportion_env_reward)
+    scale = float(experiment.get("reward_scale", 1.0))
+    task = scale*proportion*float(task_reward)
+    amp = scale*(1-proportion)*float(experiment.get("amp_reward_coef", 1.0))*float(amp_reward)
+    result = {"amp_reward": float(amp_reward), "task_reward_weighted": task,
+              "amp_reward_weighted": amp, "training_step_reward": task+amp}
+    # Negative task return makes a positive-contribution percentage misleading.
+    if task >= 0 and amp >= 0 and task+amp > 0:
+        result["amp_reward_fraction"] = amp/(task+amp)
+    return result
+
+
 class TrainingTracker:
     def __init__(self, config, output, contract, resume=False, timestep_offset=0):
         self.config = config
@@ -77,6 +91,7 @@ class TrainingTracker:
         if self.config.algorithm == "amp":
             values["amp/discriminator_policy"] = np.atleast_1d(np.asarray(metrics.discriminator_output_policy))
             values["amp/discriminator_expert"] = np.atleast_1d(np.asarray(metrics.discriminator_output_expert))
+            amp_rewards = np.atleast_1d(np.asarray(metrics.mean_amp_reward))
         for index in range(len(values["train/episode_return"])):
             update = first_update + index + 1
             record = {"train/timesteps": self.timestep_offset + update * batch, "train/update": update}
@@ -84,6 +99,10 @@ class TrainingTracker:
                 value = float(array[index])
                 if np.isfinite(value):
                     record[name] = value
+            if self.config.algorithm == "amp":
+                breakdown = reward_breakdown(values["train/task_step_reward"][index], amp_rewards[index],
+                                             self.config.experiment)
+                record.update({f"train/{name}": value for name, value in breakdown.items() if np.isfinite(value)})
             if counts is not None:
                 count = int(counts[index])
                 ret = float(values["train/episode_return"][index])
