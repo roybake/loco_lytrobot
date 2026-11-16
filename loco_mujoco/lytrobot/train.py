@@ -1,4 +1,4 @@
-"""Checkpointed training using the repository's AMPJax/PPOJax algorithms."""
+"""Checkpointed AMP, DeepMimic and SuperMimic training."""
 import argparse
 from collections import deque
 import gc
@@ -15,6 +15,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import jax
 import numpy as np
+import warp as wp
 from omegaconf import OmegaConf
 
 from loco_mujoco.algorithms import AMPJax, PPOJax
@@ -22,15 +23,20 @@ from .env import LYTRobot, MjxLYTRobot
 from .amp import LYTReferenceAMPJax, LYTWalkingAMPJax
 from .model import PROJECT_ROOT
 from .motion import save_audit
-from .checkpoints import (ACTIVATIONS, checkpoint_run_directory, create_run_directory,
+from .checkpoints import (ACTIVATIONS, actor_arrays, checkpoint_run_directory, create_run_directory,
                           load_checkpoint, mean_episode_return, read_pt, resolve_checkpoint, save_checkpoint)
-from .tracking import TrainingTracker, reward_breakdown
+from .tracking import TrainingTracker, ppo_breakdown, reward_breakdown
 from .progress import TrainingProgress
+from .walking import STANDING_TRANSITION_SPEED
 
 
 def bind_agent_state(state, conf):
     """Keep optimizer values while making static callables stable across chunks."""
-    state = state.replace(train_state=state.train_state.replace(apply_fn=conf.network.apply, tx=conf.tx))
+    params = dict(state.train_state.params)
+    params["log_std"] = jax.numpy.clip(params["log_std"], jax.numpy.log(conf.network.min_action_std),
+                                     jax.numpy.log(conf.network.max_action_std))
+    state = state.replace(train_state=state.train_state.replace(
+        params=params, apply_fn=conf.network.apply, tx=conf.tx))
     if hasattr(state, "disc_train_state"):
         state = state.replace(disc_train_state=state.disc_train_state.replace(
             apply_fn=conf.discriminator.apply, tx=conf.disc_tx))
@@ -50,20 +56,41 @@ def load_config(name, overrides=()):
 
 
 def validate_config(config):
-    if config.algorithm not in ("amp", "deepmimic") or config.environment.task != config.algorithm:
-        raise ValueError("algorithm and environment.task must both be amp or both deepmimic")
+    if (config.algorithm not in ("amp", "deepmimic", "supermimic")
+            or config.environment.task != ("amp" if config.algorithm == "supermimic" else config.algorithm)):
+        raise ValueError("Use task=amp for AMP/SuperMimic and task=deepmimic for DeepMimic")
     e = config.experiment
+    if "amp_reward_weight" in e:
+        weight = float(e.amp_reward_weight)
+        if config.algorithm != "amp" or not np.isfinite(weight) or not 0 <= weight <= 1:
+            raise ValueError("amp_reward_weight requires algorithm=amp and a finite value in [0, 1]")
+        e.proportion_env_reward = 1.0-weight
+    normalization = e.get("reward_normalization", "none")
+    if normalization not in ("none", "mean_abs"):
+        raise ValueError("reward_normalization must be none or mean_abs")
+    if normalization == "mean_abs":
+        if config.algorithm != "amp" or e.normalize_env:
+            raise ValueError("Task/AMP mean_abs normalization requires algorithm=amp and normalize_env=false")
+        if float(e.get("amp_reward_coef", 1.0)) != 1.0:
+            raise ValueError("With mean_abs normalization, use amp_reward_weight instead of amp_reward_coef")
     batch = int(e.num_envs)*int(e.num_steps)
     if min(e.num_envs, e.num_steps, e.num_minibatches, e.update_epochs, config.checkpoint_updates) < 1:
         raise ValueError("Training batch/checkpoint dimensions must be positive")
     if batch % e.num_minibatches or e.total_timesteps < batch:
         raise ValueError("Rollout batch must divide into minibatches; total_timesteps must cover one rollout")
+    target_kl = e.get("target_kl", None)
+    if config.algorithm == "amp" and target_kl is not None and (
+            not np.isfinite(target_kl) or target_kl < 0):
+        raise ValueError("AMP target_kl must be null, zero (disabled), or positive")
     if config.environment.get("student_policy", False) and e.num_envs % e.num_minibatches:
         raise ValueError("Recurrent PPO minibatches must divide num_envs to preserve complete time sequences")
     if config.environment.get("student_policy", False) and e.activation != "elu":
         raise ValueError("The lytrobot-amp student architecture uses ELU hidden layers")
-    if e.activation not in ACTIVATIONS:
+    if e.activation not in ACTIVATIONS and not (config.algorithm == "supermimic" and e.activation == "silu"):
         raise ValueError(f"PT/ONNX export supports activations: {', '.join(ACTIVATIONS)}")
+    if (not np.isfinite([e.min_action_std, e.init_std, e.max_action_std]).all()
+            or not 0 < e.min_action_std <= e.init_std <= e.max_action_std):
+        raise ValueError("Require 0 < min_action_std <= init_std <= max_action_std")
     config.control_frequency_hz = float(config.get("control_frequency_hz", 100))
     if not np.isfinite(config.control_frequency_hz) or config.control_frequency_hz <= 0:
         raise ValueError("control_frequency_hz must be finite and positive")
@@ -71,13 +98,40 @@ def validate_config(config):
     if not np.isclose(dt, 1/config.control_frequency_hz, rtol=0, atol=1e-12):
         raise ValueError("environment.timestep * environment.n_substeps must match "
                          f"control_frequency_hz={config.control_frequency_hz:g} (dt={1/config.control_frequency_hz:g}s)")
+    if config.algorithm == "supermimic":
+        from .supermimic import algorithm_config
+        settings = algorithm_config(config)
+        walking = config.environment.get("walking_commands")
+        if (walking is None or float(walking.get("initial_stand_time", 0)) <= 0
+                or list(config.environment.terrain.types) != ["flat"]
+                or config.environment.get("student_policy", False)
+                or int(e.len_obs_history) != 1):
+            raise ValueError("SuperMimic requires flat commanded control, a standing start and single sensor history")
+        if settings.imagination_batch_size*settings.imagination_horizon < settings.num_minibatches:
+            raise ValueError("SuperMimic imagined samples must cover all critic minibatches")
+        if int(e.num_steps) != 1 or e.activation != "silu":
+            raise ValueError("SuperMimic uses one simulator step per collection and SiLU networks")
+        if (config.environment.reward_type != "LYTSuperMimicReward"
+                or config.environment.terminal_state_type != "LYTSuperMimicTerminal"
+                or config.environment.init_state_type != "LYTSuperMimicInitialState"):
+            raise ValueError("SuperMimic requires commanded motion tracking with a standing initial state")
+        if config.environment.randomization.enabled or int(config.environment.control.delay_max_steps) != 0:
+            raise ValueError("SuperMimic uses fixed physics and an undelayed tendon controller")
+        sensor = config.environment.sensors
+        if any(float(sensor.get(name, 0)) != 0 for name in
+               ("imu_noise_std", "length_noise_std", "imu_bias", "length_bias", "delay_max_steps", "normalized_noise_std")):
+            raise ValueError("SuperMimic requires undelayed, noiseless sensor measurements")
+        if float(e.total_timesteps) <= (settings.warmup_steps+1/settings.updates_per_step)*batch:
+            raise ValueError("SuperMimic total_timesteps must extend past replay warmup")
     return config
 
 
 def observation_contract(env):
     sensor = env.obs_container["sensors"]
     controller = env._control_func
-    reference_hash = (hashlib.sha256(np.asarray(env.reference_tendon_commands, dtype="<f4").tobytes()).hexdigest()
+    reference_commands = (env.walking_reference_commands if env.walking_commands is not None
+                          else env.reference_tendon_commands)
+    reference_hash = (hashlib.sha256(np.asarray(reference_commands, dtype="<f4").tobytes()).hexdigest()
                       if controller.mode == "reference_length_residual" else None)
     contract = {"imu_names": list(sensor.imu_names), "history_steps": sensor.history_steps,
             "frame_dim": sensor.frame_dim, "actor_dim": len(env.obs_container.get_obs_ind_by_group("actor")),
@@ -85,6 +139,7 @@ def observation_contract(env):
             "actuator_names": [env.model.actuator(i).name for i in range(env.model.nu)],
             "control_ranges": env.model.actuator_ctrlrange.tolist(), "dt": env.dt,
             "control_mode": controller.mode,
+            "actor_output_activation": "tanh",
             "residual_scale_m": controller.residual_scale.tolist()
                                 if controller.mode == "reference_length_residual" else None,
             "reference_commands_sha256": reference_hash,
@@ -123,17 +178,51 @@ def observation_contract(env):
                              env._reward_function.reference_tendon_commands.astype("<f4").tobytes()).hexdigest()})
     if env.walking_commands is not None:
         contract["walking_commands"] = {
-            "speed_range_m_s": [0.6, 1.28], "max_yaw_rate_rad_s": env.walking_commands["max_yaw_rate"],
+            "speed_range_m_s": list(sensor.speed_range),
+            "max_yaw_rate_rad_s": env.walking_commands["max_yaw_rate"],
+            "max_turn_speed_m_s": env.walking_commands["max_turn_speed"],
+            "standing_transition_speed_m_s": STANDING_TRANSITION_SPEED,
+            "turn_radius_m": env.turn_radius,
+            "standing_commands_sha256": hashlib.sha256(
+                env.standing_tendon_commands.astype("<f4").tobytes()).hexdigest(),
             "reference_speed_m_s": env.reference_speed,
+            "initial_stand_time_s": env.walking_commands["initial_stand_time"],
+            "initial_stand_steps": int(np.ceil(env.walking_commands["initial_stand_time"]/env.dt)),
+            "walk_transition_time_s": env.walking_commands.get("walk_transition_time", 0.5),
+            "walk_transition_enabled": bool(getattr(env, "walk_transition_enabled", False)),
+            "walking_start_phase": int(getattr(env, "walking_start_phase", 0)),
+            "walking_speed_range_m_s": list(env.walking_commands["walking_speed_range"]),
+            "acceleration_m_s2": env.walking_commands["acceleration"],
+            "yaw_acceleration_rad_s2": env.walking_commands["yaw_acceleration"],
+            "turn_speed_limit": "abs(yaw_rate) <= max_yaw_rate * min(speed / max_turn_speed, 1)",
             "gait_frames": int(env.th.len_trajectory(0)),
             "frame_command": ["speed/3", "yaw_rate_rad_s", "sin(heading_error)",
                               "cos(heading_error)", "sin(gait_phase)", "cos(gait_phase)",
                               "next_reference_tendon_commands_normalized[14]"],
             "phase_units": "reference_frames",
-            "phase_advance": "speed/reference_speed per control step",
-            "reference_interpolation": "linear_cyclic",
+            "phase_advance": (
+                "gait_speed=hypot(speed,yaw_rate*turn_radius); 0 at rest; "
+                "walk_blend*max(gait_speed,standing_transition_speed)/reference_speed"
+                if env.turn_radius > 0 else
+                "0 at rest; walk_blend*max(speed, standing_transition_speed)/reference_speed per control step"),
+            "reference_interpolation": "linear_speed_and_cyclic_phase",
             "heading_input": "root IMU heading estimate in radians, in the command heading frame",
             "amp_heading_invariant": True}
+        if env._reward_function.get_name() == "LYTWalkingReward":
+            contract["walking_commands"].update(
+                stop_phases=env.walking_stop_phases.tolist(),
+                phase_advance="speed cadence with double-support-aligned braking",
+                reference_interpolation="joint_amplitude_then_cyclic_phase",
+                reference_velocity="finite difference of consecutive commanded poses")
+    if env._reward_function.get_name() == "LYTSuperMimicReward":
+        contract["walking_commands"]["reference_interpolation"] = "linear_clip_speed_and_cyclic_phase"
+        contract["supermimic"] = {
+            "reference_target": "commanded_gait", "reward_definition": "supermimic_command_tracking_v3",
+            "reference_speeds_m_s": env.reference_speeds.tolist(),
+            "reference_states_sha256": hashlib.sha256(
+                env._reward_function.reference_states.astype("<f4").tobytes()).hexdigest(),
+            "termination_thresholds": env._terminal_state_handler.thresholds.tolist(),
+            "tracked_bodies": [env.model.body(int(index)).name for index in env._reward_function.body_ids]}
     return contract
 
 
@@ -143,11 +232,33 @@ def weighted_mean(values, counts):
     return float(np.average(values[valid], weights=counts[valid])) if valid.any() else None
 
 
-def run(config, output=None, dry_run=False, resume=None):
+def compatible_command_ranges(saved_contract, current_contract):
+    """Allow curriculum stages to change speed and yaw-rate limits."""
+    def normalized(contract):
+        if contract is None:
+            return None
+        contract = json.loads(json.dumps(contract))
+        walking = contract.get("walking_commands", {})
+        walking.pop("speed_range_m_s", None)
+        walking.pop("walking_speed_range_m_s", None)
+        walking.pop("max_yaw_rate_rad_s", None)
+        return contract
+    return normalized(saved_contract) == normalized(current_contract)
+
+
+def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=None,
+         stage_start=0, advance_check=None, allow_command_range_change=False):
+    if config.algorithm == "supermimic" and not dry_run:
+        from .supermimic import run_supermimic
+        return run_supermimic(config, output, resume)
     resume = resolve_checkpoint(resume) if resume else None
-    output = create_run_directory(config, output)
-    print(f"[训练目录] {output}", flush=True)
-    OmegaConf.save(config, output / "config.yaml")
+    if run_dir is None:
+        output = (checkpoint_run_directory(resume) if resume and output is None
+                  else create_run_directory(config, output))
+    else:
+        output = Path(run_dir)
+    if run_dir is None:
+        print(f"[训练目录] {output}", flush=True)
     devices = jax.devices()
     print(f"[设备] JAX backend={jax.default_backend()}；"
           f"{', '.join(device.device_kind for device in devices)}", flush=True)
@@ -155,17 +266,41 @@ def run(config, output=None, dry_run=False, resume=None):
     env = (LYTRobot(**env_params, headless=True) if dry_run else
            MjxLYTRobot(**env_params, headless=True, n_envs=int(config.experiment.num_envs)))
     if not dry_run:
-        print(f"[仿真] MJX-{env.sys.impl.value}；"
-              "图模式 WARP_STAGED_EX；"
-              f"接触容量按 {config.experiment.num_envs} 个并行环境分配", flush=True)
-    save_audit(env.reference_audit, output / "reference_audit.json")
+        impl = getattr(getattr(env.sys, "impl", None), "value", jax.default_backend())
+        graph_mode = getattr(getattr(getattr(env.sys, "opt", None), "_impl", None), "graph_mode", None)
+        mode = getattr(graph_mode, "name", None)
+        print(f"[仿真] MJX-{impl}；" + (f"图模式 {mode}；" if mode else "")
+              + f"接触容量按 {config.experiment.num_envs} 个并行环境分配", flush=True)
     contract = observation_contract(env)
+    state = None
+    if resume:
+        old_conf, state, saved_progress = load_checkpoint(resume)
+        if old_conf.config.algorithm != config.algorithm:
+            raise ValueError("Checkpoint algorithm differs from requested configuration")
+        if saved_progress.get("observation_contract") != contract:
+            if not (allow_command_range_change
+                    and compatible_command_ranges(saved_progress.get("observation_contract"), contract)):
+                raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
+                                 "start a new training run")
+        if (old_conf.config.experiment.hidden_layers != config.experiment.hidden_layers
+                or old_conf.config.experiment.activation != config.experiment.activation
+                or old_conf.config.experiment.get("residual_connections", False)
+                != config.experiment.get("residual_connections", False)
+                or old_conf.config.experiment.get("discriminator_activation", old_conf.config.experiment.activation)
+                != config.experiment.get("discriminator_activation", config.experiment.activation)):
+            raise ValueError("Checkpoint observation/action/network contract differs from requested configuration")
+        if (not np.array_equal(np.asarray(old_conf.network.actor_obs_ind), contract["actor_indices"])
+                or not np.array_equal(np.asarray(old_conf.network.critic_obs_ind), contract["critic_indices"])):
+            raise ValueError("Checkpoint network observation indices differ from the current environment")
+    OmegaConf.save(config, output / "config.yaml")
+    save_audit(env.reference_audit, output / "reference_audit.json")
     (output / "observation_contract.json").write_text(json.dumps(contract, indent=2) + "\n")
     if env.task == "deepmimic":
         np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands,
                  clock_features=env.obs_container["clock"].reference_features(env))
     elif env.walking_commands is not None:
-        np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands)
+        np.savez(output / "control_reference.npz", commands_m=env.walking_reference_commands,
+                 standing_commands_m=env.standing_tendon_commands)
     if env.student_policy:
         np.savez(output / "control_reference.npz", normalized_commands=env._reward_function.reference_tendon_commands)
     projected = [r["terrain"] for r in env.reference_audit["clips"] if r["projected"]]
@@ -187,28 +322,17 @@ def run(config, output=None, dry_run=False, resume=None):
         algorithm = LYTReferenceAMPJax
     elif config.algorithm == "amp" and env.walking_commands is not None:
         algorithm = LYTWalkingAMPJax
-    state = None
     rollout_state = None
     resume_rng = None
     completed = 0
     best_score = None
+    best_policy_score = None
     if resume:
-        old_conf, state, saved_progress = load_checkpoint(resume)
-        if old_conf.config.algorithm != config.algorithm:
-            raise ValueError("Checkpoint algorithm differs from requested configuration")
-        if saved_progress.get("observation_contract") != contract:
-            raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
-                             "start a new training run")
-        if (old_conf.config.experiment.hidden_layers != config.experiment.hidden_layers
-                or old_conf.config.experiment.activation != config.experiment.activation):
-            raise ValueError("Checkpoint observation/action/network contract differs from requested configuration")
-        if (not np.array_equal(np.asarray(old_conf.network.actor_obs_ind), contract["actor_indices"])
-                or not np.array_equal(np.asarray(old_conf.network.critic_obs_ind), contract["critic_indices"])):
-            raise ValueError("Checkpoint network observation indices differ from the current environment")
         completed = int(saved_progress.get("completed_timesteps", 0))
         resume_rng = saved_progress.get("rng")
         previous_tracking = checkpoint_run_directory(resume) / "wandb_run.json"
-        if previous_tracking.is_file() and old_conf.config.environment == config.environment:
+        if (previous_tracking.is_file() and previous_tracking.parent != output
+                and old_conf.config.environment == config.environment):
             shutil.copy2(previous_tracking, output / "wandb_run.json")
         previous_best = checkpoint_run_directory(resume) / "best.pt"
         if previous_best.is_file():
@@ -217,14 +341,17 @@ def run(config, output=None, dry_run=False, resume=None):
                     and best_data["config"]["environment"] == OmegaConf.to_container(config.environment, resolve=True)):
                 import torch
                 best_score = best_data["metadata"].get("episode_return")
-                best_data["metadata"]["checkpoint"] = str(output / "best.pt")
-                torch.save(best_data, output / "best.pt")
-                for name in ("best.onnx", "best_config.yaml"):
-                    source = previous_best.parent / name
-                    if source.is_file():
-                        shutil.copy2(source, output / name)
+                saved_score = best_data["metadata"].get("policy_score")
+                best_policy_score = tuple(saved_score) if saved_score is not None else None
+                if previous_best.parent != output:
+                    best_data["metadata"]["checkpoint"] = str(output / "best.pt")
+                    torch.save(best_data, output / "best.pt")
+                    for name in ("best.onnx", "best_config.yaml"):
+                        source = previous_best.parent / name
+                        if source.is_file():
+                            shutil.copy2(source, output / name)
                 del best_data
-    dataset = env.create_dataset() if config.algorithm == "amp" else None
+    dataset = env.create_dataset(jax.random.PRNGKey(config.seed)) if config.algorithm == "amp" else None
     batch = int(config.experiment.num_envs)*int(config.experiment.num_steps)
     # Changing rollout size on resume must preserve every checkpointed step.
     completed_updates, timestep_offset = divmod(completed, batch)
@@ -263,6 +390,10 @@ def run(config, output=None, dry_run=False, resume=None):
                 signature = (chunk, float(chunk_config.experiment.lr), float(chunk_config.experiment.disc_lr))
                 if signature != conf_signature:
                     conf = algorithm.init_agent_conf(env, chunk_config)
+                    if resume and not np.array_equal(getattr(old_conf.network, "fixed_obs_ind", None),
+                                                      getattr(conf.network, "fixed_obs_ind", None)):
+                        raise ValueError("Checkpoint command normalization differs from the current policy; "
+                                         "start a new training run")
                     if dataset is not None:
                         conf = conf.add_expert_dataset(dataset)
                     conf_signature = signature
@@ -279,10 +410,10 @@ def run(config, output=None, dry_run=False, resume=None):
                 if slot != executable_slot:
                     progress.set_phase("JAX 追踪与编译训练函数，首次可能需要几分钟")
                     compile_started = time.monotonic()
-                    # Startup, restart and previous learning-rate variants are
-                    # never needed again. Release them before compiling the next
-                    # variant so host memory cannot grow with checkpoint count.
+                    # The previous chunk has finished. Release its executable
+                    # and Warp graphs before compiling the next variant.
                     executable = None
+                    wp.clear_jax_callable_graph_cache()
                     gc.collect()
                     builder = algorithm.build_train_fn if state is None else algorithm.build_resume_train_fn
                     function = jax.jit(builder(env, conf, progress_callback=progress.on_update))
@@ -307,15 +438,45 @@ def run(config, output=None, dry_run=False, resume=None):
                                   np.atleast_1d(np.asarray(metrics.completed_episodes))))
                 returns, lengths, counts = (np.asarray(column) for column in zip(*recent))
                 score = mean_episode_return(SimpleNamespace(mean_episode_return=returns, completed_episodes=counts))
-                is_best = (not (output / "best.pt").exists()
-                           or (score is not None and (best_score is None or score > best_score)))
+                check = (advance_check(metrics, recent, completed_updates, completed_timesteps)
+                         if advance_check is not None else None)
+                policy_score = None
+                if config.environment.get("walking_commands") is not None:
+                    survival = float(np.nanmean(np.asarray(metrics.survival_rate)))
+                    speed_error = float(np.nanmean(np.asarray(metrics.mean_speed_error)))
+                    if score is not None and np.isfinite([survival, speed_error]).all():
+                        policy_score = (survival, -speed_error, score)
+                    is_best = (policy_score is not None
+                               and (best_policy_score is None or policy_score > best_policy_score))
+                else:
+                    is_best = (not (output / "best.pt").exists()
+                               or (score is not None and (best_score is None or score > best_score)))
+                best_video = None
+                if is_best and tracker.run is not None:
+                    progress.set_phase("评估候选最佳模型并录制 1080p 视频")
+                    best_video = tracker.evaluate_best_video(
+                        actor_arrays(conf, state), conf.network.actor_obs_ind, completed_timesteps)
+                    is_best = best_video is not None
+                    if is_best:
+                        tracker.log_best_video(best_video, completed_timesteps)
                 if is_best:
                     best_score = score
+                    best_policy_score = policy_score
                 path = output / "latest.pt"
                 progress_data = {"completed_timesteps": completed_timesteps, "seed": int(config.seed),
                                  "checkpoint": str(path), "elapsed_seconds": time.monotonic()-start,
                                  "episode_return": score, "best_episode_return": best_score,
+                                 "optimizer_steps": int(np.asarray(state.train_state.step)),
                                  "resume_from": str(resume) if resume else None}
+                if policy_score is not None:
+                    progress_data["policy_score"] = policy_score
+                if best_video is not None:
+                    progress_data["best_evaluation"] = best_video
+                if stage is not None:
+                    progress_data.update({"task_stage": int(stage),
+                                          "task_stage_start": int(stage_start)})
+                if check is not None:
+                    progress_data["task_curriculum_check"] = check
                 checkpoint_metadata = {**progress_data, "rng": np.asarray(rollout_state.rng)}
                 save_checkpoint(output, "latest", algorithm, conf, state, config, contract, checkpoint_metadata)
                 if is_best:
@@ -335,15 +496,213 @@ def run(config, output=None, dry_run=False, resume=None):
                                                                     metrics.completed_episodes),
                               "completed_episodes": int(np.sum(metrics.completed_episodes)),
                               "step_reward": float(np.mean(np.asarray(metrics.mean_step_reward)))}
+                    for name in ("mean_speed_error", "survival_rate"):
+                        values = np.asarray(getattr(metrics, name, np.nan), dtype=float).ravel()
+                        finite = values[np.isfinite(values)]
+                        record[name] = float(finite.mean()) if finite.size else None
                     if config.algorithm == "amp":
                         record["discriminator_policy"] = float(np.mean(np.asarray(metrics.discriminator_output_policy)))
                         record["discriminator_expert"] = float(np.mean(np.asarray(metrics.discriminator_output_expert)))
-                        record.update(reward_breakdown(record["step_reward"],
-                            np.mean(np.asarray(metrics.mean_amp_reward)), config.experiment))
+                        record.update(reward_breakdown(metrics, config.experiment))
+                        record.update(ppo_breakdown(metrics))
                     stream.write(json.dumps(record) + "\n")
                 tracker.log_checkpoint(path, completed_timesteps)
                 print(f"{completed_timesteps:,}/{timestep_offset+total_updates*batch:,} steps; checkpoint {path}", flush=True)
+                if check is not None and check.get("passed"):
+                    print(f"[课程] 阶段 {int(stage)+1} 达标："
+                          f"episode_length={check.get('episode_length')}, "
+                          f"survival_rate={check.get('survival_rate')}, "
+                          f"speed_error={check.get('mean_speed_error')}", flush=True)
+                    break
     return output
+
+
+def _curriculum_enabled(config):
+    curriculum = config.get("curriculum")
+    return (config.algorithm == "amp" and curriculum is not None
+            and bool(curriculum.get("enabled", True)))
+
+
+def _stage_success_check(stage, stage_start, config, status):
+    success = stage.get("success")
+    if success is None:
+        return None
+    min_updates = int(success.get("min_updates", 0))
+    min_survival = success.get("min_survival_rate")
+    max_speed_error = success.get("max_speed_error")
+    length_ratio = success.get("episode_length_ratio")
+    min_episodes = int(success.get("min_completed_episodes", 1))
+    consecutive = int(success.get(
+        "consecutive_checks", config.curriculum.get("consecutive_checks", 3)))
+    if consecutive < 1:
+        raise ValueError("curriculum consecutive_checks must be positive")
+    horizon = float(config.environment.horizon)
+    batch = int(config.experiment.num_envs)*int(config.experiment.num_steps)
+    checks = 0
+
+    def check(metrics, recent, completed_updates, completed_timesteps):
+        nonlocal checks
+        returns, lengths, counts = (np.asarray(column) for column in zip(*recent))
+        episode_count = int(np.sum(counts))
+        episode_length = weighted_mean(lengths, counts)
+        episode_return = weighted_mean(returns, counts)
+
+        def finite_mean(value):
+            values = np.asarray(value, dtype=float).ravel()
+            finite = values[np.isfinite(values)]
+            return float(finite.mean()) if finite.size else float("nan")
+
+        survival = finite_mean(metrics.survival_rate)
+        speed_error = finite_mean(metrics.mean_speed_error)
+        enough_updates = completed_timesteps-stage_start >= min_updates*batch
+        enough_episodes = episode_count >= min_episodes
+        length_ok = (length_ratio is None or
+                     (episode_length is not None and episode_length >= float(length_ratio)*horizon))
+        survival_ok = (min_survival is None or
+                       (np.isfinite(survival) and survival >= float(min_survival)))
+        speed_ok = (max_speed_error is None or
+                    (np.isfinite(speed_error) and speed_error <= float(max_speed_error)))
+        passed = bool(enough_updates and enough_episodes and length_ok and survival_ok and speed_ok)
+        checks = checks+1 if passed else 0
+        result = {"passed": checks >= consecutive, "checks": checks,
+                  "required_checks": consecutive, "completed_episodes": episode_count,
+                  "min_updates": min_updates,
+                  "episode_length": episode_length, "episode_return": episode_return,
+                  "survival_rate": survival if np.isfinite(survival) else None,
+                  "mean_speed_error": speed_error if np.isfinite(speed_error) else None}
+        status["passed"] = bool(result["passed"])
+        return result
+
+    return check
+
+
+def _archive_stage_best(output, stage):
+    output = Path(output)
+    for suffix in (".pt", ".onnx", "_config.yaml"):
+        source = output / f"best{suffix}"
+        if source.is_file():
+            target = output / f"best_stage_{int(stage)}{suffix}"
+            if target.exists():
+                target.unlink()
+            source.replace(target)
+
+
+def _write_curriculum_state(output, stage, stage_start, passed, criteria):
+    output = Path(output)
+    state_path = output / "curriculum_state.json"
+    history = []
+    if state_path.is_file():
+        try:
+            history = json.loads(state_path.read_text()).get("history", [])
+        except (OSError, ValueError):
+            pass
+    entry = {"stage": int(stage), "name": str(criteria.get("name", stage)),
+             "stage_start_timesteps": int(stage_start), "passed": bool(passed),
+             "completed_timesteps": int(criteria.get("completed_timesteps", stage_start))}
+    history = [row for row in history if row.get("stage") != int(stage)] + [entry]
+    state_path.write_text(json.dumps({"current_stage": int(stage), "history": history}, indent=2) + "\n")
+
+
+def run_curriculum(config, output=None, resume=None):
+    """Run the inline curriculum stages in one process and one run directory."""
+    resume_path = resolve_checkpoint(resume) if resume else None
+    if resume_path is not None:
+        run_dir = checkpoint_run_directory(resume_path)
+        progress_path = run_dir / "progress.json"
+        progress = json.loads(progress_path.read_text()) if progress_path.is_file() else {}
+        base_path = run_dir / "curriculum_base.yaml"
+        if base_path.is_file():
+            base = validate_config(OmegaConf.load(base_path))
+        else:
+            if "task_stage" not in progress:
+                raise ValueError("Checkpoint was not created by the amp_command curriculum; "
+                                 "start a new run with --config amp_command")
+            base = config
+        state_path = run_dir / "curriculum_state.json"
+        if state_path.is_file() and not progress.get("task_stage"):
+            progress["task_stage"] = json.loads(state_path.read_text()).get("current_stage", 0)
+        stage_index = int(progress.get("task_stage",
+                                       config.get("curriculum", {}).get("current_stage", 0)))
+        stage_start = int(progress.get("task_stage_start", 0))
+    else:
+        run_dir = create_run_directory(config, output)
+        base = config
+        stage_index, stage_start = 0, 0
+        progress = {}
+        OmegaConf.save(base, run_dir / "curriculum_base.yaml")
+        print(f"[训练目录] {run_dir}", flush=True)
+    stages = list(base.curriculum.get("stages", []))
+    if not stages:
+        raise ValueError("curriculum.stages must contain at least one stage")
+    if any(not stage.get("name") for stage in stages):
+        raise ValueError("Every curriculum stage needs a name")
+    if stage_index >= len(stages):
+        print("[课程] 所有阶段已完成", flush=True)
+        return run_dir
+    completed = int(progress.get("completed_timesteps", stage_start))
+    if (resume_path is not None and stage_index < len(stages)-1
+            and progress.get("task_curriculum_check", {}).get("passed", False)):
+        _write_curriculum_state(run_dir, stage_index, stage_start, True,
+                                {"name": stages[stage_index].name, "completed_timesteps": completed})
+        _archive_stage_best(run_dir, stage_index)
+        stage_index += 1
+        stage_start = completed
+        progress.update(task_stage=stage_index, task_stage_start=stage_start)
+    base_total = int(base.experiment.total_timesteps)
+    batch = int(base.experiment.num_envs)*int(base.experiment.num_steps)
+    resume_checkpoint = resume_path
+    for index in range(stage_index, len(stages)):
+        stage = stages[index]
+        if index == stage_index:
+            stage_start = int(progress.get("task_stage_start", stage_start)) if resume_path else stage_start
+        else:
+            stage_start = completed
+        max_timesteps = stage.get("max_timesteps")
+        stage_end = (stage_start+int(max_timesteps) if max_timesteps is not None
+                     else base_total)
+        if index == len(stages)-1:
+            stage_end = base_total
+        else:
+            stage_end = min(stage_end, base_total)
+        if stage_end <= stage_start:
+            print(f"[课程] 阶段 {index+1}/{len(stages)} 已无剩余步数，训练结束", flush=True)
+            return run_dir
+        stage_config = OmegaConf.create(OmegaConf.to_container(base, resolve=True))
+        overrides = stage.get("overrides")
+        if overrides is not None:
+            stage_config = OmegaConf.merge(stage_config, overrides)
+        stage_config.experiment.total_timesteps = int(stage_end)
+        stage_config.curriculum.current_stage = int(index)
+        total_updates = (stage_end-stage_start)//batch
+        print(f"[课程] 阶段 {index+1}/{len(stages)}：{stage.get('name')}；"
+              f"目标 {stage_start:,} → {stage_end:,} 步"
+              f"（约 {total_updates:,} 次更新）", flush=True)
+        status = {"passed": False}
+        check = _stage_success_check(stage, stage_start, stage_config, status)
+        _run(stage_config, resume=resume_checkpoint, run_dir=run_dir, stage=index,
+             stage_start=stage_start, advance_check=check,
+             allow_command_range_change=resume_checkpoint is not None)
+        progress_path = run_dir / "progress.json"
+        progress = json.loads(progress_path.read_text()) if progress_path.is_file() else {}
+        completed = int(progress.get("completed_timesteps", stage_start))
+        _write_curriculum_state(run_dir, index, stage_start, status["passed"],
+                                {"name": stage.get("name"), "completed_timesteps": completed})
+        if index < len(stages)-1:
+            if check is not None and not status["passed"]:
+                print(f"[课程] 阶段 {index+1}/{len(stages)} 未达标，保留当前阶段并结束训练", flush=True)
+                return run_dir
+            _archive_stage_best(run_dir, index)
+            reason = "达标" if status["passed"] else "已完成训练预算"
+            print(f"[课程] 阶段 {index+1}/{len(stages)} {reason}，进入下一阶段", flush=True)
+        resume_checkpoint = run_dir / "latest.pt"
+    print("[课程] 训练结束", flush=True)
+    return run_dir
+
+
+def run(config, output=None, dry_run=False, resume=None):
+    if _curriculum_enabled(config) and not dry_run:
+        return run_curriculum(config, output, resume)
+    return _run(config, output, dry_run, resume)
 
 
 def main():
@@ -352,20 +711,29 @@ def main():
     parser.add_argument("--output", help="Task folder; each invocation creates a timestamped child")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Run four tiny JAX updates, including repeated resume/JIT reuse")
-    parser.add_argument("--resume")
+    parser.add_argument("--resume", help="Restore a checkpoint and continue in its original run directory")
     args, overrides = parser.parse_known_args()
     if args.resume and args.config is None:
-        conf, _, metadata = load_checkpoint(args.resume)
-        recipe = OmegaConf.create(metadata.get("training_config", OmegaConf.to_container(conf.config, resolve=True)))
-        config = validate_config(OmegaConf.merge(recipe, OmegaConf.from_dotlist(list(overrides))))
+        checkpoint = resolve_checkpoint(args.resume)
+        if checkpoint.suffix == ".pt":
+            recipe = OmegaConf.create(read_pt(checkpoint)["config"])
+        else:
+            conf, _, metadata = load_checkpoint(checkpoint)
+            recipe = OmegaConf.create(metadata.get("training_config", OmegaConf.to_container(conf.config, resolve=True)))
+        config = validate_config(OmegaConf.merge(OmegaConf.load(CONFIG_DIR / "base.yaml"), recipe,
+                                                OmegaConf.from_dotlist(list(overrides))))
     else:
         config = load_config(args.config or "deepmimic", overrides)
     if args.smoke:
+        if config.algorithm == "supermimic":
+            raise ValueError("--smoke uses the PPO/AMP JAX loop; train SuperMimic with --config supermimic")
         config = OmegaConf.merge(config, {"checkpoint_updates": 1, "environment": {"horizon": 8,
                                  "randomization": {"enabled": False}}, "experiment": {
                                  "num_envs": 2, "num_steps": 4, "total_timesteps": 32,
                                  "num_minibatches": 1, "hidden_layers": [32, 32], "update_epochs": 1,
                                  "disc_minibatch_size": 4, "n_disc_epochs": 1}})
+        if config.get("curriculum") is not None:
+            config.curriculum.enabled = False
     run(config, args.output, args.dry_run, args.resume)
 
 

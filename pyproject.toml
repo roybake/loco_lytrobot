@@ -6,17 +6,17 @@ build-backend = "setuptools.build_meta"
 name = "loco-mujoco"
 version = "1.1.0"
 description = "Sensor-based AMP and DeepMimic training for the local LYT tendon robot"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 license = {file = "LICENSE"}
 authors = [{name = "Firas Al-Hafez"}]
 dependencies = [
     "numpy>2.0",
     "scipy>=1.14.0",
-    "mujoco>=3.14.0",
-    "mujoco-mjx[warp]>=3.14.0",
-    "warp-lang @ https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0+cu13-py3-none-manylinux_2_28_x86_64.whl",
-    "jax",
+    "mujoco==4.0.0",
+    "mujoco-mjx[warp]==4.0.0",
+    "warp-lang==1.18.0",
+    "jax[cuda12]",
     "flax",
     "optax",
     "distrax",
@@ -25,13 +25,21 @@ dependencies = [
     "opencv-python",
     "tqdm",
     "wandb",
-    "torch>=2.6",
+    "torch==2.13.0+cu129",
     "onnx>=1.16",
     "onnxruntime>=1.20",
 ]
 
 [project.optional-dependencies]
 test = ["pytest"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu129" }
+
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true
 
 [project.scripts]
 lytrobot-train = "loco_mujoco.lytrobot.train:main"

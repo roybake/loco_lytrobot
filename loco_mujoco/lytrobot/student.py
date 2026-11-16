@@ -147,21 +147,22 @@ def train_student(algorithm, rng, env, conf, agent_state=None, mh=None,
             rng, key = jax.random.split(rng)
             pi, value, _, next_hidden, _ = network.apply({"params": policy.params}, obs, hidden)
             action = pi.sample(seed=key)
-            terminal_obs, task_reward, absorbing, done, _, next_env = wrapped.step(env_state, action)
-            _, next_value, _, _, _ = network.apply({"params": policy.params}, terminal_obs, next_hidden)
+            next_obs, task_reward, absorbing, done, _, next_env = wrapped.step(env_state, action)
+            bootstrap_obs = jnp.where(done[:, None], next_env.final_observation, next_obs)
+            _, next_value, _, _, _ = network.apply({"params": policy.params}, bootstrap_obs, next_hidden)
             style = algorithm._predict_rewards(obs, discriminator, disc)
-            reward = config.reward_scale*(config.proportion_env_reward*task_reward+
-                       (1-config.proportion_env_reward)*config.amp_reward_coef*style)
             transition = dict(obs=obs, action=action, value=value, log_prob=pi.log_prob(action),
-                              reward=reward, task_reward=task_reward, amp_reward=style,
+                              task_reward=task_reward, amp_reward=style,
                               next_value=next_value, done=done, absorbing=absorbing,
                               metrics=next_env.find(LogEnvState).metrics)
-            next_obs = jnp.where(done[:, None], next_env.observation, terminal_obs)
             next_hidden = jnp.where(done[:, None], 0.0, next_hidden)
             return (next_env, next_obs, next_hidden, rng), transition
 
         (env_state, observation, hidden, rng), trajectory = jax.lax.scan(
             step, (env_state, observation, hidden, rng), None, config.num_steps)
+        task_weighted, amp_weighted = algorithm._mix_rewards(
+            trajectory["task_reward"], trajectory["amp_reward"], config, trajectory["obs"])
+        trajectory["reward"] = task_weighted+amp_weighted
 
         def advantage(gae, t):
             delta = t["reward"]+config.gamma*(1-t["absorbing"])*t["next_value"]-t["value"]
@@ -242,7 +243,12 @@ def train_student(algorithm, rng, env, conf, agent_state=None, mh=None,
             mean_episode_length=jnp.where(completed > 0, jnp.where(metrics.done, metrics.returned_episode_lengths, 0).sum()/jnp.maximum(completed, 1), jnp.nan),
             max_timestep=jnp.max(metrics.timestep)*config.num_envs,
             mean_step_reward=trajectory["task_reward"].mean(),
-            mean_amp_reward=trajectory["amp_reward"].mean(), completed_episodes=completed)
+            mean_amp_reward=trajectory["amp_reward"].mean(),
+            mean_task_reward_weighted=task_weighted.mean(),
+            mean_amp_reward_weighted=amp_weighted.mean(),
+            std_task_reward_weighted=task_weighted.std(),
+            std_amp_reward_weighted=amp_weighted.std(),
+            completed_episodes=completed)
         if progress_callback is not None:
             jax.debug.callback(progress_callback, update_index+1, summary, ordered=True)
         return (policy, disc, env_state, observation, hidden, rng), (summary, ValidationSummary())

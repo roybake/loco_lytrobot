@@ -8,10 +8,20 @@ import numpy as np
 
 from .components import (sensor_frame, reference_at_phase, tendon_velocity_from_lengths,
                          filter_tendon_action)
-from .walking import walking_policy_command
+from .walking import (walking_gait_speed, walking_weight, walking_phase_rate, walking_phase_step,
+                      walking_reference_command, walking_policy_command,
+                      slew_walking_command, walking_turn_rate, STANDING_TRANSITION_SPEED)
+from .supermimic_task import (speed_reference, supermimic_gait_speed, supermimic_phase_rate, supermimic_walk_blend,
+                             supermimic_policy_command)
 
 
 def export_actor(checkpoint, output, numpy_runtime=False):
+    from .checkpoints import read_pt, resolve_checkpoint
+    checkpoint = resolve_checkpoint(checkpoint)
+    if checkpoint.suffix == ".pt":
+        data = read_pt(checkpoint)
+        if data["algorithm"] == "supermimic":
+            return _export_supermimic(data, output, numpy_runtime)
     if numpy_runtime:
         return _export_numpy_actor(checkpoint, output)
     from loco_mujoco.algorithms import AMPJax, PPOJax
@@ -40,7 +50,8 @@ def export_actor(checkpoint, output, numpy_runtime=False):
         np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands,
                  clock_features=env.obs_container["clock"].reference_features(env))
     elif env.walking_commands is not None:
-        np.savez(output / "control_reference.npz", commands_m=env.reference_tendon_commands)
+        np.savez(output / "control_reference.npz", commands_m=env.walking_reference_commands,
+                 standing_commands_m=env.standing_tendon_commands)
     if env.student_policy:
         np.savez(output / "control_reference.npz", normalized_commands=env._reward_function.reference_tendon_commands)
     (output / "control_contract.json").write_text(json.dumps({
@@ -52,6 +63,41 @@ def export_actor(checkpoint, output, numpy_runtime=False):
     }, indent=2)+"\n")
     _write_sensor_runtime(output, conf, state, config, env, contract)
     print(f"Exported model.pt, model.onnx, sensor_policy.py and control metadata to {output}")
+    return output
+
+
+def _export_supermimic(data, output, numpy_runtime):
+    import torch
+    from omegaconf import OmegaConf
+    from .checkpoints import torch_actor_arrays, write_onnx
+    from .env import LYTRobot
+    from .train import observation_contract
+    config = OmegaConf.create(data["config"])
+    env = LYTRobot(**OmegaConf.to_container(config.environment, resolve=True), headless=True)
+    contract = observation_contract(env)
+    if data["observation_contract"] != contract:
+        raise ValueError("Checkpoint robot/observation/action contract differs from the current model")
+    output = Path(output).expanduser().resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    arrays = torch_actor_arrays(data)
+    _write_sensor_runtime(output, None, None, config, env, contract, arrays=arrays)
+    if not numpy_runtime:
+        data["metadata"]["checkpoint"] = str(output/"model.pt")
+        torch.save(data, output/"model.pt")
+        write_onnx(output/"model.onnx", arrays, config.experiment.activation, data["config"],
+                   contract, data["actor_config"]["actor_indices"])
+        OmegaConf.save(config, output/"model_config.yaml")
+        np.savez(output/"control_reference.npz", commands_m=env.walking_reference_commands,
+                 standing_commands_m=env.standing_tendon_commands, speeds_m_s=env.reference_speeds)
+        (output/"control_contract.json").write_text(json.dumps({
+            "mode": contract["control_mode"], "dt": env.dt,
+            "control_ranges": contract["control_ranges"], "residual_scale_m": contract["residual_scale_m"],
+            "reference_commands_sha256": contract["reference_commands_sha256"],
+            "walking_commands": contract["walking_commands"],
+            "control": OmegaConf.to_container(config.environment.control, resolve=True),
+        }, indent=2)+"\n")
+    env.stop()
+    print(f"Exported SuperMimic actor and sensor runtime to {output}")
     return output
 
 
@@ -72,16 +118,20 @@ def _export_numpy_actor(checkpoint, output):
     return Path(output).resolve()
 
 
-def _write_sensor_runtime(output, conf, state, config, env, contract):
+def _write_sensor_runtime(output, conf, state, config, env, contract, arrays=None):
     from omegaconf import OmegaConf
     from .checkpoints import actor_arrays
 
     recurrent = bool(config.environment.get("student_policy", False))
-    arrays = actor_arrays(conf, state)
+    arrays = actor_arrays(conf, state) if arrays is None else dict(arrays)
     if recurrent:
         arrays["gait_reference_commands"] = env._reward_function.reference_tendon_commands
     if env._control_func.mode == "reference_length_residual":
         arrays["reference_commands_m"] = env.reference_tendon_commands
+    if env.walking_commands is not None:
+        arrays["reference_commands_m"] = env.walking_reference_commands
+    if config.algorithm == "supermimic":
+        arrays["reference_speeds_m_s"] = env.reference_speeds
     if env.task == "deepmimic":
         arrays["reference_clock_features"] = env.obs_container["clock"].reference_features(env)
     output = Path(output).resolve()
@@ -89,28 +139,39 @@ def _write_sensor_runtime(output, conf, state, config, env, contract):
     np.savez(output / "actor.npz", **arrays)
     sensor = env.obs_container["sensors"]
     manifest = {key: value for key, value in contract.items() if not key.endswith("indices") and key != "full_observation_dim"}
-    manifest.update({"format": "lytrobot_sensor_actor_v3", "activation": str(config.experiment.activation),
+    manifest.update({"format": "lytrobot_sensor_actor_v5", "activation": str(config.experiment.activation),
                      "layers": len(config.experiment.hidden_layers)+1,
+                     "residual_connections": bool(config.experiment.get("residual_connections", False)),
                      "history_order": "oldest_to_newest", "imu_units": ["m/s^2", "rad/s"],
                      "length_units": "m", "command": "target_speed/3, sin(2*pi*route_phase), cos(2*pi*route_phase); phase terms zero for AMP",
                      "control": OmegaConf.to_container(config.environment.control, resolve=True),
-                     "default_target_speed": float(config.environment.target_speed),
+                     "default_target_speed": 0.0 if env.walking_commands is not None else float(config.environment.target_speed),
                      "route_duration": float((env.th.len_trajectory(0)-1)*env.dt) if env.task == "deepmimic" else None,
                      "reference_source": env.reference_audit["clips"][0]["source"],
                      "sensor_noise_in_export": False, "imu_names": list(sensor.imu_names)})
     if env.walking_commands is not None:
         manifest["command"] = contract["walking_commands"]["frame_command"]
+    if "goal_indices" in arrays:
+        manifest.update({"policy_architecture": "supermimic_command", "reference_target": "commanded_gait",
+                         "reference_latent_dim": int(arrays[f"encoder_bias_{manifest['layers']-1}"].size)})
     if recurrent:
         manifest.update({"recurrent": True, "recurrent_hidden_dim": conf.network.recurrent_hidden_dim,
                          "frame_order": contract["frame_order"],
                          "command": "phase sin/cos, progress=1, target_speed/3, tendon commands at 0/0.1/0.2s"})
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    runtime_functions = (
+        sensor_frame, reference_at_phase, tendon_velocity_from_lengths,
+        filter_tendon_action, walking_gait_speed, walking_weight, walking_phase_rate, walking_phase_step,
+        walking_reference_command,
+        walking_policy_command, walking_turn_rate, slew_walking_command)
+    if config.algorithm == "supermimic":
+        runtime_functions += (speed_reference, supermimic_gait_speed, supermimic_phase_rate, supermimic_walk_blend,
+                              supermimic_policy_command)
     (output / "sensor_policy.py").write_text(
         '"""Standalone LYT inference runtime; requires NumPy only."""\n'
         'import json\nfrom pathlib import Path\nimport numpy as np\n\n'
-        + '\n\n'.join(inspect.getsource(function) for function in (
-            sensor_frame, reference_at_phase, tendon_velocity_from_lengths,
-            filter_tendon_action, walking_policy_command, SensorPolicy)))
+        f'STANDING_TRANSITION_SPEED = {STANDING_TRANSITION_SPEED!r}\n\n'
+        + '\n\n'.join(inspect.getsource(function) for function in (*runtime_functions, SensorPolicy)))
 
 
 class SensorPolicy:
@@ -124,12 +185,15 @@ class SensorPolicy:
     def __init__(self, directory):
         directory = Path(directory)
         self.manifest = json.loads((directory / "manifest.json").read_text())
+        if self.manifest["format"] != "lytrobot_sensor_actor_v5":
+            raise ValueError("The bounded actor requires a newly trained and exported policy")
         with np.load(directory / "actor.npz", allow_pickle=False) as data:
             self.weights = {name: data[name].copy() for name in data.files}
         self.low, self.high = np.asarray(self.manifest["control_ranges"], dtype=np.float32).T
         self.mid, self.half = (self.high+self.low)/2, (self.high-self.low)/2
         self.control_mode = self.manifest["control_mode"]
         self.walking = self.manifest.get("walking_commands")
+        self.supermimic = "supermimic" in self.manifest
         self.reference = self.weights.get("reference_commands_m")
         self.residual_scale = (np.asarray(self.manifest["residual_scale_m"], dtype=np.float32)
                                if self.control_mode == "reference_length_residual" else None)
@@ -141,9 +205,14 @@ class SensorPolicy:
         self.tendon_velocity = None
         self.previous_action = None
         self.phase = 0.0
+        self.walk_blend = 0.0
+        self.walk_transition = bool(self.walking.get("walk_transition_enabled", False)) if self.walking else False
         self.target_heading = None
         self.speed = self.manifest["default_target_speed"]
         self.yaw_rate = 0.0
+        self.goal_speed = self.speed
+        if self.walking and self.walking["initial_stand_time_s"] > 0:
+            self.speed = 0.0
 
     def reset(self, lengths, elapsed=0.0, *, phase=0.0, root_heading=None):
         lengths = np.asarray(lengths, dtype=np.float32)
@@ -158,11 +227,18 @@ class SensorPolicy:
         self.previous_action = np.zeros_like(lengths)
         self.speed = self.manifest["default_target_speed"]
         self.yaw_rate = 0.0
+        self.goal_speed = self.speed
         if self.walking:
             if root_heading is None or not np.isfinite([root_heading, phase]).all():
                 raise ValueError("Walking reset requires a finite root_heading and phase")
             self.phase = float(phase) % self.walking["gait_frames"]
+            self.walk_blend = 1.0
             self.target_heading = float(root_heading)
+            if self.walking["initial_stand_time_s"] > 0:
+                self.speed = 0.0
+                if self.walk_transition:
+                    self.phase = float(self.walking.get("walking_start_phase", 0)) % self.walking["gait_frames"]
+                    self.walk_blend = 0.0
         if self.manifest.get("recurrent", False):
             self.hidden = np.zeros(self.manifest["recurrent_hidden_dim"], dtype=np.float32)
 
@@ -182,7 +258,15 @@ class SensorPolicy:
             x = self.hidden
         else:
             x = (x-self.weights["mean"])/np.sqrt(self.weights["variance"]+1e-8)
+            if "goal_indices" in self.weights:
+                latent = x[self.weights["goal_indices"]]
+                for i in range(self.manifest["layers"]):
+                    latent = latent @ self.weights[f"encoder_kernel_{i}"]+self.weights[f"encoder_bias_{i}"]
+                    if i+1 < self.manifest["layers"]:
+                        latent = latent*np.exp(-np.logaddexp(0, -latent))
+                x = np.concatenate((np.tanh(latent), x))
         for i in range(self.manifest["layers"]):
+            residual = x
             x = x @ self.weights[f"kernel_{i}"] + self.weights[f"bias_{i}"]
             if i+1 < self.manifest["layers"]:
                 activation = self.manifest["activation"]
@@ -194,7 +278,13 @@ class SensorPolicy:
                     x = np.maximum(x, 0)+np.expm1(np.minimum(x, 0))
                 elif activation == "sigmoid":
                     x = np.exp(-np.logaddexp(0, -x))
-        return np.tanh(x) if recurrent else x
+                elif activation == "silu":
+                    x = x*np.exp(-np.logaddexp(0, -x))
+                if self.manifest["residual_connections"]:
+                    if f"skip_kernel_{i}" in self.weights:
+                        residual = residual @ self.weights[f"skip_kernel_{i}"]
+                    x = x+residual
+        return np.tanh(x)
 
     def observe(self, imu, lengths, target_speed=None, elapsed=None, *,
                 root_heading=None, yaw_rate=0.0, target_heading=None):
@@ -220,11 +310,36 @@ class SensorPolicy:
                 if not np.isfinite(target_heading):
                     raise ValueError("target_heading must be finite")
                 self.target_heading = float(target_heading)
-            self.speed = float(np.clip(target, *self.walking["speed_range_m_s"]))
+            speed_delta = self.walking["acceleration_m_s2"]*self.manifest["dt"]
+            turn_delta = self.walking["yaw_acceleration_rad_s2"]*self.manifest["dt"]
+            tick = int(round(clock/self.manifest["dt"]))
+            starting = not self.supermimic and tick < self.walking["initial_stand_steps"]
             maximum = self.walking["max_yaw_rate_rad_s"]
-            self.yaw_rate = float(np.clip(yaw_rate, -maximum, maximum))
-            command = walking_policy_command(self.speed, self.yaw_rate, self.target_heading-root_heading,
-                self.phase, self.walking["reference_speed_m_s"], self.reference, self.low, self.high)
+            turn = float(np.clip(yaw_rate, -maximum, maximum))
+            goal = (float(np.clip(target, *self.walking["walking_speed_range_m_s"]))
+                    if target > 0 or turn != 0 else 0.0)
+            if starting:
+                self.speed = goal = turn = 0.0
+            self.speed, self.yaw_rate, self.goal_speed = slew_walking_command(
+                self.speed, self.yaw_rate, goal, turn, self.walking["max_turn_speed_m_s"], maximum,
+                speed_delta, turn_delta,
+                start_speed=float(self.walking.get("walking_speed_range_m_s", [0.0])[0]))
+            if not self.walk_transition:
+                self.walk_blend = 1.0
+            if self.supermimic:
+                command = supermimic_policy_command(self.speed, self.yaw_rate, self.target_heading-root_heading,
+                    self.phase, self.walk_blend, self.walking["reference_speed_m_s"], self.walking["turn_radius_m"],
+                    self.reference, self.weights["reference_speeds_m_s"], self.low, self.high)
+            else:
+                phase_step = walking_phase_step(
+                    self.speed, self.yaw_rate, self.goal_speed, self.phase, self.walk_blend,
+                    self.walking["reference_speed_m_s"], self.walking["turn_radius_m"],
+                    self.walking["acceleration_m_s2"], self.manifest["dt"],
+                    self.walking["stop_phases"], self.walking["gait_frames"])
+                command = walking_policy_command(self.speed, self.yaw_rate, self.target_heading-root_heading,
+                    self.phase, phase_step, self.reference,
+                    self.walking["standing_transition_speed_m_s"], self.walking["turn_radius_m"], self.low, self.high,
+                    blend=self.walk_blend)
         velocity = None
         if self.manifest["include_tendon_velocity"]:
             scale = self.manifest["tendon_velocity_scale"]
@@ -262,8 +377,24 @@ class SensorPolicy:
             self.previous_action = requested.copy()
         if self.control_mode == "reference_length_residual":
             if self.walking:
-                next_phase = self.phase+self.speed/self.walking["reference_speed_m_s"]
-                base = reference_at_phase(self.reference, next_phase)
+                if self.supermimic:
+                    command = supermimic_policy_command(self.speed, self.yaw_rate, 0.0,
+                        self.phase, self.walk_blend, self.walking["reference_speed_m_s"],
+                        self.walking["turn_radius_m"], self.reference, self.weights["reference_speeds_m_s"],
+                        self.low, self.high)
+                    base = command[-len(self.low):]*self.half+self.mid
+                    next_phase = self.phase+supermimic_phase_rate(self.speed, self.yaw_rate,
+                        self.walking["reference_speed_m_s"], self.walking["turn_radius_m"])*self.walk_blend
+                else:
+                    gait_speed = walking_gait_speed(self.speed, self.yaw_rate, self.walking["turn_radius_m"])
+                    next_phase = self.phase+walking_phase_step(
+                        self.speed, self.yaw_rate, self.goal_speed, self.phase, self.walk_blend,
+                        self.walking["reference_speed_m_s"], self.walking["turn_radius_m"],
+                        self.walking["acceleration_m_s2"], self.manifest["dt"],
+                        self.walking["stop_phases"], self.walking["gait_frames"])
+                    base = walking_reference_command(self.reference, gait_speed, next_phase,
+                                                     self.walking["standing_transition_speed_m_s"],
+                                                     blend=self.walk_blend)
             else:
                 step = min(int(round(self.elapsed/self.manifest["dt"]))+1, len(self.reference)-1)
                 base = self.reference[step]
@@ -274,6 +405,18 @@ class SensorPolicy:
             control["max_length_rate"], self.manifest["dt"], self.half)
         if self.walking:
             self.phase = next_phase % self.walking["gait_frames"]
+            if self.supermimic:
+                if self.walk_blend <= 0 and self.speed > 0:
+                    self.phase = float(self.walking["walking_start_phase"])
+                self.walk_blend = float(supermimic_walk_blend(self.walk_blend, self.speed,
+                    self.manifest["dt"], self.walking["walk_transition_time_s"]))
+            elif self.walk_transition:
+                if self.walk_blend <= 0 and self.speed > 0:
+                    self.phase = float(self.walking["walking_start_phase"])
+                delta = self.manifest["dt"]/self.walking["walk_transition_time_s"]
+                target = 1.0 if self.speed > 0 else 0.0
+                self.walk_blend = float(np.clip(
+                    self.walk_blend+np.clip(target-self.walk_blend, -delta, delta), 0.0, 1.0))
             heading = self.target_heading+self.yaw_rate*self.manifest["dt"]
             self.target_heading = float(np.arctan2(np.sin(heading), np.cos(heading)))
         self.elapsed += self.manifest["dt"]

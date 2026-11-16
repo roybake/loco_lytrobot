@@ -4,7 +4,7 @@ import numpy as np
 from flax import struct
 
 from loco_mujoco.core.reward import Reward
-from .contacts import contact_geometry
+from .contacts import contact_geometry, foot_force_ratio, foot_impact_penalty
 
 
 @struct.dataclass
@@ -36,7 +36,8 @@ class LYTReferenceReward(Reward):
                  symmetry_ema_decay=0.99, symmetry_foot_weight=0.6,
                  symmetry_contact_weight=0.25, symmetry_action_weight=0.15,
                  torque_penalty_coef=0.0004, action_rate_penalty_coef=0.1,
-                 distal_action_rate_penalty_coef=0.12, fall_penalty=2.0):
+                 distal_action_rate_penalty_coef=0.12, fall_penalty=2.0,
+                 foot_impact_penalty_coef=0.5):
         super().__init__(env)
         if env.task != "amp":
             raise ValueError("LYTReferenceReward requires the AMP walking task")
@@ -44,6 +45,9 @@ class LYTReferenceReward(Reward):
                 or not 0 < velocity_range[0] <= velocity_range[1]):
             raise ValueError("velocity_range must contain finite, positive, ordered bounds")
         self.velocity_range = tuple(velocity_range)
+        if not np.isfinite(foot_impact_penalty_coef) or foot_impact_penalty_coef < 0:
+            raise ValueError("foot_impact_penalty_coef must be finite and nonnegative")
+        self.foot_impact_penalty_coef = foot_impact_penalty_coef
         self.reference_joint_position_reward_coef = reference_joint_position_reward_coef
         self.reference_joint_velocity_reward_coef = reference_joint_velocity_reward_coef
         self.reference_root_velocity_reward_coef = reference_root_velocity_reward_coef
@@ -159,21 +163,27 @@ class LYTReferenceReward(Reward):
         linear_error = data.qvel[:3]-backend.stack((tracked_velocity, ref.qvel[1], ref.qvel[2]))
         return angle, linear_error, data.qvel[3:6]-ref.qvel[3:6], (forward_velocity-tracked_velocity)**2, 1.0
 
-    def progress_velocities(self, env, data, carry, ref, backend):
+    def reference_targets(self, env, carry, backend):
+        ref = env.th.get_current_traj_data(carry, backend)
+        index = carry.traj_state.subtraj_step_no
+        return (ref, backend.asarray(self.reference_feet)[index],
+                backend.asarray(self.reference_foot_velocity)[index],
+                backend.asarray(self.reference_contacts)[index])
+
+    def movement_targets(self, env, data, carry, ref, backend):
         forward = data.qvel[0]
         target = backend.clip(forward, *self.velocity_range)
-        return forward, target, env.target_speed
+        progress = backend.clip(forward/self.velocity_range[0], -1, 1)
+        return forward, target, env.target_speed, progress, self.forward_velocity_tracking_sigma
 
     def __call__(self, state, action, next_state, absorbing, info, env, model, data, carry, backend):
         previous = carry.reward_state
-        ref = env.th.get_current_traj_data(carry, backend)
-        index = carry.traj_state.subtraj_step_no
+        ref, reference_feet, reference_foot_velocity, expected = self.reference_targets(env, carry, backend)
         local, world = self.foot_positions(data)
         velocity = (local-previous.foot_local)/env.dt
         world_velocity = (world-previous.foot_world)/env.dt
         geom_contact = self.contacts(env, model, data, backend).reshape((2, 2))
         contact = backend.max(geom_contact, axis=1)
-        expected = backend.asarray(self.reference_contacts)[index]
         contact_match = backend.clip(1-backend.mean(backend.abs(contact-expected)), 0, 1)
         missed_contact = backend.mean(expected*(1-contact))
         angle, linear_error, angular_error, speed_error, reference_rate = self.tracking_targets(
@@ -182,11 +192,10 @@ class LYTReferenceReward(Reward):
         height = backend.exp(-(data.qpos[2]-ref.qpos[2])**2/0.09**2)
         root_velocity = (0.65*backend.exp(-backend.mean(linear_error**2)/0.75**2)
                          +0.35*backend.exp(-backend.mean(angular_error**2)/1.5**2))
-        speed = backend.exp(-speed_error/self.forward_velocity_tracking_sigma**2)
+        forward, target, speed_scale, progress, speed_sigma = self.movement_targets(env, data, carry, ref, backend)
+        speed = backend.exp(-speed_error/speed_sigma**2)
         stability = backend.sqrt(orientation*height)
-        forward, target, speed_scale = self.progress_velocities(env, data, carry, ref, backend)
         speed_scale = backend.maximum(backend.abs(speed_scale), 1e-6)
-        progress = backend.clip(forward/self.velocity_range[0], -1, 1)
         stable_progress = backend.minimum(progress, 0)+backend.maximum(progress, 0)*stability
         deficit = backend.clip((target-forward)/speed_scale, 0, 2)
         excess = backend.clip((forward-target)/speed_scale, 0, 2)
@@ -195,13 +204,13 @@ class LYTReferenceReward(Reward):
         joint_velocity_error = data.qvel[self.qvel_indices]-ref.qvel[self.qvel_indices]*reference_rate
         velocity_error = backend.sum(joint_velocity_error**2*weights)/backend.sum(weights)
         pose = 0.7*backend.exp(-pose_error/0.28**2)+0.3*backend.exp(-pose_error/0.1**2)
-        foot = backend.exp(-backend.mean((local-backend.asarray(self.reference_feet)[index])**2)/0.075**2)
+        foot = backend.exp(-backend.mean((local-reference_feet)**2)/0.075**2)
         swing_weights = backend.repeat(1-expected, 2)
-        swing_scores = backend.exp(-backend.mean((velocity-backend.asarray(self.reference_foot_velocity)[index]*reference_rate)**2,
+        swing_scores = backend.exp(-backend.mean((velocity-reference_foot_velocity)**2,
                                                 axis=1)/self.foot_vel_tracking_sigma**2)
         swing_count = backend.sum(swing_weights)
         swing = backend.where(swing_count > 1e-6, backend.sum(swing_scores*swing_weights)
-                              /backend.maximum(swing_count, 1e-6), 1.0)
+                              /backend.maximum(swing_count, 1e-6), 0.0)
         stance_scores = backend.exp(-backend.sum(world_velocity[:, :2]**2, axis=1)
                                     /self.stance_foot_vel_sigma**2).reshape((2, 2))
         side_scores = backend.sum(stance_scores*geom_contact, axis=1)/backend.maximum(backend.sum(geom_contact, axis=1), 1e-6)
@@ -227,7 +236,9 @@ class LYTReferenceReward(Reward):
                   -self.torque_penalty_coef*backend.mean(data.qfrc_actuator[self.qvel_indices]**2)
                   -self.action_rate_penalty_coef*backend.mean(action_delta**2)
                   -self.distal_action_rate_penalty_coef*backend.mean(action_delta[self.distal_actions]**2)
-                  -self.missed_contact_penalty_coef*missed_contact)
+                  -self.missed_contact_penalty_coef*missed_contact
+                  -self.foot_impact_penalty_coef*foot_impact_penalty(
+                      foot_force_ratio(env, data, carry, backend), backend))
         # Match the Teacher: retain dense pose/limb feedback and deduct the
         # fall cost. Contact mismatch does not switch off locomotion rewards.
         fallen = env._terminal_state_handler.health_failed(env, data, backend, carry)

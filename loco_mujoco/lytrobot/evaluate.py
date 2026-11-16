@@ -1,11 +1,13 @@
 """Evaluate trained terrain policies and automatically record MP4 videos."""
 import argparse
 from contextlib import nullcontext
+import hashlib
 import itertools
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
@@ -22,6 +24,7 @@ from .env import LYTRobot
 from .checkpoints import checkpoint_run_directory, load_checkpoint, resolve_checkpoint, timed_directory
 from .preview import KeyboardPolicyViewer, PolicyViewer
 from .components import motion_tracking_errors
+from .supermimic_task import body_kinematics
 
 
 def load_evaluation_policy(checkpoint, num_robots=1):
@@ -77,15 +80,14 @@ def load_evaluation_policy(checkpoint, num_robots=1):
 
 
 class EvaluationEpisode:
-    def __init__(self, env, apply, robot_index, seed, kind, directory, limit, record, video_fps, viewer):
+    def __init__(self, env, apply, robot_index, seed, limit, video_path, viewer):
         self.env, self.apply, self.robot_index = env, apply, robot_index
-        self.seed, self.limit, self.viewer = seed, limit, viewer
-        self.video = None
-        self.video_path = directory / "videos" / f"{kind}_{seed+1:03d}.mp4" if record else None
+        self.seed, self.limit = seed, limit
+        self.video_path = video_path
         with viewer.lock() if viewer is not None else nullcontext():
             self.obs = env.reset(jax.random.PRNGKey(seed))
             if isinstance(viewer, KeyboardPolicyViewer):
-                self.obs = env.set_walking_command(viewer.speed, viewer.yaw_rate)
+                self.obs = env.set_walking_command(0.0, 0.0)
         if hasattr(apply, "reset"):
             apply.reset(robot_index)
         self.initial = env._data.qpos[:3].copy()
@@ -94,15 +96,6 @@ class EvaluationEpisode:
         self.motion_failed = self.route_failed = False
         self.up_complete = self.down_complete = False
         self.root_error, self.joint_error, self.foot_error = [], [], []
-        if record:
-            from .video import EpisodeVideo
-            with viewer.lock() if viewer is not None else nullcontext():
-                self.video = EpisodeVideo(env, self.video_path, fps=video_fps)
-            try:
-                self.video.capture(0)
-            except BaseException:
-                self.close()
-                raise
 
     @property
     def finished(self):
@@ -129,22 +122,31 @@ class EvaluationEpisode:
             self.up_complete |= bool(env._data.qpos[0] >= 3.716708815217782 and not self.absorbing)
             self.down_complete |= bool(self.up_complete and env._data.qpos[0] >= 6.873168815217782
                                        and not self.absorbing)
-        if self.video is not None:
-            self.video.capture(self.steps_done*env.dt)
-
-    def close(self):
-        if self.video is not None:
-            self.video.close()
-            self.video = None
+        elif env._reward_function.get_name() == "LYTSuperMimicReward":
+            objective = env._reward_function
+            positions, rotations, _, _ = objective.body_motion(env._data, np)
+            reference_state = objective.reference_state(env, env._data, env._additional_carry, np)
+            reference = body_kinematics(reference_state, objective.kinematics, np)[0]
+            errors = objective.termination_errors(env, env._data, env._additional_carry, np)
+            self.root_error.append(float(errors[0]))
+            self.joint_error.append((env._data.qpos-reference_state[:env.model.nq])[env.tracking_qpos_indices].copy())
+            feet = objective.foot_indices
+            self.foot_error.append(np.linalg.norm(positions[feet]-reference[feet], axis=-1))
+            thresholds = env._terminal_state_handler.thresholds
+            self.route_failed |= bool(errors[0] > thresholds[0])
+            self.motion_failed |= bool(np.any(errors[1:] > thresholds[1:]))
 
     def result(self, stop_reason=None):
-        self.close()
         env = self.env
         final = env._data.qpos[:3].copy()
         if env.task == "deepmimic":
             target = np.asarray(env.th.traj.data.qpos[-1, :3])
             success = bool(not self.absorbing and not self.motion_failed and np.linalg.norm(final-target) < 0.35
                            and env._additional_carry.traj_state.subtraj_step_no >= env.th.len_trajectory(0)-2)
+        elif env.walking_commands is not None:
+            # Commanded routes include turns and stationary holds, so a fixed
+            # world-X displacement cannot define a successful full episode.
+            success = bool(not self.absorbing and (self.done or self.steps_done >= self.limit))
         else:
             success = bool(not self.absorbing and final[0]-self.initial[0] >= 4.0
                            and abs(final[1]-self.initial[1]) < 0.5)
@@ -152,16 +154,21 @@ class EvaluationEpisode:
         if stop_reason is not None:
             termination_reason = stop_reason
         elif self.absorbing:
-            termination_reason = ("insufficient_progress" if env.walking_commands is not None
-                                  and env._additional_carry.observation_states.sensors.stalled and not fell
-                                  else "health_failed")
+            if env._reward_function.get_name() == "LYTSuperMimicReward" and not fell:
+                termination_reason = "tracking_failed"
+            else:
+                termination_reason = ("insufficient_progress" if env.walking_commands is not None
+                                      and env._additional_carry.observation_states.sensors.stalled and not fell
+                                      else "health_failed")
         elif env.task == "deepmimic" and env._additional_carry.traj_state.subtraj_step_no >= env.th.len_trajectory(0)-1:
             termination_reason = "reference_complete"
         else:
             termination_reason = "horizon" if self.done else "step_limit"
         return {"robot_id": self.robot_index+1, "episode": self.seed+1,
                 "steps": self.steps_done, "return": self.episode_return, "fell": fell,
-                "termination_reason": termination_reason, "tracking_failed": self.route_failed,
+                "termination_reason": termination_reason,
+                "tracking_failed": (self.route_failed or self.motion_failed)
+                    if env._reward_function.get_name() == "LYTSuperMimicReward" else self.route_failed,
                 "route_failed": self.route_failed, "motion_failed": self.motion_failed,
                 "distance_m": float(final[0]-self.initial[0]), "success": success,
                 "interrupted": stop_reason is not None,
@@ -176,7 +183,7 @@ class EvaluationEpisode:
                 "max_foot_tracking_error_m": float(np.max(self.foot_error)) if self.foot_error else None}
 
 
-def run_episodes(envs, apply, start_seed, episodes, kind, directory, limit, record, video_fps, viewer=None):
+def run_episodes(envs, apply, start_seed, episodes, limit, video=None, viewer=None):
     """Advance every robot once per tick, resetting completed episodes independently."""
     active = [None]*len(envs)
     completed = [0]*len(envs)
@@ -184,66 +191,65 @@ def run_episodes(envs, apply, start_seed, episodes, kind, directory, limit, reco
 
     def new_episode(index):
         nonlocal next_seed
-        episode = EvaluationEpisode(envs[index], apply, index, next_seed, kind, directory,
-                                    limit, record, video_fps, viewer)
+        episode = EvaluationEpisode(envs[index], apply, index, next_seed, limit,
+                                    video.path if video is not None else None, viewer)
         next_seed += 1
         return episode
 
     try:
         for index in range(len(envs)):
             active[index] = new_episode(index)
+        if video is not None:
+            video.capture()
         playback_start = next_render = time.monotonic()
         ticks = 0
-        try:
-            while any(episode is not None for episode in active):
-                command = (viewer.update_commands(envs[0].dt)
-                           if isinstance(viewer, KeyboardPolicyViewer) else None)
-                if viewer is not None and not viewer.is_running():
+        while any(episode is not None for episode in active):
+            command = (viewer.update_commands()
+                       if isinstance(viewer, KeyboardPolicyViewer) else None)
+            if viewer is not None and not viewer.is_running():
+                stop_reason = "window_closed"
+                break
+            for episode in active:
+                if episode is not None:
+                    if command is not None:
+                        episode.obs = episode.env.set_walking_command(*command)
+                    episode.step()
+            if video is not None:
+                video.capture(envs[0].dt)
+            ticks += 1
+            now = time.monotonic()
+            if viewer is not None and (
+                    now >= next_render or all(episode is None or episode.finished for episode in active)):
+                if not viewer.sync():
                     stop_reason = "window_closed"
                     break
-                for episode in active:
-                    if episode is not None:
-                        if command is not None:
-                            episode.obs = episode.env.set_walking_command(*command)
-                        episode.step()
-                ticks += 1
-                now = time.monotonic()
-                if viewer is not None and (
-                        now >= next_render or all(episode is None or episode.finished for episode in active)):
-                    if not viewer.sync():
-                        stop_reason = "window_closed"
-                        break
-                    next_render = time.monotonic()+1/60
-                for index, episode in enumerate(active):
-                    if episode is not None and episode.finished:
-                        paused_at = time.monotonic()
-                        result = episode.result()
-                        active[index] = None
-                        completed[index] += 1
-                        yield result, None
-                        if completed[index] < episodes:
-                            active[index] = new_episode(index)
-                        # Encoding flushes, report writes and resets are outside
-                        # simulated time; resume the clock after they finish.
-                        paused_for = time.monotonic()-paused_at
-                        playback_start += paused_for
-                        next_render += paused_for
-                if viewer is not None and any(episode is not None for episode in active):
-                    remaining = playback_start+ticks*envs[0].dt-time.monotonic()
-                    if remaining > 0:
-                        time.sleep(remaining)
-        except KeyboardInterrupt:
-            stop_reason = "keyboard_interrupt"
-        if stop_reason is not None:
+                next_render = time.monotonic()+1/60
             for index, episode in enumerate(active):
-                if episode is not None:
-                    result = episode.result(stop_reason)
+                if episode is not None and episode.finished:
+                    paused_at = time.monotonic()
+                    result = episode.result()
                     active[index] = None
-                    yield result, stop_reason
-    finally:
-        for episode in active:
+                    completed[index] += 1
+                    yield result, None
+                    if completed[index] < episodes:
+                        active[index] = new_episode(index)
+                    # Report writes and resets are outside simulated time;
+                    # resume the clock after they finish.
+                    paused_for = time.monotonic()-paused_at
+                    playback_start += paused_for
+                    next_render += paused_for
+            if viewer is not None and any(episode is not None for episode in active):
+                remaining = playback_start+ticks*envs[0].dt-time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+    except KeyboardInterrupt:
+        stop_reason = "keyboard_interrupt"
+    if stop_reason is not None:
+        for index, episode in enumerate(active):
             if episode is not None:
-                episode.close()
+                result = episode.result(stop_reason)
+                active[index] = None
+                yield result, stop_reason
 
 
 def update_report(report, kind, results):
@@ -260,6 +266,61 @@ def save_report(report, path):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(report, indent=2) + "\n")
     temporary.replace(path)
+
+
+def record_best_video(checkpoint, output, episodes=5):
+    """Keep the highest-return complete episode without a fall."""
+    from .video import EvaluationVideo
+
+    if episodes < 2:
+        raise ValueError("Best video selection requires at least two evaluation episodes")
+    checkpoint, output = Path(checkpoint).resolve(), Path(output).resolve()
+    config, apply, _ = load_evaluation_policy(checkpoint)
+    env_config = OmegaConf.to_container(config.environment, resolve=True)
+    env_config["fixed_start"] = True
+    output.parent.mkdir(parents=True, exist_ok=True)
+    env = LYTRobot(**env_config, headless=True)
+    results, best = [], None
+    try:
+        limit = (int(env.th.len_trajectory(0))+10 if env.task == "deepmimic"
+                 else int(env.info.horizon))
+        with tempfile.TemporaryDirectory(prefix=".best-video-", dir=output.parent) as staging:
+            staging = Path(staging)
+            for index in range(episodes):
+                candidate = staging / "episode.mp4"
+                episode = EvaluationEpisode(env, apply, 0, int(config.seed)+index, limit, None, None)
+                fell = bool(env._terminal_state_handler.health_failed(env, env._data, np))
+                video = EvaluationVideo([env], candidate, fps=30, width=1920, height=1080)
+                try:
+                    video.capture()
+                    while not episode.finished:
+                        episode.step()
+                        fell |= bool(env._terminal_state_handler.health_failed(env, env._data, np))
+                        video.capture(env.dt)
+                    result = episode.result()
+                    result["fell"] |= fell
+                    result["success"] &= not fell
+                finally:
+                    video.close()
+                results.append(result)
+                eligible = (not result["fell"] and not episode.absorbing
+                            and np.isfinite(result["return"]))
+                if eligible and (best is None or result["return"] > best["return"]):
+                    candidate.replace(staging / "best.mp4")
+                    best = result
+                else:
+                    candidate.unlink()
+                print(f"[最佳模型评估] {index+1}/{episodes}；回报 {result['return']:.3f}；"
+                      f"{result['steps']} 步；结束原因 {result['termination_reason']}；"
+                      f"可选 {eligible}", flush=True)
+            if best is not None:
+                (staging / "best.mp4").replace(output)
+                best["video"] = str(output)
+    finally:
+        env.stop()
+    report = {"best_episode": best, "episodes": results}
+    save_report(report, output.with_suffix(".json"))
+    return report
 
 
 def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False, terrain=None,
@@ -279,8 +340,18 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
     config, apply, saved_contract = load_evaluation_policy(checkpoint, num_robots)
     task = config.environment.task
     commanded_walking = config.environment.get("walking_commands") is not None
+    keyboard = keyboard or (render and commanded_walking)
+    walking_contract = saved_contract.get("walking_commands", {}) if saved_contract is not None else {}
+    translation_only_gait = bool(walking_contract) and "turn_radius_m" not in walking_contract
+    if translation_only_gait:
+        # Without a turn radius, gait speed is the forward command alone.
+        saved_contract = {**saved_contract, "walking_commands": {**walking_contract, "turn_radius_m": 0.0}}
+    cyclic_reference = walking_contract.get("reference_interpolation") == "linear_cyclic"
+    if cyclic_reference:
+        with np.load(checkpoint_run_directory(checkpoint) / "control_reference.npz") as reference:
+            reference_commands = reference["commands_m"]
     if keyboard and not commanded_walking:
-        raise ValueError("Keyboard control requires a commanded walking checkpoint trained with amp_command")
+        raise ValueError("Keyboard control requires a commanded walking checkpoint (amp_command or supermimic)")
     terrains = ["flat", "slope_up", "slope_down", "rough"] if task == "amp" else ["stairs"]
     if commanded_walking:
         terrains = ["flat"]
@@ -291,18 +362,24 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
     directory = timed_directory(checkpoint_run_directory(checkpoint) / "evaluation",
                                 str(config.get("run_timezone", "Asia/Singapore")))
     report_path = Path(output).expanduser().resolve() if output else directory / "report.json"
+    video_path = directory / "videos" / "simulation.mp4" if record else None
     report = {"checkpoint": str(checkpoint), "task": task, "randomized": randomized, "num_robots": num_robots,
               "output_directory": str(directory), "report": str(report_path), "terrains": {},
+              "video": str(video_path) if video_path is not None else None,
               "control_frequency_hz": float(config.get("control_frequency_hz", 100)),
               "stop_reason": "running"}
     print(f"[测试目录] {directory}", flush=True)
-    print(f"[机器人] 同时运行 {num_robots} 台，分别统计回合与保存视频", flush=True)
+    print(f"[机器人] 同时运行 {num_robots} 台，分别统计回合", flush=True)
+    if record:
+        print(f"[录屏] 整次仿真保存为一个视频：{video_path}", flush=True)
     if until_closed:
         print("[测试] 持续循环，关闭 MuJoCo 窗口后停止并保存视频、报告", flush=True)
     if keyboard:
-        print("[键盘] 点击 MuJoCo 窗口后，↑/↓ 调整速度，←/→ 转向，长按持续控制，Esc 退出", flush=True)
+        print("[键盘] 按住 ↑/↓ 连续调速；↓ 到最低 0.6 m/s 后继续按住停车；"
+              "↑↓ 同时按住保持速度直行；←/→ 起步转向；松开全部方向键后减速站立，Esc 退出", flush=True)
     environments, results = {}, {kind: [] for kind in terrains}
     viewer, active_kind, stop_reason = None, None, None
+    video = None
     try:
         rounds = itertools.count() if until_closed else range(1)
         for _ in rounds:
@@ -313,10 +390,12 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                 if kind not in environments:
                     env_config = OmegaConf.to_container(config.environment, resolve=True)
                     env_config["fixed_start"] = True
+                    if keyboard:
+                        env_config["target_speed"] = 0.0
                     if not randomized:
-                        env_config["randomization"] = {"enabled": False}
+                        env_config.setdefault("randomization", {})["enabled"] = False
                         env_config["sensors"].update(imu_noise_std=0, length_noise_std=0, imu_bias=0,
-                            length_bias=0, delay_max_steps=0)
+                            length_bias=0, delay_max_steps=0, normalized_noise_std=0)
                         if not commanded_walking:
                             env_config["sensors"]["speed_range"] = [env_config["target_speed"]]*2
                         env_config["control"]["delay_max_steps"] = 0
@@ -327,7 +406,24 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                     for _ in range(num_robots):
                         env = LYTRobot(**env_config, headless=True)
                         environments[kind].append(env)
-                        if saved_contract != observation_contract(env):
+                        if translation_only_gait:
+                            env.turn_radius = 0.0
+                        if cyclic_reference:
+                            if reference_commands.shape != (env.th.len_trajectory(0), env.model.nu):
+                                raise ValueError("Saved walking reference shape differs from the current model")
+                            # Two speed endpoints reproduce the saved standing/gait length blend.
+                            env.walking_reference_commands = np.stack((
+                                np.broadcast_to(env.standing_tendon_commands, reference_commands.shape),
+                                reference_commands))
+                        current_contract = observation_contract(env)
+                        if cyclic_reference:
+                            current_contract["reference_commands_sha256"] = hashlib.sha256(
+                                np.asarray(reference_commands, dtype="<f4").tobytes()).hexdigest()
+                            current_contract["walking_commands"]["reference_interpolation"] = "linear_cyclic"
+                        if walking_contract and "turn_speed_limit" not in walking_contract:
+                            # The current command driver only narrows the saved command range.
+                            current_contract["walking_commands"].pop("turn_speed_limit")
+                        if saved_contract != current_contract:
                             raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
                                              "evaluate a model trained with the current robot")
                 envs = environments[kind]
@@ -336,11 +432,17 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                         viewer.close()
                     viewer = KeyboardPolicyViewer(envs) if keyboard else PolicyViewer(envs)
                     active_kind = kind
+                if record:
+                    from .video import EvaluationVideo
+                    with viewer.lock() if viewer is not None else nullcontext():
+                        if video is None:
+                            video = EvaluationVideo(envs, video_path, fps=video_fps)
+                        else:
+                            video.set_environments(envs)
                 limit = steps if steps is not None else (
-                    int(envs[0].th.len_trajectory(0))+10 if task == "deepmimic" else 1000)
+                    int(envs[0].th.len_trajectory(0))+10 if task == "deepmimic" else int(envs[0].info.horizon))
                 for result, stop_reason in run_episodes(
-                        envs, apply, len(results[kind]), episodes, kind, directory,
-                        limit, record, video_fps, viewer):
+                        envs, apply, len(results[kind]), episodes, limit, video, viewer):
                     results[kind].append(result)
                     update_report(report, kind, results[kind])
                     save_report(report, report_path)
@@ -360,12 +462,21 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
         report["stop_reason"] = "error"
         raise
     finally:
-        if viewer is not None:
-            viewer.close()
-        for envs in environments.values():
-            for env in envs:
-                env.stop()
-        save_report(report, report_path)
+        try:
+            if video is not None:
+                video.close()
+        except BaseException:
+            report["stop_reason"] = "error"
+            raise
+        finally:
+            if viewer is not None:
+                viewer.close()
+            for envs in environments.values():
+                for env in envs:
+                    env.stop()
+            save_report(report, report_path)
+    if video is not None:
+        print(f"[视频已保存] {video_path}", flush=True)
     print(f"[报告已保存] {report_path}", flush=True)
     return report
 
@@ -381,14 +492,18 @@ def main():
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--render", action="store_true", help="Open MuJoCo (the default)")
     display.add_argument("--headless", action="store_true", help="Run a fixed number of episodes without a window")
-    parser.add_argument("--keyboard", action="store_true", help="Control an amp_command policy with the arrow keys")
+    parser.add_argument("--keyboard", action="store_true", help="Control a commanded walking policy with the arrow keys")
     parser.add_argument("--randomized", action="store_true")
     parser.add_argument("--terrain", choices=("flat", "slope_up", "slope_down", "rough", "stairs"))
     parser.add_argument("--output", help="Optional report JSON path; videos are saved inside the selected run")
     parser.add_argument("--checkpoint-kind", choices=("best", "latest"), default="best")
     parser.add_argument("--no-video", action="store_true", help="Skip video recording for metric-only evaluation")
     parser.add_argument("--video-fps", type=int, default=30)
+    parser.add_argument("--best-video-output", help="Select one complete 1080p episode without a fall for training")
     args = parser.parse_args()
+    if args.best_video_output is not None:
+        record_best_video(args.checkpoint, args.best_video_output, args.episodes)
+        return
     result = evaluate(args.checkpoint, args.episodes, args.steps, not args.headless, args.randomized, args.terrain,
                       record=not args.no_video, output=args.output, checkpoint_kind=args.checkpoint_kind,
                       video_fps=args.video_fps, until_closed=not args.headless, num_robots=args.num_robots,

@@ -48,6 +48,11 @@ class MjxState:
     additional_carry: MjxAdditionalCarry
     info: Dict[str, Any] = struct.field(default_factory=dict)
 
+    @property
+    def final_observation(self):
+        """Observation before autoreset; valid when this transition is done."""
+        return self.additional_carry.final_observation
+
 
 class Mjx(Mujoco):
     """
@@ -73,13 +78,19 @@ class Mjx(Mujoco):
         # add information to mdp_info
         self._mdp_info.mjx_env = True
 
-        # Stable staging buffers reuse one graph per compiled physics call.
-        # Copy outside the graph so changing XLA addresses does not require
-        # updating CUDA graph memcpy nodes.
+        # Capture against XLA buffers directly, avoiding a second copy of the
+        # physics state for every compiled call site.
         self.sys = mjx.put_model(
-            self._model, impl='warp', graph_mode=wp.JaxCallableGraphMode.WARP_STAGED_EX)
+            self._model, impl='warp', graph_mode=wp.JaxCallableGraphMode.WARP)
+        naconmax = int(n_envs)*int(nconmax)
+        naccdmax = naconmax
+        if self._model.nflex == 0:
+            # Rigid CCD needs at most one EPA workspace per eligible geometry
+            # pair, regardless of how many contact points that pair produces.
+            pairs_per_env = len(self.sys._impl.nxn_geom_pair_filtered)
+            naccdmax = min(naconmax, int(n_envs)*pairs_per_env)
         self._first_data = mjx.make_data(
-            self._model, impl='warp', naconmax=int(n_envs)*int(nconmax), njmax=njmax)
+            self._model, impl='warp', naconmax=naconmax, naccdmax=naccdmax, njmax=njmax)
 
     def mjx_reset(self, key: jax.random.PRNGKey) -> MjxState:
         """
@@ -110,6 +121,8 @@ class Mjx(Mujoco):
         absorbing = jnp.array(False, dtype=bool)
         done = jnp.array(False, dtype=bool)
         info = self._mjx_reset_info_dictionary(obs, data, subkey)
+        info = self._mjx_update_info_dictionary(info, obs, data, carry)
+        carry = carry.replace(final_info=info)
 
         return MjxState(data=data, observation=obs, reward=reward, absorbing=absorbing, done=done,
                         info=info, additional_carry=carry)
@@ -183,8 +196,7 @@ class Mjx(Mujoco):
             # step in the environment using the action
             ctrl = _data.ctrl.at[jnp.array(self._action_indices)].set(ctrl_action)
             _data = _data.replace(ctrl=ctrl)
-            step_fn = lambda _, x: mjx.step(sys, x)
-            _data = jax.lax.fori_loop(0, self._n_substeps, step_fn, _data)
+            _data, _carry = self._mjx_simulation_step(sys, _data, _carry)
 
             return _data, _carry
 
@@ -368,6 +380,10 @@ class Mjx(Mujoco):
         model, data, carry = self._terrain.update(self, model, data, carry, jnp)
         model, data, carry = self._domain_randomizer.update(self, model, data, carry, jnp)
         return model, data, carry
+
+    def _mjx_simulation_step(self, model, data, carry):
+        data = jax.lax.fori_loop(0, self._n_substeps, lambda _, x: mjx.step(model, x), data)
+        return data, carry
 
     def _mjx_simulation_post_step(self, model: Model,
                                   data: Data,

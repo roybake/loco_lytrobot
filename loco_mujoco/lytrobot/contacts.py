@@ -4,6 +4,7 @@ import numpy as np
 
 
 CONTACT_SENSOR_PREFIX = "lyt_contact_"
+FORCE_SENSOR_PREFIX = "lyt_ground_force_"
 CONTACT_WIDTH = 5  # found, distance, normal XYZ
 FOOT_GEOM_NAMES = tuple(f"{part}_{side}" for side in ("r", "l") for part in ("foot", "toe"))
 
@@ -25,10 +26,18 @@ def add_contact_sensors(spec):
                 objtype=mujoco.mjtObj.mjOBJ_GEOM, objname=ground.name,
                 reftype=mujoco.mjtObj.mjOBJ_GEOM, refname=foot.name,
                 intprm=[dataspec, 0, mujoco.mjMAXCONPAIR])
+            spec.add_sensor(
+                name=f"{FORCE_SENSOR_PREFIX}{ground.name}_{foot.name}",
+                type=mujoco.mjtSensor.mjSENS_CONTACT,
+                objtype=mujoco.mjtObj.mjOBJ_GEOM, objname=ground.name,
+                reftype=mujoco.mjtObj.mjOBJ_GEOM, refname=foot.name,
+                # netforce reduction returns the sum in world coordinates.
+                intprm=[1 << int(mujoco.mjtConDataField.mjCONDATA_FORCE), 3, 1])
 
 
 def init_contact_indices(env):
     model = env.model
+    env.robot_body_mass = np.where(model.body_rootid == model.body("pelvis").id, model.body_mass, 0)
     sensors = [i for i in range(model.nsensor)
                if model.sensor(i).name.startswith(CONTACT_SENSOR_PREFIX)]
     env.contact_sensor_indices = np.concatenate([
@@ -36,6 +45,27 @@ def init_contact_indices(env):
     env.contact_geom_pairs = np.concatenate([
         np.tile([model.sensor_objid[i], model.sensor_refid[i]],
                 (model.sensor_dim[i]//CONTACT_WIDTH, 1)) for i in sensors])
+    env.foot_force_sensor_indices = tuple(np.asarray([
+        np.arange(model.sensor_adr[i], model.sensor_adr[i]+3)
+        for i in range(model.nsensor)
+        if model.sensor(i).name.startswith(FORCE_SENSOR_PREFIX)
+        and model.geom(model.sensor_refid[i]).name.endswith(f"_{side}")])
+        for side in ("r", "l"))
+
+
+def foot_ground_forces(env, data, backend):
+    return backend.stack([backend.sum(data.sensordata[indices], axis=0)
+                          for indices in env.foot_force_sensor_indices])
+
+
+def foot_force_ratio(env, data, carry, backend):
+    random = carry.domain_randomizer_state
+    weight = (backend.sum(backend.asarray(env.robot_body_mass)*random.mass)+random.payload)*random.gravity
+    return backend.linalg.norm(foot_ground_forces(env, data, backend), axis=-1)/weight
+
+
+def foot_impact_penalty(force_ratio, backend):
+    return (backend.clip(force_ratio-1.5, 0.0, None)**2).sum(-1)
 
 
 def contact_geometry(env, data, backend):
@@ -47,17 +77,15 @@ def contact_geometry(env, data, backend):
     return pairs, values[:, 1], values[:, 4]
 
 
-def reference_ground_contacts(env, data):
-    """Label reference support within 2 mm, including positive mesh gaps.
-
-    Zero collision margins omit separated geometries from data.contact, even
-    when a demonstrated stance foot lies within the support tolerance.
-    """
-    tolerance = 0.002
+def reference_ground_distances(env, data):
+    """Signed distance from each foot's colliders to the ground."""
     pairs = np.unique(env.contact_geom_pairs, axis=0)
     return np.asarray([
-        any(mujoco.mj_geomDistance(env.model, data, int(ground),
-                                  int(foot),
-                                  2*tolerance, None) <= tolerance
+        min(mujoco.mj_geomDistance(env.model, data, int(ground), int(foot), 1.0, None)
             for ground, foot in pairs if env.model.geom_bodyid[foot] in bodies)
-        for bodies in env.foot_contact_body_ids], dtype=bool)
+        for bodies in env.foot_contact_body_ids])
+
+
+def reference_ground_contacts(env, data):
+    """Label reference support within 2 mm, including positive mesh gaps."""
+    return reference_ground_distances(env, data) <= 0.002

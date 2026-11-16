@@ -15,6 +15,7 @@ class Transition(NamedTuple):
     absorbing: jnp.ndarray
     action: jnp.ndarray
     value: jnp.ndarray
+    terminal_value: jnp.ndarray
     reward: jnp.ndarray
     log_prob: jnp.ndarray
     obs: jnp.ndarray

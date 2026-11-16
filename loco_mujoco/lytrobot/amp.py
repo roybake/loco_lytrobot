@@ -1,4 +1,6 @@
 """AMP discriminator reward used by lytrobot-amp Teacher/Student training."""
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 
@@ -7,6 +9,20 @@ from .student import StudentAgentConf, student_agent_conf, train_student
 
 
 class LYTWalkingAMPJax(GAILJax):
+    @classmethod
+    def init_agent_conf(cls, env, config):
+        conf = super().init_agent_conf(env, config)
+        sensor = env.obs_container["sensors"]
+        privileged = env.obs_container["privileged"].obs_ind
+        start = env.model.nq+env.model.nv
+        # Sensor frames already use physical scales. Keep the actor's input
+        # transform fixed so statistics updates cannot bypass the PPO KL limit.
+        fixed = jnp.concatenate((jnp.asarray(sensor.obs_ind),
+                                 jnp.asarray(privileged[start:start+sensor.command_dim])))
+        obs_dim = env.info.observation_space.shape[0]
+        fixed = jnp.concatenate([fixed+i*obs_dim for i in range(config.experiment.len_obs_history)])
+        return replace(conf, network=conf.network.clone(fixed_obs_ind=fixed))
+
     @classmethod
     def _predict_rewards(cls, obs, discriminator, disc_train_state):
         logits = discriminator.apply({'params': disc_train_state.params,

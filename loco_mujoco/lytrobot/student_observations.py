@@ -44,8 +44,7 @@ class LYTStudentSensors(LYTSensorHistory):
         state = carry.observation_states.sensors
         measurement = backend.concatenate((data.sensordata[self.sensor_ids], data.ten_length[self.tendon_ids]))
         key, subkey = jax.random.split(carry.key)
-        scale = backend.asarray(np.concatenate((np.full(len(self.sensor_ids), self.imu_noise_std),
-                                               np.full(model.nu, self.length_noise_std))))
+        scale = backend.asarray(self.measurement_noise_std)
         measurement = measurement+state.bias+backend.asarray(jax.random.normal(subkey, measurement.shape))*scale
         pipeline = backend.concatenate((measurement[None], state.pipeline[:-1]), axis=0)
         pipeline = backend.where(state.initialized, pipeline, backend.broadcast_to(measurement, pipeline.shape))

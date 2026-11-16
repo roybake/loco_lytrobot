@@ -35,6 +35,7 @@ environment:
     stance_foot_vel_sigma: 0.15
     contact_reward_coef: 0.7
     missed_contact_penalty_coef: 0.8
+    foot_impact_penalty_coef: 0.5
     distal_joint_vel_sigma: 2.0
     symmetry_reward_coef: 1.2
     symmetry_foot_pos_sigma: 0.08

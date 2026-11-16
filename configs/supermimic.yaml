@@ -1,0 +1,89 @@
+# 未列参数沿用 configs/base.yaml。
+
+algorithm: supermimic
+run_task: supermimic
+environment:
+  task: amp
+  collision: mesh
+  reward_type: LYTSuperMimicReward
+  terminal_state_type: LYTSuperMimicTerminal
+  init_state_type: LYTSuperMimicInitialState
+  target_speed: 0.6
+  fixed_start: false
+  horizon: 2000
+  walking_commands:
+    initial_stand_time: 1.0
+    walk_transition_time: 0.5
+    walking_speed_range: [0.6, 1.4]
+    resample_time: [4.0, 8.0]
+    acceleration: 0.2
+    max_yaw_rate: 0.6
+    yaw_acceleration: 1.2
+  sensors:
+    history_steps: 5
+    speed_range: [0.0, 1.4]
+    include_tendon_velocity: true
+    tendon_velocity_scale: 1.0
+    tendon_velocity_filter_alpha: 0.25
+    imu_noise_std: 0.0
+    length_noise_std: 0.0
+    imu_bias: 0.0
+    length_bias: 0.0
+    delay_max_steps: 0
+    normalized_noise_std: 0.0
+  control:
+    delay_max_steps: 0
+  reference:
+    path: robot/reference_data/speed_scaled/walk_1p0mps.npz
+    expert_paths:
+      - robot/reference_data/speed_scaled/walk_0p6mps.npz
+      - robot/reference_data/speed_scaled/walk_0p7mps.npz
+      - robot/reference_data/speed_scaled/walk_0p8mps.npz
+      - robot/reference_data/speed_scaled/walk_0p9mps.npz
+      - robot/reference_data/speed_scaled/walk_1p0mps.npz
+      - robot/reference_data/speed_scaled/walk_1p1mps.npz
+      - robot/reference_data/speed_scaled/walk_1p2mps.npz
+      - robot/reference_data/speed_scaled/walk_1p3mps.npz
+      - robot/reference_data/speed_scaled/walk_1p4mps.npz
+    clip_to_joint_limits: false
+  randomization:
+    enabled: false
+  terrain:
+    types: [flat]
+  terminal:
+    max_root_error: 0.5
+    max_foot_error: 0.5
+    max_tilt_error: 0.8
+  reward:
+    foot_impact_penalty_coef: 0.5 # 每只脚超过 1.5 倍体重的归一化超额平方惩罚
+experiment:
+  activation: silu
+  hidden_layers: [2048, 1024, 512, 256]
+  lr: 0.0002
+  init_std: 0.1
+  total_timesteps: 100000000
+  num_envs: 1024
+  num_steps: 1
+  gamma: 0.99
+  gae_lambda: 0.95
+  num_minibatches: 4
+  max_grad_norm: 1.0
+  learnable_std: false
+checkpoint_updates: 4000
+console_interval_updates: 50
+supermimic:
+  latent_dim: 32
+  critic_hidden_dims: [256, 128]
+  replay_steps: 1000
+  world_model_hidden_dims: [2048, 2048, 2048]
+  world_model_learning_rate: 0.0002
+  world_model_window: 8
+  world_model_batches: 10
+  world_model_batch_size: 2048
+  warmup_steps: 40
+  world_model_only_updates: 0
+  updates_per_step: 0.4
+  imagination_horizon: 32
+  imagination_batch_size: 4096
+  critic_epochs: 5
+  lr_decay_iterations: 250000

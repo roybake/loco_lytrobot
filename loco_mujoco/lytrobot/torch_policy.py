@@ -6,7 +6,8 @@ from .checkpoints import read_pt
 
 
 class SensorActor(nn.Module):
-    def __init__(self, observation_dim, action_dim, hidden_layers, activation="tanh", **unused):
+    def __init__(self, observation_dim, action_dim, hidden_layers, activation="tanh",
+                 residual_connections=False, **unused):
         super().__init__()
         activations = {"tanh": nn.Tanh, "relu": nn.ReLU, "elu": nn.ELU, "sigmoid": nn.Sigmoid}
         if activation not in activations:
@@ -16,14 +17,21 @@ class SensorActor(nn.Module):
         self.register_buffer("variance", torch.ones(observation_dim))
         sizes = [observation_dim, *hidden_layers, action_dim]
         self.layers = nn.ModuleList(nn.Linear(a, b) for a, b in zip(sizes, sizes[1:]))
+        self.residual_connections = residual_connections
+        if residual_connections:
+            self.skips = nn.ModuleList(nn.Linear(a, b, bias=False) if a != b else nn.Identity()
+                                       for a, b in zip(sizes[:-2], sizes[1:-1]))
 
     def forward(self, observations):
         x = (observations-self.mean)/torch.sqrt(self.variance+1e-8)
         for i, layer in enumerate(self.layers):
+            residual = x
             x = layer(x)
             if i+1 < len(self.layers):
                 x = self.activation(x)
-        return x
+                if self.residual_connections:
+                    x = x+self.skips[i](residual)
+        return torch.tanh(x)
 
 
 class RecurrentSensorActor(nn.Module):
@@ -45,7 +53,11 @@ class RecurrentSensorActor(nn.Module):
 
 def load_actor(path):
     data = read_pt(path)
-    actor_type = RecurrentSensorActor if data["actor_config"].get("recurrent", False) else SensorActor
+    if data["actor_config"].get("architecture") == "supermimic_command":
+        from .supermimic_model import ReferenceSensorActor
+        actor_type = ReferenceSensorActor
+    else:
+        actor_type = RecurrentSensorActor if data["actor_config"].get("recurrent", False) else SensorActor
     actor = actor_type(**data["actor_config"])
     actor.load_state_dict(data["actor_state_dict"])
     return actor.eval(), data

@@ -1,4 +1,4 @@
-"""Train the local LYT robot with AMP or DeepMimic."""
+"""Train the local LYT robot with AMP, DeepMimic or SuperMimic."""
 import os
 from pathlib import Path
 import sys

@@ -12,6 +12,7 @@ from flax import struct
 import flax
 import flax.linen as nn
 import optax
+import distrax
 
 from loco_mujoco.algorithms import (JaxRLAlgorithmBase, AgentConfBase, AgentStateBase,
                                     ActorCritic, FullyConnectedNet, Transition, TrainState,
@@ -26,6 +27,15 @@ class GailSummaryMetrics(SummaryMetrics):
     discriminator_output_policy: float = 0.0
     discriminator_output_expert: float = 0.0
     mean_amp_reward: float = 0.0
+    mean_task_reward_weighted: float = 0.0
+    mean_amp_reward_weighted: float = 0.0
+    std_task_reward_weighted: float = 0.0
+    std_amp_reward_weighted: float = 0.0
+    approx_kl: float = float("nan")
+    clip_fraction: float = float("nan")
+    value_loss: float = float("nan")
+    action_std_mean: float = float("nan")
+    action_std_max: float = float("nan")
 
 
 @dataclass(frozen=True)
@@ -112,6 +122,23 @@ class GAILJax(JaxRLAlgorithmBase):
     _agent_conf = GAILAgentConf
     _agent_state = GAILAgentState
 
+    @staticmethod
+    def _amp_weight(observations, config):
+        return 1.0-config.proportion_env_reward
+
+    @classmethod
+    def _mix_rewards(cls, task_reward, amp_reward, config, observations):
+        """Mix complete rollout rewards; keep task component weights intact."""
+        if config.get("reward_normalization", "none") == "mean_abs":
+            # Normalize both channels before command-dependent mixing. Preserve
+            # positive per-step rewards and relative task reward/penalty weights.
+            task_reward = task_reward/jnp.maximum(jnp.mean(jnp.abs(task_reward)), 1e-8)
+            amp_reward = amp_reward/jnp.maximum(jnp.mean(jnp.abs(amp_reward)), 1e-8)
+        amp_weight = cls._amp_weight(observations, config)
+        scale = config.get("reward_scale", 1.0)
+        return (scale*(1-amp_weight)*task_reward,
+                scale*amp_weight*config.get("amp_reward_coef", 1.0)*amp_reward)
+
     @classmethod
     def init_agent_conf(cls, env, config):
 
@@ -148,13 +175,18 @@ class GAILJax(JaxRLAlgorithmBase):
             env.info.action_space.shape[0],
             activation=config.experiment.activation,
             init_std=config.experiment.init_std,
+            min_action_std=config.experiment.get("min_action_std", 0.05),
+            max_action_std=config.experiment.get("max_action_std", 0.6),
             learnable_std=config.experiment.learnable_std,
             hidden_layer_dims=hidden_layers,
+            residual_connections=config.experiment.get("residual_connections", False),
             actor_obs_ind=actor_obs_ind,
             critic_obs_ind=critic_obs_ind
         )
-        discriminator = FullyConnectedNet(activation=config.experiment.activation,
+        discriminator = FullyConnectedNet(activation=config.experiment.get(
+                                              "discriminator_activation", config.experiment.activation),
                                           hidden_layer_dims=config.experiment.hidden_layers,
+                                          residual_connections=config.experiment.get("residual_connections", False),
                                           output_dim=1, output_activation=None,
                                           use_running_mean_stand=True,
                                           squeeze_output=True,
@@ -250,23 +282,30 @@ class GAILJax(JaxRLAlgorithmBase):
 
                 # SELECT ACTION
                 rng, _rng = jax.random.split(rng)
-                y, updates = network.apply({'params': train_state.params,
-                                                  'run_stats': train_state.run_stats},
-                                                 last_obs, mutable=["run_stats"])
-                pi, value = y
-                train_state = train_state.replace(run_stats=updates['run_stats'])   # update stats
+                pi, value = network.apply({'params': train_state.params,
+                                           'run_stats': train_state.run_stats}, last_obs)
                 action = pi.sample(seed=_rng)
                 log_prob = pi.log_prob(action)
 
                 # STEP ENV
                 obsv, reward, absorbing, done, info, env_state = env.step(env_state, action)
+                # Autoreset returns the next episode's observation. Timeouts
+                # bootstrap from the final state of the episode that just ended.
+                terminal_value = jax.lax.cond(
+                    jnp.any(done & ~absorbing),
+                    lambda: network.apply({'params': train_state.params,
+                                           'run_stats': train_state.run_stats},
+                                          env_state.final_observation)[1],
+                    lambda: jnp.zeros_like(value),
+                )
 
                 # GET METRICS
                 log_env_state = env_state.find(LogEnvState)
                 logged_metrics = log_env_state.metrics
 
                 transition = Transition(
-                    done, absorbing, action, value, reward, log_prob, last_obs, info, env_state.additional_carry.traj_state,
+                    done, absorbing, action, value, terminal_value, reward, log_prob, last_obs, info,
+                    env_state.additional_carry.traj_state,
                     logged_metrics
                 )
                 runner_state = (train_state, disc_train_state, env_state, obsv, train_state_buffer, rng)
@@ -278,59 +317,75 @@ class GAILJax(JaxRLAlgorithmBase):
 
             # CALCULATE ADVANTAGE
             train_state, disc_train_state, env_state, last_obs, train_state_buffer, rng = runner_state
-            y, _ = network.apply({'params': train_state.params,
-                                  'run_stats': train_state.run_stats},
-                                 last_obs, mutable=["run_stats"])
-            pi, last_val = y
+            _, last_val = network.apply({'params': train_state.params,
+                                         'run_stats': train_state.run_stats}, last_obs)
 
-            def _calculate_gae(traj_batch, last_val, disc_train_state):
+            # Evaluate before discriminator updates, then normalize once for
+            # the whole PPO rollout, before GAE or minibatch shuffling.
+            amp_rewards = jax.lax.map(
+                lambda obs: cls._predict_rewards(obs, discriminator, disc_train_state),
+                traj_batch.obs).reshape(traj_batch.reward.shape)
+            task_weighted, amp_weighted = cls._mix_rewards(traj_batch.reward, amp_rewards, config, traj_batch.obs)
+
+            def _calculate_gae(traj_batch, last_val):
                 def _get_advantages(gae_and_next_value, transition):
                     gae, next_value = gae_and_next_value
-                    done, absorbing, value, reward, obs = (
+                    done, absorbing, value, reward = (
                         transition.done,
                         transition.absorbing,
                         transition.value,
                         transition.reward,
-                        transition.obs
                     )
 
-                    # predict reward with discriminator
-                    discrim_reward = cls._predict_rewards(obs, discriminator, disc_train_state)
-
-                    # compute proportion of each reward
-                    reward = (config.proportion_env_reward * reward +
-                              (1 - config.proportion_env_reward) *
-                              config.get("amp_reward_coef", 1.0) * discrim_reward)
-                    reward = config.get("reward_scale", 1.0) * reward
-
-                    delta = reward + config.gamma * next_value * (1 - absorbing) - value
+                    bootstrap_value = jnp.where(done, transition.terminal_value, next_value)
+                    delta = reward + config.gamma * bootstrap_value * (1 - absorbing) - value
                     gae = (
                         delta
                         + config.gamma * config.gae_lambda * (1 - done) * gae
                     )
-                    return (gae, value), (gae, discrim_reward)
+                    return (gae, value), gae
 
-                _, (advantages, amp_rewards) = jax.lax.scan(
+                _, advantages = jax.lax.scan(
                     _get_advantages,
                     (jnp.zeros_like(last_val), last_val),
                     traj_batch,
                     reverse=True,
                     unroll=16,
                 )
-                return advantages, advantages + traj_batch.value, jnp.mean(amp_rewards)
+                return advantages, advantages + traj_batch.value
 
-            advantages, targets, mean_amp_reward = _calculate_gae(traj_batch, last_val, disc_train_state)
+            advantages, targets = _calculate_gae(
+                traj_batch._replace(reward=task_weighted+amp_weighted), last_val)
+
+            # Keep the rollout distribution fixed for analytic Gaussian KL.
+            rollout_policy, _ = network.apply(
+                {'params': train_state.params, 'run_stats': train_state.run_stats}, traj_batch.obs)
+            rollout_mean = rollout_policy.mean()
+            rollout_std = jnp.exp(train_state.params["log_std"])
 
             # UPDATE ACTOR & CRITIC NETWORK
+            # target_kl is an optional epoch-level guard. A per-minibatch
+            # comparison against the rollout policy is cumulative and rejects
+            # almost every update when action standard deviations are small.
+            target_kl = config.get("target_kl", None)
+            if target_kl is not None:
+                target_kl = float(target_kl)
+                if target_kl <= 0:
+                    target_kl = None
+
+            def _rollout_policy_kl(params, run_stats):
+                pi, _ = network.apply({'params': params, 'run_stats': run_stats}, traj_batch.obs)
+                old_pi = distrax.MultivariateNormalDiag(rollout_mean, rollout_std)
+                return jnp.mean(old_pi.kl_divergence(pi))
+
             def _update_epoch(update_state, unused):
                 def _update_minbatch(train_state, batch_info):
-                    traj_batch, advantages, targets = batch_info
+                    minibatch, minibatch_advantages, minibatch_targets, minibatch_mean = batch_info
 
                     def _loss_fn(params, traj_batch, gae, targets):
                         # RERUN NETWORK
-                        y, _ = network.apply({'params': params, 'run_stats': train_state.run_stats},
-                                             traj_batch.obs, mutable=["run_stats"])
-                        pi, value = y
+                        pi, value = network.apply({'params': params, 'run_stats': train_state.run_stats},
+                                                  traj_batch.obs)
                         log_prob = pi.log_prob(traj_batch.action)
 
                         # CALCULATE VALUE LOSS
@@ -344,7 +399,8 @@ class GAILJax(JaxRLAlgorithmBase):
                         )
 
                         # CALCULATE PPO ACTOR LOSS
-                        ratio = jnp.exp(log_prob - traj_batch.log_prob)
+                        log_ratio = log_prob - traj_batch.log_prob
+                        ratio = jnp.exp(log_ratio)
                         gae = (gae - gae.mean()) / (gae.std() + 1e-8)
                         loss_actor1 = ratio * gae
                         loss_actor2 = (
@@ -364,23 +420,29 @@ class GAILJax(JaxRLAlgorithmBase):
                             + config.vf_coef * value_loss
                             - config.ent_coef * entropy
                         )
-                        return total_loss, (value_loss, loss_actor, entropy)
+                        old_pi = distrax.MultivariateNormalDiag(minibatch_mean, rollout_std)
+                        policy_kl = jnp.mean(old_pi.kl_divergence(pi))
+                        return total_loss, policy_kl
 
                     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
-                    total_loss, grads = grad_fn(
-                        train_state.params, traj_batch, advantages, targets
-                    )
-                    train_state = train_state.apply_gradients(grads=grads)
-                    return train_state, total_loss
+                    (_, policy_kl), grads = grad_fn(
+                        train_state.params, minibatch, minibatch_advantages, minibatch_targets)
+                    candidate = train_state.apply_gradients(grads=grads)
+                    params = dict(candidate.params)
+                    params["log_std"] = jnp.clip(params["log_std"],
+                                                jnp.log(network.min_action_std),
+                                                jnp.log(network.max_action_std))
+                    candidate = candidate.replace(params=params)
+                    return candidate, policy_kl
 
-                train_state, disc_train_state, traj_batch, advantages, targets, rng = update_state
+                train_state, update_active, rng = update_state
                 rng, _rng = jax.random.split(rng)
                 batch_size = config.minibatch_size * config.num_minibatches
                 assert (
                     batch_size == config.num_steps * config.num_envs
                 ), "batch size must be equal to number of steps * number of envs"
                 permutation = jax.random.permutation(_rng, batch_size)
-                batch = (traj_batch, advantages, targets)
+                batch = (traj_batch, advantages, targets, rollout_mean)
                 batch = jax.tree.map(
                     lambda x: x.reshape((batch_size,) + x.shape[2:]), batch
                 )
@@ -393,18 +455,46 @@ class GAILJax(JaxRLAlgorithmBase):
                     ),
                     shuffled_batch,
                 )
-                train_state, total_loss = jax.lax.scan(
-                    _update_minbatch, train_state, minibatches
-                )
-                update_state = (train_state, disc_train_state, traj_batch, advantages, targets, rng)
-                return update_state, total_loss
 
-            update_state = (train_state, disc_train_state, traj_batch, advantages, targets, rng)
-            update_state, loss_info = jax.lax.scan(
-                _update_epoch, update_state, None, config.update_epochs
+                if target_kl is None:
+                    def _run_epoch(state):
+                        state, _ = jax.lax.scan(_update_minbatch, state, minibatches)
+                        return state, jnp.asarray(0.0)
+                else:
+                    def _run_epoch(state):
+                        state, _ = jax.lax.scan(_update_minbatch, state, minibatches)
+                        return state, _rollout_policy_kl(state.params, state.run_stats)
+
+                train_state, epoch_kl = jax.lax.cond(
+                    update_active, _run_epoch,
+                    lambda state: (state, jnp.asarray(0.0)), train_state)
+                if target_kl is None:
+                    continue_updates = update_active
+                else:
+                    # Standard PPO early stop: check once per epoch, after
+                    # all minibatches of that epoch have been applied.
+                    continue_updates = (update_active & jnp.isfinite(epoch_kl)
+                                        & (epoch_kl <= target_kl))
+                return (train_state, continue_updates, rng), epoch_kl
+
+            (train_state, _, rng), _ = jax.lax.scan(
+                _update_epoch, (train_state, jnp.asarray(True), rng), None, config.update_epochs
             )
-            train_state = update_state[0]
-            rng = update_state[-1]
+
+            pi, value = network.apply({'params': train_state.params, 'run_stats': train_state.run_stats},
+                                      traj_batch.obs)
+            log_ratio = pi.log_prob(traj_batch.action) - traj_batch.log_prob
+            approx_kl = jnp.mean(jnp.expm1(log_ratio) - log_ratio)
+            clip_fraction = jnp.mean(jnp.abs(jnp.expm1(log_ratio)) > config.clip_eps)
+            value_loss = 0.5*jnp.mean(jnp.square(value - targets))
+            action_std = jnp.exp(train_state.params["log_std"])
+
+            # Only the next rollout uses the new statistics. Old/new action
+            # probabilities above must use identical observation normalization.
+            _, updates = network.apply(
+                {'params': train_state.params, 'run_stats': train_state.run_stats},
+                traj_batch.obs.reshape((-1, traj_batch.obs.shape[-1])), mutable=["run_stats"])
+            train_state = train_state.replace(run_stats=updates['run_stats'])
 
             def _update_discriminator(runner_state, unused):
                 disc_train_state, traj_batch, rng = runner_state
@@ -469,13 +559,33 @@ class GAILJax(JaxRLAlgorithmBase):
                 runner_state = (disc_train_state, traj_batch, rng)
                 return runner_state, (discrim_probs_policy, discrim_probs_exp)
 
-            counter = ((train_state.step + 1) // config.num_minibatches) // config.update_epochs
+            # Early stopping changes optimizer step counts, not rollout counts.
+            counter = unused + 1
 
             (disc_train_state, traj_batch, rng), (discrim_probs_policy, discrim_probs_exp) = jax.lax.scan(
                 _update_discriminator, (disc_train_state, traj_batch, rng), xs=None, length=config.n_disc_epochs
             )
 
             logged_metrics = traj_batch.metrics
+            episode_count = jnp.sum(logged_metrics.done)
+            horizon = float(getattr(env.info, "horizon", 0))
+            survival_rate = jnp.where(
+                episode_count > 0,
+                jnp.sum(logged_metrics.done
+                        & (logged_metrics.returned_episode_lengths >= horizon))
+                / jnp.maximum(episode_count, 1),
+                jnp.nan)
+            mean_speed_error = jnp.nan
+            if isinstance(traj_batch.info, dict) and "speed_error" in traj_batch.info:
+                speed_error = traj_batch.info["speed_error"]
+                if "speed_error_active" in traj_batch.info:
+                    active = traj_batch.info["speed_error_active"]
+                    mean_speed_error = jnp.where(
+                        jnp.sum(active) > 0,
+                        jnp.sum(speed_error)/jnp.maximum(jnp.sum(active), 1),
+                        jnp.nan)
+                else:
+                    mean_speed_error = jnp.mean(speed_error)
             metric = GailSummaryMetrics(
                 discriminator_output_policy=jnp.mean(discrim_probs_policy),
                 discriminator_output_expert=jnp.mean(discrim_probs_exp),
@@ -483,8 +593,19 @@ class GAILJax(JaxRLAlgorithmBase):
                 mean_episode_length=jnp.sum(jnp.where(logged_metrics.done, logged_metrics.returned_episode_lengths, 0.0)) / jnp.sum(logged_metrics.done),
                 max_timestep=jnp.max(logged_metrics.timestep * config.num_envs),
                 mean_step_reward=jnp.mean(traj_batch.reward),
-                mean_amp_reward=mean_amp_reward,
+                mean_amp_reward=jnp.mean(amp_rewards),
+                mean_task_reward_weighted=jnp.mean(task_weighted),
+                mean_amp_reward_weighted=jnp.mean(amp_weighted),
+                std_task_reward_weighted=jnp.std(task_weighted),
+                std_amp_reward_weighted=jnp.std(amp_weighted),
+                approx_kl=approx_kl,
+                clip_fraction=clip_fraction,
+                value_loss=value_loss,
+                action_std_mean=jnp.mean(action_std),
+                action_std_max=jnp.max(action_std),
                 completed_episodes=jnp.sum(logged_metrics.done),
+                mean_speed_error=mean_speed_error,
+                survival_rate=survival_rate,
             )
 
             def _evaluation_step():
@@ -494,11 +615,8 @@ class GAILJax(JaxRLAlgorithmBase):
 
                     # SELECT ACTION
                     rng, _rng = jax.random.split(rng)
-                    y, updates = train_state.apply_fn({'params': train_state.params,
-                                                       'run_stats': train_state.run_stats},
-                                                      last_obs, mutable=["run_stats"])
-                    pi, value = y
-                    train_state = train_state.replace(run_stats=updates['run_stats'])  # update stats
+                    pi, _ = train_state.apply_fn({'params': train_state.params,
+                                                   'run_stats': train_state.run_stats}, last_obs)
                     action = pi.sample(seed=_rng)
 
                     # STEP ENV
@@ -573,9 +691,8 @@ class GAILJax(JaxRLAlgorithmBase):
 
     @classmethod
     def _predict_rewards(cls, obs, discriminator, disc_train_state):
-        logits, _ = discriminator.apply({'params': disc_train_state.params,
-                                         'run_stats': disc_train_state.run_stats},
-                                        obs, mutable=["run_stats"])
+        logits = discriminator.apply({'params': disc_train_state.params,
+                                      'run_stats': disc_train_state.run_stats}, obs)
 
         plcy_prob = nn.sigmoid(logits)
         reward = jnp.squeeze(-jnp.log(1 - plcy_prob + 1e-6))
@@ -636,19 +753,12 @@ class GAILJax(JaxRLAlgorithmBase):
             assert n_envs == 1, "Only one mujoco env can be run at a time."
 
         def sample_actions(ts, obs, _rng):
-            y, updates = agent_conf.network.apply({'params': ts.params,
-                                                   'run_stats': ts.run_stats},
-                                                  obs, mutable=["run_stats"])
-            ts = ts.replace(run_stats=updates['run_stats'])  # update stats
-            pi, _ = y
-            a = pi.sample(seed=_rng)
+            pi, _ = agent_conf.network.apply({'params': ts.params, 'run_stats': ts.run_stats}, obs)
+            a = pi.mode() if deterministic else pi.sample(seed=_rng)
             return a, ts
 
         config = agent_conf.config.experiment
         train_state = agent_state.train_state
-
-        if deterministic:
-            train_state.params["log_std"] = np.ones_like(train_state.params["log_std"]) * -np.inf
 
         if config.n_seeds > 1:
             assert train_state_seed is not None, ("Loaded train state has multiple seeds. Please specify "

@@ -11,7 +11,7 @@ import numpy as np
 from omegaconf import OmegaConf
 
 
-FORMAT = "lytrobot_training_v1"
+FORMAT = "lytrobot_training_v2"
 TIME_PATTERN = re.compile(r"^\d{4}-\d{2}:\d{2}(?:_\d+)?$")
 ACTIVATIONS = {"tanh": "Tanh", "relu": "Relu", "elu": "Elu", "sigmoid": "Sigmoid"}
 
@@ -119,7 +119,8 @@ def read_pt(path):
     import torch
     data = torch.load(path, map_location="cpu", weights_only=True)
     if data.get("format") != FORMAT:
-        raise ValueError(f"Unsupported training checkpoint format in {path}")
+        raise ValueError(f"Unsupported training checkpoint format in {path}; "
+                         "the bounded actor requires a new training run")
     return data
 
 
@@ -172,9 +173,11 @@ def actor_arrays(conf, state):
     layers = state.train_state.params["FullyConnectedNet_0"]
     arrays = {"mean": np.asarray(stats["mean"], dtype=np.float32)[indices],
               "variance": np.asarray(stats["var"], dtype=np.float32)[indices]}
-    for i in range(len(layers)):
+    for i in range(len(conf.network.hidden_layer_dims)+1):
         arrays[f"kernel_{i}"] = np.asarray(layers[f"Dense_{i}"]["kernel"], dtype=np.float32)
         arrays[f"bias_{i}"] = np.asarray(layers[f"Dense_{i}"]["bias"], dtype=np.float32)
+        if f"ResidualProjection_{i}" in layers:
+            arrays[f"skip_kernel_{i}"] = np.asarray(layers[f"ResidualProjection_{i}"]["kernel"], dtype=np.float32)
     return arrays
 
 
@@ -191,10 +194,36 @@ def _actor_state_dict(arrays):
         return weights
     weights = {"mean": torch.from_numpy(arrays["mean"].copy()),
                "variance": torch.from_numpy(arrays["variance"].copy())}
-    for i in range((len(arrays)-2)//2):
+    for i in range(sum(name.startswith("kernel_") for name in arrays)):
         weights[f"layers.{i}.weight"] = torch.from_numpy(arrays[f"kernel_{i}"].T.copy())
         weights[f"layers.{i}.bias"] = torch.from_numpy(arrays[f"bias_{i}"].copy())
+        if f"skip_kernel_{i}" in arrays:
+            weights[f"skips.{i}.weight"] = torch.from_numpy(arrays[f"skip_kernel_{i}"].T.copy())
     return weights
+
+
+def torch_actor_arrays(data):
+    """Read the same export arrays from a directly trained PyTorch sensor actor."""
+    if data["actor_config"].get("architecture") == "supermimic_command":
+        state, config = data["actor_state_dict"], data["actor_config"]
+        count = len(config["hidden_layers"])+1
+        arrays = {"mean": np.zeros(config["observation_dim"], dtype=np.float32),
+                  "variance": np.ones(config["observation_dim"], dtype=np.float32),
+                  "goal_indices": np.arange(config["observation_dim"]-config["goal_dim"],
+                                            config["observation_dim"], dtype=np.int64)}
+        for index in range(count):
+            for module, prefix in (("encoder", "encoder_"), ("decoder", "")):
+                arrays[f"{prefix}kernel_{index}"] = state[f"{module}.{2*index}.weight"].detach().cpu().numpy().T.copy()
+                arrays[f"{prefix}bias_{index}"] = state[f"{module}.{2*index}.bias"].detach().cpu().numpy().copy()
+        return arrays
+    state = data["actor_state_dict"]
+    arrays = {name: state[name].detach().cpu().numpy().copy() for name in ("mean", "variance")}
+    for index in range(len(data["actor_config"]["hidden_layers"])+1):
+        arrays[f"kernel_{index}"] = state[f"layers.{index}.weight"].detach().cpu().numpy().T.copy()
+        arrays[f"bias_{index}"] = state[f"layers.{index}.bias"].detach().cpu().numpy().copy()
+        if f"skips.{index}.weight" in state:
+            arrays[f"skip_kernel_{index}"] = state[f"skips.{index}.weight"].detach().cpu().numpy().T.copy()
+    return arrays
 
 
 def _module_config(module):
@@ -208,25 +237,60 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
         return write_student_onnx(path, arrays, config, contract, actor_indices)
     import onnx
     from onnx import TensorProto, helper, numpy_helper
-    if activation not in ACTIVATIONS:
+    reference_actor = "goal_indices" in arrays
+    if activation not in ACTIVATIONS and not (reference_actor and activation == "silu"):
         raise ValueError(f"PT/ONNX export supports {', '.join(ACTIVATIONS)}; got {activation}")
     initializers = [numpy_helper.from_array(arrays["mean"], "mean"),
                     numpy_helper.from_array(np.sqrt(arrays["variance"]+np.float32(1e-8)), "std")]
     nodes = [helper.make_node("Sub", ["observations", "mean"], ["centered"]),
              helper.make_node("Div", ["centered", "std"], ["normalized"])]
     current = "normalized"
-    count = (len(arrays)-2)//2
+    if reference_actor:
+        initializers.append(numpy_helper.from_array(arrays["goal_indices"], "goal_indices"))
+        nodes.append(helper.make_node("Gather", [current, "goal_indices"], ["goal"], axis=-1))
+        latent = "goal"
+        encoder_count = sum(name.startswith("encoder_kernel_") for name in arrays)
+        for i in range(encoder_count):
+            kernel, bias = f"encoder_kernel_{i}", f"encoder_bias_{i}"
+            initializers.extend([numpy_helper.from_array(arrays[kernel], kernel),
+                                 numpy_helper.from_array(arrays[bias], bias)])
+            output = f"encoder_linear_{i}"
+            nodes.extend([helper.make_node("MatMul", [latent, kernel], [f"encoder_matmul_{i}"]),
+                          helper.make_node("Add", [f"encoder_matmul_{i}", bias], [output])])
+            latent = output
+            if i+1 < encoder_count:
+                latent = f"encoder_activation_{i}"
+                nodes.extend([helper.make_node("Sigmoid", [output], [f"encoder_sigmoid_{i}"]),
+                              helper.make_node("Mul", [output, f"encoder_sigmoid_{i}"], [latent])])
+        nodes.extend([helper.make_node("Tanh", [latent], ["reference_latent"]),
+                      helper.make_node("Concat", ["reference_latent", current], ["reference_conditioned"], axis=-1)])
+        current = "reference_conditioned"
+    count = sum(name.startswith("kernel_") for name in arrays)
     for i in range(count):
+        residual = current
         kernel, bias = f"kernel_{i}", f"bias_{i}"
         initializers.extend([numpy_helper.from_array(arrays[kernel], kernel),
                              numpy_helper.from_array(arrays[bias], bias)])
-        output = "actions" if i+1 == count else f"linear_{i}"
+        output = f"linear_{i}"
         nodes.extend([helper.make_node("MatMul", [current, kernel], [f"matmul_{i}"]),
                       helper.make_node("Add", [f"matmul_{i}", bias], [output])])
         current = output
         if i+1 < count:
             current = f"activation_{i}"
-            nodes.append(helper.make_node(ACTIVATIONS[activation], [output], [current]))
+            if activation == "silu":
+                nodes.extend([helper.make_node("Sigmoid", [output], [f"sigmoid_{i}"]),
+                              helper.make_node("Mul", [output, f"sigmoid_{i}"], [current])])
+            else:
+                nodes.append(helper.make_node(ACTIVATIONS[activation], [output], [current]))
+            if config["experiment"].get("residual_connections", False):
+                skip_kernel = f"skip_kernel_{i}"
+                if skip_kernel in arrays:
+                    initializers.append(numpy_helper.from_array(arrays[skip_kernel], skip_kernel))
+                    nodes.append(helper.make_node("MatMul", [residual, skip_kernel], [f"skip_{i}"]))
+                    residual = f"skip_{i}"
+                nodes.append(helper.make_node("Add", [current, residual], [f"residual_{i}"]))
+                current = f"residual_{i}"
+    nodes.append(helper.make_node("Tanh", [current], ["actions"]))
     graph = helper.make_graph(nodes, "LYTSensorActor",
         [helper.make_tensor_value_info("observations", TensorProto.FLOAT, ["batch", len(arrays["mean"])])],
         [helper.make_tensor_value_info("actions", TensorProto.FLOAT, ["batch", arrays[f"bias_{count-1}"].size])],
@@ -257,6 +321,7 @@ def save_checkpoint(output, name, algorithm, conf, state, config, contract, meta
     arrays = actor_arrays(conf, state)
     actor_config = {"activation": str(config.experiment.activation),
                     "hidden_layers": list(config.experiment.hidden_layers),
+                    "residual_connections": bool(config.experiment.get("residual_connections", False)),
                     "observation_dim": (arrays["gru_weight_ih"].shape[0] if "gru_weight_ih" in arrays
                                         else len(arrays["mean"])),
                     "action_dim": arrays[f"bias_{len(config.experiment.hidden_layers)}"].size,

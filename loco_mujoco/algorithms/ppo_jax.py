@@ -110,8 +110,11 @@ class PPOJax(JaxRLAlgorithmBase):
             env.info.action_space.shape[0],
             activation=config.experiment.activation,
             init_std=config.experiment.init_std,
+            min_action_std=config.experiment.get("min_action_std", 0.05),
+            max_action_std=config.experiment.get("max_action_std", 0.6),
             learnable_std=config.experiment.learnable_std,
             hidden_layer_dims=hidden_layers,
+            residual_connections=config.experiment.get("residual_connections", False),
             actor_obs_ind=actor_obs_ind,
             critic_obs_ind=critic_obs_ind
         )
@@ -192,23 +195,28 @@ class PPOJax(JaxRLAlgorithmBase):
 
                 # SELECT ACTION
                 rng, _rng = jax.random.split(rng)
-                y, updates = network.apply({'params': train_state.params,
-                                                  'run_stats': train_state.run_stats},
-                                                 last_obs, mutable=["run_stats"])
-                pi, value = y
-                train_state = train_state.replace(run_stats=updates['run_stats'])   # update stats
+                pi, value = network.apply({'params': train_state.params,
+                                           'run_stats': train_state.run_stats}, last_obs)
                 action = pi.sample(seed=_rng)
                 log_prob = pi.log_prob(action)
 
                 # STEP ENV
                 obsv, reward, absorbing, done, info, env_state = env.step(env_state, action)
+                terminal_value = jax.lax.cond(
+                    jnp.any(done & ~absorbing) & ~jnp.asarray(finite_reference),
+                    lambda: network.apply({'params': train_state.params,
+                                           'run_stats': train_state.run_stats},
+                                          env_state.final_observation)[1],
+                    lambda: jnp.zeros_like(value),
+                )
 
                 # GET METRICS
                 log_env_state = env_state.find(LogEnvState)
                 logged_metrics = log_env_state.metrics
 
                 transition = Transition(
-                    done, absorbing, action, value, reward, log_prob, last_obs, info, env_state.additional_carry.traj_state,
+                    done, absorbing, action, value, terminal_value, reward, log_prob, last_obs, info,
+                    env_state.additional_carry.traj_state,
                     logged_metrics
                 )
                 runner_state = (train_state, env_state, obsv, train_state_buffer, rng)
@@ -220,10 +228,8 @@ class PPOJax(JaxRLAlgorithmBase):
 
             # CALCULATE ADVANTAGE
             train_state, env_state, last_obs, train_state_buffer, rng = runner_state
-            y, _ = network.apply({'params': train_state.params,
-                                              'run_stats': train_state.run_stats},
-                                             last_obs, mutable=["run_stats"])
-            pi, last_val = y
+            _, last_val = network.apply({'params': train_state.params,
+                                         'run_stats': train_state.run_stats}, last_obs)
 
             def _calculate_gae(traj_batch, last_val):
                 def _get_advantages(gae_and_next_value, transition):
@@ -240,7 +246,8 @@ class PPOJax(JaxRLAlgorithmBase):
                     # MJX already reset the observation when done, so its next
                     # value belongs to another RSI episode, not this motion.
                     bootstrap_stop = done if finite_reference else absorbing
-                    delta = reward + config.gamma * next_value * (1 - bootstrap_stop) - value
+                    bootstrap_value = jnp.where(done, transition.terminal_value, next_value)
+                    delta = reward + config.gamma * bootstrap_value * (1 - bootstrap_stop) - value
                     gae = (
                         delta
                         + config.gamma * config.gae_lambda * (1 - done) * gae
@@ -265,9 +272,8 @@ class PPOJax(JaxRLAlgorithmBase):
 
                     def _loss_fn(params, traj_batch, gae, targets):
                         # RERUN NETWORK
-                        y, _ = network.apply({'params': params, 'run_stats': train_state.run_stats},
-                                             traj_batch.obs, mutable=["run_stats"])
-                        pi, value = y
+                        pi, value = network.apply({'params': params, 'run_stats': train_state.run_stats},
+                                                  traj_batch.obs)
                         log_prob = pi.log_prob(traj_batch.action)
 
                         # CALCULATE VALUE LOSS
@@ -312,6 +318,11 @@ class PPOJax(JaxRLAlgorithmBase):
                         train_state.params, traj_batch, advantages, targets
                     )
                     train_state = train_state.apply_gradients(grads=grads)
+                    params = dict(train_state.params)
+                    params["log_std"] = jnp.clip(params["log_std"],
+                                                  jnp.log(network.min_action_std),
+                                                  jnp.log(network.max_action_std))
+                    train_state = train_state.replace(params=params)
                     return train_state, total_loss
 
                 train_state, traj_batch, advantages, targets, rng = update_state
@@ -347,6 +358,13 @@ class PPOJax(JaxRLAlgorithmBase):
             train_state = update_state[0]
             rng = update_state[-1]
 
+            # Only the next rollout uses the new statistics. Old/new action
+            # probabilities above must use identical observation normalization.
+            _, updates = network.apply(
+                {'params': train_state.params, 'run_stats': train_state.run_stats},
+                traj_batch.obs.reshape((-1, traj_batch.obs.shape[-1])), mutable=["run_stats"])
+            train_state = train_state.replace(run_stats=updates['run_stats'])
+
             counter = ((train_state.step + 1) // config.num_minibatches) // config.update_epochs
 
             logged_metrics = traj_batch.metrics
@@ -366,11 +384,8 @@ class PPOJax(JaxRLAlgorithmBase):
 
                     # SELECT ACTION
                     rng, _rng = jax.random.split(rng)
-                    y, updates = train_state.apply_fn({'params': train_state.params,
-                                                       'run_stats': train_state.run_stats},
-                                                      last_obs, mutable=["run_stats"])
-                    pi, value = y
-                    train_state = train_state.replace(run_stats=updates['run_stats'])  # update stats
+                    pi, _ = train_state.apply_fn({'params': train_state.params,
+                                                   'run_stats': train_state.run_stats}, last_obs)
                     action = pi.sample(seed=_rng)
 
                     # STEP ENV
@@ -459,19 +474,12 @@ class PPOJax(JaxRLAlgorithmBase):
             assert n_envs == 1, "Only one mujoco env can be run at a time."
 
         def sample_actions(ts, obs, _rng):
-            y, updates = agent_conf.network.apply({'params': ts.params,
-                                                   'run_stats': ts.run_stats},
-                                                  obs, mutable=["run_stats"])
-            ts = ts.replace(run_stats=updates['run_stats'])  # update stats
-            pi, _ = y
-            a = pi.sample(seed=_rng)
+            pi, _ = agent_conf.network.apply({'params': ts.params, 'run_stats': ts.run_stats}, obs)
+            a = pi.mode() if deterministic else pi.sample(seed=_rng)
             return a, ts
 
         config = agent_conf.config.experiment
         train_state = agent_state.train_state
-
-        if deterministic:
-            train_state.params["log_std"] = np.ones_like(train_state.params["log_std"]) * -np.inf
 
         if config.n_seeds > 1:
             assert train_state_seed is not None, ("Loaded train state has multiple seeds. Please specify "

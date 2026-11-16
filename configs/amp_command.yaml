@@ -1,67 +1,156 @@
+# 未列参数沿用 configs/base.yaml。
+
 algorithm: amp
-run_task: amp_command
+run_task: amp_command # 输出目录名
+
+# 单次训练内部的自动课程：达到当前阶段标准后自动进入下一阶段。
+curriculum:
+  enabled: true
+  consecutive_checks: 3 # 连续多少个检查点满足条件才算达标
+  stages:
+    - name: low_speed # 阶段 1：每回合先站立，再以 0.6-1.0 m/s 起步直行
+      max_timesteps: 1000000000
+      overrides:
+        environment:
+          target_speed: 1.0
+          walking_commands:
+            walking_speed_range: [0.6, 1.0]
+            max_yaw_rate: 0.0
+          sensors:
+            speed_range: [0.0, 1.0]
+          reward:
+            velocity_range: [0.6, 1.0]
+          randomization:
+            enabled: false
+      success:
+        min_updates: 800
+        min_survival_rate: 0.90
+        max_speed_error: 0.15 # 平均指令速度误差，m/s
+        consecutive_checks: 3
+
+    - name: full_speed # 阶段 2：全速直行、减速与停车
+      max_timesteps: 2000000000
+      overrides:
+        environment:
+          walking_commands:
+            max_yaw_rate: 0.0
+          randomization:
+            enabled: false
+      success:
+        min_updates: 800
+        min_survival_rate: 0.90
+        max_speed_error: 0.15
+        consecutive_checks: 3
+
+    - name: full_control # 阶段 3：转向与完整域随机化
+      overrides: {}
+      success: null
+
+wandb:
+  smoothing_window_updates: 20 # 6.4 秒（20 × 32 × 0.01s）
 environment:
   task: amp
   collision: mesh
   reward_type: LYTWalkingReward
-  target_speed: 0.6
-  walking_commands:
-    resample_time: [2.0, 4.0]
-    acceleration: 0.2       # m/s^2; also used when holding Up/Down
-    max_yaw_rate: 0.6       # rad/s; positive turns left
-    yaw_acceleration: 1.2  # rad/s^2
-  sensors:
-    history_steps: 5
-    speed_range: [0.6, 1.28]
-    include_tendon_velocity: true
-    tendon_velocity_scale: 1.0
-    tendon_velocity_filter_alpha: 0.25
-  reference:
+  target_speed: 1.0 # 默认目标速度，m/s
+  horizon: 3000 # 回合步数，30 秒，覆盖全速行走、减速和停车
+  walking_commands: # 速度与转向
+    initial_stand_time: 1.0 # 训练每回合先静止站立，再按速度指令起步，秒
+    walk_transition_time: 0.5 # 站立到步态的参考过渡时间，秒；命令速度仍可直接跳到 0.6
+    walking_speed_range: [0.6, 1.4] # 稳态行走速度闭区间；停车为 0，起停过程平滑过渡
+    resample_time: [4.0, 8.0] # 达标后保持时间，秒
+    acceleration: 0.2 # 加减速度，m/s²
+    max_yaw_rate: 0.6 # 最大转向速度，rad/s
+    max_turn_speed: 0.8 # 转向速度上限，m/s
+    yaw_acceleration: 1.2 # 转向加速度，rad/s²
+  sensors: # 传感器
+    history_steps: 5 # 历史帧数
+    speed_range: [0.0, 1.4] # 含停车的指令范围，m/s
+    include_tendon_velocity: true # 加入腱速观测
+    tendon_velocity_scale: 1.0 # 腱速归一化尺度，m/s
+    tendon_velocity_filter_alpha: 0.25 # 腱速低通系数
+    imu_noise_std: 0.0 # IMU 噪声标准差
+    length_noise_std: 0.0 # 腱长噪声标准差，m
+    imu_bias: 0.0 # IMU 偏置幅度
+    length_bias: 0.0 # 腱长偏置幅度，m
+    delay_max_steps: 0 # 最大延迟，控制步
+    normalized_noise_std: 0.02 # 归一化测量噪声标准差
+  control: # 腱长控制
+    delay_max_steps: 0 # 最大延迟，控制步
+  reference: # 参考动作
     path: robot/reference_data/walk_1p0mps_40hz.npz
-    clip_to_joint_limits: false
+    clip_to_joint_limits: false # 裁剪参考关节限位
+  randomization: # 域随机化
+    enabled: true
+    mass_range: [0.85, 1.15] # 质量和惯量倍率
+    friction_range: [1.0, 1.0] # 摩擦倍率
+    damping_range: [0.9, 1.1] # 阻尼倍率
+    strength_range: [1.0, 1.0] # 执行器增益倍率
+    payload_mass_range: [0.0, 3.0] # 骨盆负载，kg
+    ground_friction_range: [0.55, 1.40] # 地面摩擦系数
+    gravity_range: [9.75, 9.85] # 重力加速度，m/s²
+    tendon_length_scale_range: [0.95, 1.05] # 归一化腱长指令倍率
+    action_noise_std: 0.01 # 动作噪声标准差
+    action_delay_ms_range: [5, 20] # 物理控制延迟，整数 ms，闭区间均匀采样
+    push_force_range: [0, 30] # 随机身体部位的三维推力，整数 N，闭区间均匀采样
+    push_interval_range: [25, 100] # 推力等待间隔，控制步
+    push_duration_range: [2, 8] # 推力持续时间，控制步
   terrain:
     types: [flat]
-  terminal:
-    reference_height: true
-    fall_height: 0.45
-    max_height: 1.55
-    min_upright_z: 0.45
-    min_forward_progress_speed: 0.15
-    forward_progress_window_steps: 50 # 0.5 s at 100 Hz, following the Teacher recipe.
-  reward:
-    velocity_range: [0.6, 1.28]
-    reference_joint_position_reward_coef: 1.4
-    reference_joint_velocity_reward_coef: 0.45
-    reference_root_velocity_reward_coef: 0.9
-    reference_foot_position_reward_coef: 1.25
-    forward_velocity_reward_coef: 2.0
-    forward_velocity_tracking_sigma: 0.25
-    forward_progress_reward_coef: 1.0
-    forward_velocity_deficit_penalty_coef: 1.0
-    forward_velocity_excess_penalty_coef: 0.0
-    forward_progress_termination_penalty: 2.0
-    foot_vel_reward_coef: 0.35
-    foot_vel_tracking_sigma: 1.0
-    stance_foot_reward_coef: 1.0
-    stance_foot_vel_sigma: 0.15
-    contact_reward_coef: 0.7
-    missed_contact_penalty_coef: 0.8
-    distal_joint_vel_sigma: 2.0
-    symmetry_reward_coef: 0.0 # The reference gait defines left/right timing and motion.
-    symmetry_foot_pos_sigma: 0.08
-    symmetry_balance_sigma: 0.25
-    symmetry_ema_decay: 0.99
-    symmetry_foot_weight: 0.6
-    symmetry_contact_weight: 0.25
-    symmetry_action_weight: 0.15
-    torque_penalty_coef: 0.0004
-    knee_cocontraction_penalty_coef: 1.0 # Penalize avoidable opposing tension, excluding travel-limit preload.
-    action_rate_penalty_coef: 0.1
-    distal_action_rate_penalty_coef: 0.12
-    fall_penalty: 10.0
-experiment:
-  # Direct PPO: sensor Actor, privileged Critic, no Teacher or distillation.
-  init_std: 0.075 # Residual commands around the reference tendon lengths.
-  total_timesteps: 300000000
-  proportion_env_reward: 0.8 # Same task-reward proportion as the Stage1 Teacher.
-  amp_reward_coef: 1.0
+  terminal: # 终止条件
+    reference_height: true # 按参考高度校正
+    fall_height: 0.45 # 根部高度下限，m
+    max_height: 1.55 # 根部高度上限，m
+    min_upright_z: 0.45 # 竖直投影下限，1 为直立
+    min_forward_progress_speed: 0.15 # 最低前进速度基准，m/s
+    forward_progress_window_steps: 200 # 起步完成后统计的前进窗口，2 秒
+  reward: # 奖励权重；sigma 为误差尺度
+    velocity_range: [0.6, 1.4]
+    reference_joint_position_reward_coef: 1.4 # 关节姿态跟踪
+    reference_joint_velocity_reward_coef: 0.45 # 关节速度跟踪
+    reference_root_velocity_reward_coef: 0.9 # 根部速度跟踪
+    reference_foot_position_reward_coef: 1.25 # 足部位置跟踪
+    forward_velocity_reward_coef: 2.0 # 指令速度跟踪
+    forward_velocity_tracking_sigma: 0.25 # 行走速度误差尺度，m/s
+    forward_progress_reward_coef: 1.0 # 沿指令方向前进
+    forward_velocity_deficit_penalty_coef: 1.0 # 速度不足惩罚
+    forward_velocity_excess_penalty_coef: 1.0 # 速度超出惩罚
+    forward_progress_termination_penalty: 2.0 # 前进不足终止惩罚
+    foot_vel_reward_coef: 0.35 # 摆动脚速度跟踪
+    foot_vel_tracking_sigma: 1.0 # 摆动脚速度尺度，m/s
+    stance_foot_reward_coef: 1.0 # 支撑脚防滑
+    stance_foot_vel_sigma: 0.15 # 支撑脚速度尺度，m/s
+    contact_reward_coef: 0.7 # 参考接触匹配
+    missed_contact_penalty_coef: 0.8 # 缺失接触惩罚
+    foot_impact_penalty_coef: 0.5 # 每只脚超过 1.5 倍体重的归一化超额平方惩罚
+    distal_joint_vel_sigma: 2.0 # 远端关节速度尺度，rad/s
+    symmetry_reward_coef: 0.0 # 左右对称奖励
+    symmetry_foot_pos_sigma: 0.08 # 足部对称尺度，m
+    symmetry_balance_sigma: 0.25 # 左右平衡尺度
+    symmetry_ema_decay: 0.99 # 对称统计平滑系数
+    symmetry_foot_weight: 0.6 # 足部对称权重
+    symmetry_contact_weight: 0.25 # 接触对称权重
+    symmetry_action_weight: 0.15 # 动作对称权重
+    torque_penalty_coef: 0.0004 # 关节力矩惩罚
+    knee_cocontraction_penalty_coef: 0.0 # 膝腱共收缩惩罚
+    action_rate_penalty_coef: 0.1 # 动作变化惩罚
+    distal_action_rate_penalty_coef: 0.12 # 踝腱动作变化惩罚
+    fall_penalty: 10.0 # 跌倒惩罚
+experiment: # 网络与训练
+  num_envs: 1024 # 并行环境数；减少 batch 以增加 PPO 更新次数
+  hidden_layers: [256, 128]
+  residual_connections: false
+  activation: elu # Actor/Critic 隐藏层激活
+  discriminator_activation: leaky_relu # 判别器隐藏层激活
+  lr: 0.0001 # PPO 学习率
+  num_steps: 32 # 与 1109 相同的采样窗口
+  num_minibatches: 64 # 每个 minibatch 512 个样本
+  gamma: 0.995
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  init_std: 0.075 # 探索噪声标准差
+  max_action_std: 0.6
+  ent_coef: 0.001
+  total_timesteps: 3000000000 # 总预算 30 亿步
+  reward_normalization: mean_abs # 按奖励绝对值均值归一化
+  amp_reward_weight: 0.40 # 与 1109 相同：站立和行走均为 60% 任务奖励、40% AMP

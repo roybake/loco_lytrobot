@@ -13,12 +13,15 @@ wandb:
   group: null
   tags: [lytrobot]
   smoothing_window_updates: 20
+  best_video_episodes: 5
 environment:
   timestep: 0.002
   n_substeps: 5
   horizon: 1000
   collision: box
   target_speed: 1.28
+  reward:
+    foot_impact_penalty_coef: 0.05 # 每只脚超过 1.5 倍体重的归一化超额平方惩罚
   fixed_start: false
   reference:
     clip_to_joint_limits: true
@@ -66,7 +69,12 @@ experiment:
   gamma: 0.995
   gae_lambda: 0.95
   clip_eps: 0.2
+  # null (or 0) disables the optional epoch-level KL early stop. The old
+  # per-minibatch 0.01 gate rejected almost every PPO update.
+  target_kl: null
   init_std: 0.2
+  min_action_std: 0.05
+  max_action_std: 0.6
   learnable_std: true
   ent_coef: 0.001
   disc_ent_coef: 0.0

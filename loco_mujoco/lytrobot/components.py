@@ -12,7 +12,7 @@ from loco_mujoco.core.initial_state_handler import InitialStateHandler
 from loco_mujoco.core.terminal_state_handler import TerminalStateHandler
 from loco_mujoco.core.reward import Reward
 from .model import IMU_NAMES
-from .contacts import contact_geometry
+from .contacts import contact_geometry, foot_force_ratio, foot_impact_penalty
 from .footsteps import footstep_overlap
 
 
@@ -20,6 +20,12 @@ def random_uniform(carry, shape, low, high, backend):
     key, subkey = jax.random.split(carry.key)
     values = jax.random.uniform(subkey, shape, minval=low, maxval=high)
     return backend.asarray(values), carry.replace(key=key)
+
+
+def random_integer_inclusive(carry, low, high, backend):
+    key, subkey = jax.random.split(carry.key)
+    value = jax.random.randint(subkey, (), minval=int(low), maxval=int(high)+1)
+    return backend.asarray(value), carry.replace(key=key)
 
 
 def sensor_frame(imu, lengths, last_action, command, low, high, backend=np, tendon_velocity=None):
@@ -70,19 +76,21 @@ class LYTSensorHistory(StatefulObservation):
                  imu_noise_std=0.0, length_noise_std=0.0, imu_bias=0.0,
                  length_bias=0.0, delay_max_steps=0, speed_range=(0.6, 1.0),
                  tendon_velocity_scale=1.0, tendon_velocity_filter_alpha=1.0,
-                 include_tendon_velocity=True, **kwargs):
+                 include_tendon_velocity=True, normalized_noise_std=0.0, **kwargs):
         super().__init__(obs_name, group="actor", allow_randomization=False, **kwargs)
         if history_steps < 1 or not 0 <= delay_max_steps <= 2:
             raise ValueError("history_steps >= 1 and delay_max_steps in [0, 2] are required")
         if not imu_names or len(set(imu_names)) != len(imu_names) or any(n not in IMU_NAMES for n in imu_names):
             raise ValueError("imu_names must select unique model IMU names")
-        if any(x < 0 for x in (imu_noise_std, length_noise_std, imu_bias, length_bias)):
+        if any(not np.isfinite(x) or x < 0 for x in
+               (imu_noise_std, length_noise_std, imu_bias, length_bias, normalized_noise_std)):
             raise ValueError("sensor noise and bias must be nonnegative")
-        if len(speed_range) != 2 or not 0 < speed_range[0] <= speed_range[1]:
-            raise ValueError("speed_range must contain positive ordered bounds")
+        if len(speed_range) != 2 or not 0 <= speed_range[0] <= speed_range[1]:
+            raise ValueError("speed_range must contain nonnegative ordered bounds")
         self.imu_names = tuple(imu_names)
         self.history_steps = history_steps
         self.imu_noise_std, self.length_noise_std = imu_noise_std, length_noise_std
+        self.normalized_noise_std = normalized_noise_std
         self.imu_bias, self.length_bias = imu_bias, length_bias
         self.delay_max_steps, self.speed_range = delay_max_steps, tuple(speed_range)
         self.tendon_velocity_scale = tendon_velocity_scale
@@ -101,6 +109,13 @@ class LYTSensorHistory(StatefulObservation):
         self.tendon_ids = model.actuator_trnid[:, 0].copy()
         self.low, self.high = model.actuator_ctrlrange.T.copy()
         self.measurement_dim = len(self.sensor_ids) + model.nu
+        self.measurement_scale = np.concatenate((
+            np.tile([9.81, 9.81, 9.81, 10.0, 10.0, 10.0], len(self.imu_names)),
+            (self.high-self.low)/2))
+        self.measurement_noise_std = np.sqrt(
+            np.concatenate((np.full(len(self.sensor_ids), self.imu_noise_std),
+                            np.full(model.nu, self.length_noise_std)))**2
+            +(self.normalized_noise_std*self.measurement_scale)**2)
         # Frame: IMU + lengths + [velocity] + last_action + command
         velocity_dim = model.nu if self.include_tendon_velocity else 0
         self.frame_dim = self.measurement_dim + velocity_dim + model.nu + 3
@@ -122,9 +137,11 @@ class LYTSensorHistory(StatefulObservation):
         bias, carry = random_uniform(carry, (self.measurement_dim,), -1, 1, backend)
         delay, carry = random_uniform(carry, (), 0, self.delay_max_steps+1, backend)
         speed, carry = random_uniform(carry, (), *self.speed_range, backend)
+        randomized = env._domain_randomizer.enabled
         if env.task == "deepmimic":
             speed = backend.asarray(env.target_speed)
-        state = state.replace(bias=bias*backend.asarray(bias_scale), delay=delay.astype(int), target_speed=speed,
+        state = state.replace(bias=bias*backend.asarray(bias_scale)*randomized,
+                             delay=(delay*randomized).astype(int), target_speed=speed,
                              previous_lengths=backend.zeros(model.nu), tendon_velocity=backend.zeros(model.nu))
         states = carry.observation_states.replace(**{self.name: state})
         return data, carry.replace(observation_states=states)
@@ -133,8 +150,7 @@ class LYTSensorHistory(StatefulObservation):
         state = getattr(carry.observation_states, self.name)
         measurement = backend.concatenate((data.sensordata[self.sensor_ids], data.ten_length[self.tendon_ids]))
         key, subkey = jax.random.split(carry.key)
-        scale = backend.asarray(np.concatenate((np.full(len(self.sensor_ids), self.imu_noise_std),
-                                                np.full(model.nu, self.length_noise_std))))
+        scale = backend.asarray(self.measurement_noise_std)*env._domain_randomizer.enabled
         measurement = measurement + state.bias + backend.asarray(jax.random.normal(subkey, measurement.shape))*scale
         pipeline = backend.concatenate((measurement[None], state.pipeline[:-1]), axis=0)
         pipeline = backend.where(state.initialized, pipeline, backend.broadcast_to(measurement, pipeline.shape))
@@ -201,12 +217,17 @@ class LYTTendonControl(DefaultControl):
         # Initialize to measured length, avoiding a force impulse at RSI reset.
         initial = backend.clip((data.ten_length[self.tendon_ids]-self.norm_act_mean)/self.norm_act_delta, -1, 1)
         delay, carry = random_uniform(carry, (), 0, self.delay_max_steps+1, backend)
-        state = TendonControlState(initial, initial, backend.tile(initial, (3, 1)), delay.astype(int))
+        delay = (delay*env._domain_randomizer.enabled).astype(int)
+        state = TendonControlState(initial, initial, backend.tile(initial, (3, 1)), delay)
         ctrl = self.norm_act_mean + initial*self.norm_act_delta
         if backend == np:
             data.ctrl[:] = ctrl
         else:
             data = data.replace(ctrl=ctrl)
+        randomization = carry.domain_randomizer_state
+        randomization = randomization.replace(control_history=backend.broadcast_to(
+            ctrl, randomization.control_history.shape))
+        carry = carry.replace(domain_randomizer_state=randomization)
         return data, carry.replace(control_func_state=state)
 
     def generate_action(self, env, action, model, data, carry, backend):
@@ -214,14 +235,26 @@ class LYTTendonControl(DefaultControl):
         requested = backend.clip(action, -1, 1)
         if self.mode == "reference_length_residual":
             if env.walking_commands is not None:
-                sensor = carry.observation_states.sensors
-                phase = sensor.phase+sensor.target_speed/env.reference_speed
-                base = reference_at_phase(env.reference_tendon_commands, phase, backend)
+                if env._reward_function.get_name() == "LYTSuperMimicReward":
+                    command = env.obs_container["sensors"].command(env, data, carry, backend)
+                    base = command[-model.nu:]*self.norm_act_delta+self.norm_act_mean
+                else:
+                    from .walking import (walking_gait_speed, walking_reference_command, walking_phase_step,
+                                          STANDING_TRANSITION_SPEED)
+                    sensor = carry.observation_states.sensors
+                    gait_speed = walking_gait_speed(sensor.target_speed, sensor.yaw_rate, env.turn_radius, backend)
+                    phase = sensor.phase+walking_phase_step(
+                        sensor.target_speed, sensor.yaw_rate, sensor.goal_speed, sensor.phase, sensor.walk_blend,
+                        env.reference_speed, env.turn_radius, env.walking_commands["acceleration"], env.dt,
+                        env.walking_stop_phases, env.th.len_trajectory(0), backend)
+                    base = walking_reference_command(env.walking_reference_commands, gait_speed, phase,
+                                                     STANDING_TRANSITION_SPEED, backend, blend=sensor.walk_blend)
             else:
                 index = backend.minimum(carry.traj_state.subtraj_step_no+1, len(env.reference_tendon_commands)-1)
                 base = backend.asarray(env.reference_tendon_commands)[index]
             lengths = base+requested*backend.asarray(self.residual_scale)
             requested = backend.clip((lengths-self.norm_act_mean)/self.norm_act_delta, -1, 1)
+        requested = backend.clip(requested*carry.domain_randomizer_state.tendon_scale, -1, 1)
         # Delay/smooth/rate-limit the complete physical command, including the
         # reference. Sensor history always records that absolute command.
         queue = backend.concatenate((requested[None], state.queue[:-1]), axis=0)
@@ -267,13 +300,24 @@ class LYTInitialState(InitialStateHandler):
             else:
                 qpos = qpos.at[:2].set(xy).at[2].add(surface)
             if env.walking_commands is not None:
-                from .walking import SPEED_RANGE, rotate_quaternion
-                speed, carry = random_uniform(carry, (), *SPEED_RANGE, backend)
+                from .walking import (sample_walking_command_speed, rotate_quaternion, walking_reference_pose,
+                                      walking_reference_height,
+                                      STANDING_TRANSITION_SPEED)
+                speed, carry = sample_walking_command_speed(env, carry, backend)
                 heading, carry = random_uniform(carry, (), -np.pi, np.pi, backend)
                 if env.fixed_start:
                     speed = backend.asarray(env.target_speed)
                     heading = backend.asarray(0.0)
+                if env.walking_commands["initial_stand_time"] > 0:
+                    speed = backend.asarray(0.0)
+                    carry = carry.replace(traj_state=carry.traj_state.replace(
+                        subtraj_step_no=backend.asarray(0, dtype=int),
+                        subtraj_step_no_init=backend.asarray(0, dtype=int)))
+                qpos = walking_reference_pose(qpos, env.standing_qpos, speed, STANDING_TRANSITION_SPEED, backend)
+                height, vertical_velocity = walking_reference_height(env, speed, carry.traj_state.subtraj_step_no, backend)
+                qpos = backend.concatenate((qpos[:2], (height+surface)[None], qpos[3:]))
                 qvel = qvel*(speed/env.reference_speed)
+                qvel = backend.concatenate((qvel[:2], vertical_velocity[None], qvel[3:]))
                 sensor = carry.observation_states.sensors.replace(target_speed=speed)
                 carry = carry.replace(observation_states=carry.observation_states.replace(sensors=sensor))
                 c, s = backend.cos(heading), backend.sin(heading)
@@ -301,24 +345,69 @@ class RandomizationState:
     damping: object
     strength: object
     step: object
+    payload: object
+    gravity: object
+    ground_friction: object
+    tendon_scale: object
+    action_delay: object
+    control_history: object
+    push_remaining: object
+    push_wait: object
+    push_vector: object
+    push_body_id: object
 
 
 class LYTRandomizer(NoDomainRandomization):
     def __init__(self, env, enabled=True, mass_range=(0.85, 1.15), friction_range=(0.6, 1.3),
-                 damping_range=(0.8, 1.2), strength_range=(0.8, 1.2), push_force=40.0, push_interval=250):
+                 damping_range=(0.8, 1.2), strength_range=(0.8, 1.2), push_force=40.0, push_interval=250,
+                 payload_mass_range=(0.0, 0.0), gravity_range=None, ground_friction_range=None,
+                 tendon_length_scale_range=(1.0, 1.0), action_noise_std=0.0, action_delay_ms_range=(0.0, 0.0),
+                 push_force_range=None, push_interval_range=None, push_duration_range=(1, 1)):
         super().__init__(env)
-        self.enabled, self.push_force, self.push_interval = enabled, push_force, push_interval
+        self.enabled = enabled
         self.ranges = (tuple(mass_range), tuple(friction_range), tuple(damping_range), tuple(strength_range))
-        if any(len(r) != 2 or not 0 < r[0] <= r[1] for r in self.ranges) or push_force < 0 or push_interval < 1:
-            raise ValueError("Invalid physical randomization ranges or push configuration")
         self.baseline = {name: getattr(env.model, name).copy() for name in
                          ("body_mass", "body_inertia", "geom_friction", "dof_damping", "actuator_gainprm", "actuator_biasprm")}
+        self.baseline_gravity = env.model.opt.gravity.copy()
         self.root_id = env.model.body("pelvis").id
+        self.push_body_ids = np.flatnonzero(env.model.body_rootid == self.root_id)
         self.parent_ids = env.model.body_parentid.copy()
+        self.ground_ids = np.flatnonzero(env.model.geom_bodyid == 0)
+        self.payload_range = tuple(payload_mass_range)
+        gravity = abs(float(self.baseline_gravity[2]))
+        self.gravity_range = tuple(gravity_range) if gravity_range is not None else (gravity, gravity)
+        self.ground_friction_range = tuple(ground_friction_range) if ground_friction_range is not None else None
+        self.tendon_range = tuple(tendon_length_scale_range)
+        self.action_noise_std = float(action_noise_std)
+        self.delay_ms_range = tuple(action_delay_ms_range)
+        self.force_range = tuple(push_force_range) if push_force_range is not None else (0.0, push_force)
+        self.interval_range = tuple(push_interval_range) if push_interval_range is not None else (push_interval, push_interval)
+        self.duration_range = tuple(push_duration_range)
+        positive_ranges = (*self.ranges, self.gravity_range, self.tendon_range,
+                           self.interval_range, self.duration_range)
+        if self.ground_friction_range is not None:
+            positive_ranges += (self.ground_friction_range,)
+        for bounds in (*positive_ranges, self.payload_range, self.delay_ms_range, self.force_range):
+            if len(bounds) != 2 or not np.isfinite(bounds).all() or not 0 <= bounds[0] <= bounds[1]:
+                raise ValueError("Randomization ranges must have finite, nonnegative, ordered bounds")
+        if (any(bounds[0] <= 0 for bounds in positive_ranges)
+                or any(int(value) != value for bounds in (self.interval_range, self.duration_range,
+                                                         self.delay_ms_range, self.force_range) for value in bounds)
+                or not np.isfinite(self.action_noise_std) or self.action_noise_std < 0):
+            raise ValueError("Physical scales must be positive; push steps, delay ms and force N must be integers; "
+                             "action noise must be nonnegative")
+        self.timestep = env.simulation_dt
+        self.history_size = max(2, int(np.ceil(self.delay_ms_range[1]/1000/self.timestep))+2)
 
     def init_state(self, env, key, model, data, backend):
         return RandomizationState(backend.ones(model.nbody), backend.ones(()), backend.ones(model.nv),
-                                  backend.ones(model.nu), backend.asarray(0, dtype=int))
+                                  backend.ones(model.nu), backend.asarray(0, dtype=int),
+                                  backend.asarray(0.0), backend.asarray(abs(self.baseline_gravity[2])),
+                                  backend.asarray(self.baseline["geom_friction"][self.ground_ids[0], 0]),
+                                  backend.ones(model.nu), backend.asarray(0.0),
+                                  backend.zeros((self.history_size, model.nu)), backend.asarray(0, dtype=int),
+                                  backend.asarray(self.interval_range[0], dtype=int), backend.zeros(3),
+                                  backend.asarray(self.root_id, dtype=int))
 
     def reset(self, env, model, data, carry, backend):
         state = self.init_state(env, carry.key, model, data, backend)
@@ -327,7 +416,18 @@ class LYTRandomizer(NoDomainRandomization):
             for shape, bounds in zip(((model.nbody,), (), (model.nv,), (model.nu,)), self.ranges):
                 value, carry = random_uniform(carry, shape, *bounds, backend)
                 values.append(value)
-            state = RandomizationState(*values, backend.asarray(0, dtype=int))
+            payload, carry = random_uniform(carry, (), *self.payload_range, backend)
+            gravity, carry = random_uniform(carry, (), *self.gravity_range, backend)
+            tendon, carry = random_uniform(carry, (model.nu,), *self.tendon_range, backend)
+            delay_ms, carry = random_integer_inclusive(carry, *self.delay_ms_range, backend)
+            wait, carry = random_uniform(carry, (), self.interval_range[0], self.interval_range[1]+1, backend)
+            state = state.replace(mass=values[0], friction=values[1], damping=values[2], strength=values[3],
+                                  payload=payload, gravity=gravity,
+                                  tendon_scale=tendon, action_delay=delay_ms/1000,
+                                  push_wait=wait.astype(int))
+            if self.ground_friction_range is not None:
+                friction, carry = random_uniform(carry, (), *self.ground_friction_range, backend)
+                state = state.replace(ground_friction=friction)
         carry = carry.replace(domain_randomizer_state=state)
         if backend == np:
             model, data, carry = self._apply(model, data, carry, backend)
@@ -349,6 +449,17 @@ class LYTRandomizer(NoDomainRandomization):
             "actuator_gainprm": backend.asarray(self.baseline["actuator_gainprm"])*s.strength[:, None],
             "actuator_biasprm": backend.asarray(self.baseline["actuator_biasprm"])*s.strength[:, None],
         }
+        gravity = backend.array(self.baseline_gravity)
+        if backend == np:
+            values["body_mass"][self.root_id] += s.payload
+            gravity[2] = -s.gravity
+            if self.ground_friction_range is not None and self.enabled:
+                values["geom_friction"][self.ground_ids, 0] = s.ground_friction
+        else:
+            values["body_mass"] = values["body_mass"].at[self.root_id].add(s.payload)
+            gravity = gravity.at[2].set(-s.gravity)
+            if self.ground_friction_range is not None and self.enabled:
+                values["geom_friction"] = values["geom_friction"].at[self.ground_ids, 0].set(s.ground_friction)
         subtree_mass = backend.array(values["body_mass"])
         for body in range(len(self.parent_ids)-1, 0, -1):
             parent = int(self.parent_ids[body])
@@ -360,8 +471,9 @@ class LYTRandomizer(NoDomainRandomization):
         if backend == np:
             for name, value in values.items():
                 getattr(model, name)[:] = value
+            model.opt.gravity[:] = gravity
         else:
-            model = model.replace(**values)
+            model = model.replace(**values, opt=model.opt.replace(gravity=gravity))
         return model, data, carry
 
     def update(self, env, model, data, carry, backend):
@@ -370,16 +482,85 @@ class LYTRandomizer(NoDomainRandomization):
         if backend != np:
             model, data, carry = self._apply(model, data, carry, backend)
         s = carry.domain_randomizer_state
-        direction, carry = random_uniform(carry, (2,), -1, 1, backend)
-        active = self.enabled & (s.step > 0) & (s.step % self.push_interval == 0)
+        key, subkey = jax.random.split(carry.key)
+        direction = backend.asarray(jax.random.normal(subkey, (3,)))
+        direction = direction/backend.maximum(backend.linalg.norm(direction), 1e-6)
+        carry = carry.replace(key=key)
+        magnitude, carry = random_integer_inclusive(carry, *self.force_range, backend)
+        body_index, carry = random_integer_inclusive(carry, 0, len(self.push_body_ids)-1, backend)
+        sampled_body_id = backend.asarray(self.push_body_ids)[body_index]
+        duration, carry = random_uniform(carry, (), self.duration_range[0], self.duration_range[1]+1, backend)
+        interval, carry = random_uniform(carry, (), self.interval_range[0], self.interval_range[1]+1, backend)
+        active = s.push_remaining > 0
+        start = self.enabled & ~active & (s.push_wait <= 1)
+        body_id = backend.where(start, sampled_body_id, s.push_body_id)
+        vector = backend.where(start, direction*magnitude, backend.where(active, s.push_vector, 0.0))
+        remaining = backend.where(start, duration.astype(int)-1, backend.maximum(s.push_remaining-1, 0))
+        wait = backend.where(start, interval.astype(int), backend.where(active, s.push_wait, s.push_wait-1))
         forces = backend.zeros((model.nbody, 6))
         if backend == np:
-            forces[self.root_id, :2] = direction*self.push_force*active
+            forces[body_id, :3] = vector
             data.xfrc_applied[:] = forces
         else:
-            forces = forces.at[self.root_id, :2].set(direction*self.push_force*active)
+            forces = forces.at[body_id, :3].set(vector)
             data = data.replace(xfrc_applied=forces)
-        return model, data, carry.replace(domain_randomizer_state=s.replace(step=s.step+1))
+        return model, data, carry.replace(domain_randomizer_state=s.replace(
+            step=s.step+1, push_remaining=remaining, push_wait=wait, push_vector=vector,
+            push_body_id=body_id))
+
+    def update_action(self, env, action, model, data, carry, backend):
+        if not self.enabled or self.action_noise_std == 0:
+            return action, carry
+        key, subkey = jax.random.split(carry.key)
+        action = backend.clip(action+backend.asarray(jax.random.normal(subkey, action.shape))*self.action_noise_std, -1, 1)
+        return action, carry.replace(key=key)
+
+    def simulate(self, env, model, data, carry, backend):
+        """Apply delayed controls at their arrival time within each physics tick."""
+        from mujoco import mjx
+        if self.delay_ms_range[1] == 0:
+            if backend == np:
+                mujoco.mj_step(model, data, env._n_substeps)
+            else:
+                data = jax.lax.fori_loop(0, env._n_substeps, lambda _, x: mjx.step(model, x), data)
+            return data, carry
+        state = carry.domain_randomizer_state
+        command = backend.array(data.ctrl)
+        ticks = backend.floor(state.action_delay/self.timestep).astype(int)
+        remainder = state.action_delay-ticks*self.timestep
+
+        def step(_, runner):
+            data, history = runner
+            history = backend.concatenate((command[None], history[:-1]), axis=0)
+            before, after = history[ticks+1], history[ticks]
+            first_dt = backend.where(remainder > 0, remainder, self.timestep/2)
+            first_ctrl = backend.where(remainder > 0, before, after)
+            if backend == np:
+                model.opt.timestep = float(first_dt)
+                data.ctrl[:] = first_ctrl
+                mujoco.mj_step(model, data)
+                model.opt.timestep = float(self.timestep-first_dt)
+                data.ctrl[:] = after
+                mujoco.mj_step(model, data)
+            else:
+                first_model = model.replace(opt=model.opt.replace(timestep=first_dt))
+                second_model = model.replace(opt=model.opt.replace(timestep=self.timestep-first_dt))
+                data = mjx.step(first_model, data.replace(ctrl=first_ctrl))
+                data = mjx.step(second_model, data.replace(ctrl=after))
+            return data, history
+
+        if backend == np:
+            history = state.control_history
+            try:
+                for i in range(env._n_substeps):
+                    data, history = step(i, (data, history))
+            finally:
+                model.opt.timestep = self.timestep
+        else:
+            # Keep the same integration steps when randomization is disabled;
+            # zero delay applies the current command in both halves.
+            data, history = jax.lax.fori_loop(0, env._n_substeps, step, (data, state.control_history))
+        return data, carry.replace(domain_randomizer_state=state.replace(control_history=history))
 
 
 def motion_tracking_errors(env, data, carry, backend):
@@ -431,7 +612,14 @@ class LYTTerminal(TerminalStateHandler):
         if self.reference_height:
             carry = env._additional_carry if carry is None else carry
             ref = env.th.get_current_traj_data(carry, backend)
-            height = data.qpos[2]-ref.qpos[2]+self.nominal_root_height
+            reference_height = ref.qpos[2]
+            if env.walking_commands is not None:
+                from .walking import walking_gait_speed, walking_reference_height
+                sensor = carry.observation_states.sensors
+                gait_speed = walking_gait_speed(sensor.reward_speed, sensor.reward_yaw_rate, env.turn_radius, backend)
+                reference_height, _ = walking_reference_height(
+                    env, gait_speed, sensor.phase, backend, blend=sensor.reward_walk_blend)
+            height = data.qpos[2]-reference_height+self.nominal_root_height
         # z projection of pelvis local z for wxyz quaternion.
         upright = 1-2*(data.qpos[4]**2+data.qpos[5]**2)
         invalid = ~backend.all(backend.isfinite(data.qpos)) | ~backend.all(backend.isfinite(data.qvel))
@@ -476,7 +664,7 @@ class LYTReward(Reward):
 
     def __init__(self, env, pose_scale=2.0, velocity_scale=0.1, foot_scale=40.0,
                  root_scale=20.0, root_velocity_scale=4.0, action_rate_weight=0.02,
-                 weights=None, flight_penalty_weight=1.0):
+                 weights=None, flight_penalty_weight=1.0, foot_impact_penalty_coef=0.05):
         super().__init__(env)
         self.task = env.task
         self.pose_scale, self.velocity_scale = pose_scale, velocity_scale
@@ -491,7 +679,8 @@ class LYTReward(Reward):
         if unknown:
             raise ValueError(f"Unknown reward weights {sorted(unknown)}")
         for name, value in (*((f"weights.{k}", v) for k, v in weights.items()),
-                            ("flight_penalty_weight", flight_penalty_weight)):
+                            ("flight_penalty_weight", flight_penalty_weight),
+                            ("foot_impact_penalty_coef", foot_impact_penalty_coef)):
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
         total = sum(weights.values())
@@ -500,6 +689,7 @@ class LYTReward(Reward):
         # Normalized so that exact reference tracking earns 1 per step.
         self.weights = {name: float(weights[name])/total for name in self.TRACKING_TERMS}
         self.flight_penalty_weight = flight_penalty_weight
+        self.foot_impact_penalty_coef = foot_impact_penalty_coef
 
     def __call__(self, state, action, next_state, absorbing, info, env, model, data, carry, backend):
         control = carry.control_func_state
@@ -537,9 +727,9 @@ class LYTReward(Reward):
             terms = {"pose": pose, "velocity": velocity, "foot": foot, "root": root,
                      "root_velocity": root_velocity, "contact": contact, "footstep": landing}
             tracking = sum(self.weights[name]*terms[name] for name in self.TRACKING_TERMS)
-            # Nonnegative, so ending the episode never beats continuing to track.
             reward = backend.maximum(tracking-smooth, 0.0)
-        return backend.where(absorbing, 0.0, reward), carry
+        impact = foot_impact_penalty(foot_force_ratio(env, data, carry, backend), backend)
+        return backend.where(absorbing, 0.0, reward)-self.foot_impact_penalty_coef*impact, carry
 
 
 for component in (LYTSensorHistory, LYTTendonControl, LYTInitialState, LYTRandomizer, LYTTerminal, LYTReward):

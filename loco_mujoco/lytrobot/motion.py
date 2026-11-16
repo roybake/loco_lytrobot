@@ -70,6 +70,14 @@ def reference_frame_times(knee_angles, frequency, slowdown=None):
     }
 
 
+def couple_reference_joints(model, poses):
+    for kind, child, parent, coefficients in zip(model.eq_type, model.eq_obj1id,
+                                                model.eq_obj2id, model.eq_data):
+        if kind == mujoco.mjtEq.mjEQ_JOINT and parent >= 0:
+            poses[..., model.jnt_qposadr[child]] = np.polynomial.polynomial.polyval(
+                poses[..., model.jnt_qposadr[parent]], coefficients[:5])
+
+
 def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
               preserve_root_xy_velocity=False, knee_flexion_slowdown=None, loop=False):
     """Resample an endpoint-inclusive clip; walking repeats its full duration."""
@@ -161,9 +169,11 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
         raise ValueError(f"{path}: motion exceeds physical joint limits: {list(violations)}. "
                          "Use reference.clip_to_joint_limits=true to explicitly project the reference; "
                          "review the audit before long training.")
+    # Servo ctrlrange bounds target lengths, not reference poses. Keep the
+    # gait geometry intact; the controller clips and rate-limits commands.
     q[:, :3] += np.asarray(offset)
     # Recompute tangent velocities after interpolation/projection; copying the
-    # source velocities would disagree with the constrained reference.
+    # source velocities would disagree with the resampled reference.
     source_velocity = interp1d(times, v, axis=0)(target)
     v = np.empty((len(q), model.nv))
     for i in range(len(q)):

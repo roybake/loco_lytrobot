@@ -6,8 +6,6 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
-from .walking import SPEED_RANGE
-
 
 class PolicyViewer:
     def __init__(self, envs):
@@ -80,9 +78,8 @@ class KeyboardPolicyViewer:
     def __init__(self, envs):
         self.envs = list(envs)
         self.env = self.envs[0]
-        self.speed = self.env.target_speed
+        self.speed = self.env.walking_commands["walking_speed_range"][0]
         self.yaw_rate = 0.0
-        self.heading_delta = 0.0
         self.pressed = set()
         self.cursor = (0.0, 0.0)
         columns = int(np.ceil(np.sqrt(len(envs))))
@@ -117,31 +114,34 @@ class KeyboardPolicyViewer:
             return
         if action == glfw.PRESS:
             self.pressed.add(key)
-            if key in (glfw.KEY_UP, glfw.KEY_DOWN):
-                self.speed = float(np.clip(self.speed+(0.02 if key == glfw.KEY_UP else -0.02), *SPEED_RANGE))
-            else:
-                self.heading_delta += np.deg2rad(5)*(1 if key == glfw.KEY_LEFT else -1)
         elif action == glfw.RELEASE:
             self.pressed.discard(key)
 
     def focus_event(self, window, focused):
         if not focused:
             self.pressed.clear()
-            self.heading_delta = 0.0
 
-    def update_commands(self, dt):
+    def update_commands(self):
         glfw.poll_events()
         settings = self.env.walking_commands
+        minimum, maximum = settings["walking_speed_range"]
+        if not self.pressed:
+            # Restart every walk from the lower bound. The environment jumps
+            # directly to it instead of ramping through 0..0.6.
+            self.speed = float(minimum)
+            self.yaw_rate = 0.0
+            return 0.0, 0.0
         speed_direction = int(glfw.KEY_UP in self.pressed)-int(glfw.KEY_DOWN in self.pressed)
+        self.speed = float(np.clip(self.speed+speed_direction*settings["acceleration"]*self.env.dt,
+                                   minimum, maximum))
+        # Holding Down after reaching the minimum is a stop request. The next
+        # Up press restarts immediately at the minimum walking speed.
+        if speed_direction < 0 and self.speed <= minimum + 1e-9:
+            self.yaw_rate = 0.0
+            return 0.0, 0.0
         turn_direction = int(glfw.KEY_LEFT in self.pressed)-int(glfw.KEY_RIGHT in self.pressed)
-        self.speed = float(np.clip(self.speed+speed_direction*settings["acceleration"]*dt, *SPEED_RANGE))
-        desired_turn = turn_direction*settings["max_yaw_rate"]
-        delta = settings["yaw_acceleration"]*dt
-        self.yaw_rate = (float(self.yaw_rate+np.clip(desired_turn-self.yaw_rate, -delta, delta))
-                         if turn_direction else 0.0)
-        command = (self.speed, self.yaw_rate, self.heading_delta)
-        self.heading_delta = 0.0
-        return command
+        self.yaw_rate = turn_direction*settings["max_yaw_rate"]
+        return self.speed, self.yaw_rate
 
     def mouse_move(self, window, x, y):
         dx, dy = x-self.cursor[0], y-self.cursor[1]
@@ -183,11 +183,14 @@ class KeyboardPolicyViewer:
             viewport = mujoco.MjrRect(0, 0, width, height)
             mujoco.mjr_render(viewport, self.scene, self.context)
             actual = float(np.linalg.norm(self.env._data.qvel[:2]))
-            heading = float(np.rad2deg(self.env._additional_carry.observation_states.sensors.heading))
+            command = self.env._additional_carry.observation_states.sensors
+            heading = float(np.rad2deg(command.heading))
+            minimum_speed, maximum_speed = self.env.walking_commands["walking_speed_range"]
             mujoco.mjr_overlay(mujoco.mjtFont.mjFONT_NORMAL, mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                viewport, "Target speed\nActual speed\nHeading\nYaw rate\nUp / Down\nLeft / Right\nEsc",
-                f"{self.speed:.2f} m/s [0.60, 1.28]\n{actual:.2f} m/s\n{heading:.1f} deg\n"
-                f"{self.yaw_rate:.2f} rad/s\nSpeed (hold to accelerate/decelerate)\nTurn (hold for continuous turn)\nClose",
+                viewport, "Selected speed\nCommand speed\nActual speed\nHeading\nYaw rate\nUp / Down\nUp + Down\nLeft / Right\nRelease arrows\nEsc",
+                f"{self.speed:.2f} m/s [{minimum_speed:.2f}, {maximum_speed:.2f}]\n"
+                f"{float(command.target_speed):.2f} m/s\n{actual:.2f} m/s\n{heading:.1f} deg\n"
+                f"{float(command.yaw_rate):.2f} rad/s\nAdjust speed; Down at min stops\nHold selected speed\nHold to walk and turn\nDecelerate to stand\nClose",
                 self.context)
             glfw.swap_buffers(self.window)
         return self.is_running()

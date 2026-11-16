@@ -250,7 +250,7 @@ class Mujoco:
 
             # main mujoco step, runs the sim for n_substeps
             self._data.ctrl[self._action_indices] = ctrl_action
-            mujoco.mj_step(self._model, self._data, self._n_substeps)
+            self._data, carry = self._simulation_step(self._model, self._data, carry)
 
         # modify data during simulation, after main step (does nothing by default)
         self._data, carry = self._simulation_post_step(self._model, self._data, carry)
@@ -527,6 +527,10 @@ class Mujoco:
         model, data, carry = self._terrain.update(self, model, data, carry, np)
         model, data, carry = self._domain_randomizer.update(self, model, data, carry, np)
         return model, data, carry
+
+    def _simulation_step(self, model, data, carry):
+        mujoco.mj_step(model, data, self._n_substeps)
+        return data, carry
 
     def _simulation_post_step(self, model: MjModel,
                               data: MjData,

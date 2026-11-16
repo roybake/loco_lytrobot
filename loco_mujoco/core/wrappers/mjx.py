@@ -28,8 +28,9 @@ class LocoMjxWrapper:
 
     def step(self, state, action):
         next_state = self.env.mjx_step(state, action)
-        next_obs = jnp.where(next_state.done, next_state.additional_carry.final_observation, next_state.observation)
-        return (next_obs, next_state.reward, next_state.absorbing, next_state.done,
+        # The next action must observe the same (possibly reset) physics state.
+        # Terminal observations remain available separately for bootstrapping.
+        return (next_state.observation, next_state.reward, next_state.absorbing, next_state.done,
                 next_state.info, next_state)
 
 
@@ -103,6 +104,8 @@ class SummaryMetrics:
     max_timestep: int = 0.0
     mean_step_reward: float = 0.0
     completed_episodes: int = 0
+    mean_speed_error: float = float("nan")
+    survival_rate: float = float("nan")
 
 
 @struct.dataclass
@@ -157,6 +160,7 @@ class LogWrapper(BaseWrapper):
 class NStepWrapperState(BaseWrapperState):
     env_state: MjxState
     observation_buffer: jnp.ndarray
+    final_observation: jnp.ndarray
 
 
 class NStepWrapper(BaseWrapper):
@@ -178,8 +182,8 @@ class NStepWrapper(BaseWrapper):
         obs, env_state = self.env.reset(rng_key)
         observation_buffer = jnp.tile(jnp.zeros_like(obs), (self.n_steps, 1))
         observation_buffer = observation_buffer.at[-1].set(obs)
-        state = NStepWrapperState(env_state, observation_buffer)
         obs = jnp.reshape(observation_buffer, (-1,))
+        state = NStepWrapperState(env_state, observation_buffer, obs)
         return obs, state
 
     def step(self, state: NStepWrapperState, action: Union[int, float]):
@@ -190,8 +194,11 @@ class NStepWrapper(BaseWrapper):
         # add observation to the buffer
         observation_buffer = state.observation_buffer
         observation_buffer = jnp.roll(observation_buffer, shift=-1, axis=0)
+        final_observation = observation_buffer.at[-1].set(env_state.final_observation).reshape(-1)
         observation_buffer = observation_buffer.at[-1].set(next_observation)
-        state = NStepWrapperState(env_state, observation_buffer)
+        reset_buffer = jnp.zeros_like(observation_buffer).at[-1].set(next_observation)
+        observation_buffer = jnp.where(done, reset_buffer, observation_buffer)
+        state = NStepWrapperState(env_state, observation_buffer, final_observation)
         next_observation = jnp.reshape(observation_buffer, (-1,))
 
         return next_observation, reward, absorbing, done, info, state
