@@ -85,7 +85,7 @@ def test_control_frequency_rejects_inconsistent_simulation_clock():
 
 
 def test_reference_selection_limits_and_fixed_stair_world_pose(walk_env, stair_env):
-    assert Path(walk_env.reference_audit["clips"][0]["source"]).name == "walk_1p0mps_40hz.npz"
+    assert Path(walk_env.reference_audit["clips"][0]["source"]).name == "walking_cycle.npz"
     assert Path(stair_env.reference_audit["clips"][0]["source"]).name == "stairs_supported.npz"
     for env in (walk_env, stair_env):
         q = np.asarray(env.th.traj.data.qpos)
@@ -105,7 +105,7 @@ def test_reference_selection_limits_and_fixed_stair_world_pose(walk_env, stair_e
     assert stair_env.reference_audit["clips"][0]["root_x_offset_m"] == pytest.approx(-0.39)
     assert stair_env._data.qpos[0] == pytest.approx(0.30275596 - 0.39, abs=1e-4)
     assert stair_env.model.nhfield == 0  # Original stairs, no entrance aprons.
-    with np.load(ROBOT_ROOT / "reference_data" / "walk_1p0mps_40hz.npz", allow_pickle=True) as original:
+    with np.load(ROBOT_ROOT / "reference_data" / "prepared" / "walking_cycle.npz") as original:
         np.testing.assert_allclose(walk_env.th.traj.data.qpos[0, :7], original["qpos"][0, :7], atol=1e-6)
 
 
@@ -157,7 +157,14 @@ def test_stair_reference_keeps_original_poses_and_timing(stair_env):
     rows = np.rint(steps/frequency/env.dt).astype(int)
     np.testing.assert_allclose(q[rows, :7], original[steps, :7], atol=1e-6)
     for i, name in enumerate(names[1:], 1):
-        np.testing.assert_allclose(q[rows, env.model.joint(name).qposadr[0]], original[steps, 6+i], atol=1e-6)
+        expected = original[steps, 6+i]
+        joint = env.model.joint(name).id
+        for kind, child, parent, coefficients in zip(
+                env.model.eq_type, env.model.eq_obj1id, env.model.eq_obj2id, env.model.eq_data):
+            if kind == mujoco.mjtEq.mjEQ_JOINT and child == joint and parent >= 0:
+                parent_column = 6 + names.index(env.model.joint(parent).name)
+                expected = np.polynomial.polynomial.polyval(original[steps, parent_column], coefficients[:5])
+        np.testing.assert_allclose(q[rows, env.model.joint(name).qposadr[0]], expected, atol=1e-6)
     assert report["keyframe_duration_s"] == pytest.approx((len(original)-1)/frequency)
     assert (env.th.len_trajectory(0)-1)*env.dt == pytest.approx(report["playback_duration_s"])
     assert env.info.horizon*env.dt > report["keyframe_duration_s"]

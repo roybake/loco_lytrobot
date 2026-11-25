@@ -24,7 +24,6 @@ from .env import LYTRobot
 from .checkpoints import checkpoint_run_directory, load_checkpoint, resolve_checkpoint, timed_directory
 from .preview import KeyboardPolicyViewer, PolicyViewer
 from .components import motion_tracking_errors
-from .supermimic_task import body_kinematics
 
 
 def load_evaluation_policy(checkpoint, num_robots=1):
@@ -122,19 +121,6 @@ class EvaluationEpisode:
             self.up_complete |= bool(env._data.qpos[0] >= 3.716708815217782 and not self.absorbing)
             self.down_complete |= bool(self.up_complete and env._data.qpos[0] >= 6.873168815217782
                                        and not self.absorbing)
-        elif env._reward_function.get_name() == "LYTSuperMimicReward":
-            objective = env._reward_function
-            positions, rotations, _, _ = objective.body_motion(env._data, np)
-            reference_state = objective.reference_state(env, env._data, env._additional_carry, np)
-            reference = body_kinematics(reference_state, objective.kinematics, np)[0]
-            errors = objective.termination_errors(env, env._data, env._additional_carry, np)
-            self.root_error.append(float(errors[0]))
-            self.joint_error.append((env._data.qpos-reference_state[:env.model.nq])[env.tracking_qpos_indices].copy())
-            feet = objective.foot_indices
-            self.foot_error.append(np.linalg.norm(positions[feet]-reference[feet], axis=-1))
-            thresholds = env._terminal_state_handler.thresholds
-            self.route_failed |= bool(errors[0] > thresholds[0])
-            self.motion_failed |= bool(np.any(errors[1:] > thresholds[1:]))
 
     def result(self, stop_reason=None):
         env = self.env
@@ -154,12 +140,9 @@ class EvaluationEpisode:
         if stop_reason is not None:
             termination_reason = stop_reason
         elif self.absorbing:
-            if env._reward_function.get_name() == "LYTSuperMimicReward" and not fell:
-                termination_reason = "tracking_failed"
-            else:
-                termination_reason = ("insufficient_progress" if env.walking_commands is not None
-                                      and env._additional_carry.observation_states.sensors.stalled and not fell
-                                      else "health_failed")
+            termination_reason = ("insufficient_progress" if env.walking_commands is not None
+                                  and env._additional_carry.observation_states.sensors.stalled and not fell
+                                  else "health_failed")
         elif env.task == "deepmimic" and env._additional_carry.traj_state.subtraj_step_no >= env.th.len_trajectory(0)-1:
             termination_reason = "reference_complete"
         else:
@@ -167,8 +150,7 @@ class EvaluationEpisode:
         return {"robot_id": self.robot_index+1, "episode": self.seed+1,
                 "steps": self.steps_done, "return": self.episode_return, "fell": fell,
                 "termination_reason": termination_reason,
-                "tracking_failed": (self.route_failed or self.motion_failed)
-                    if env._reward_function.get_name() == "LYTSuperMimicReward" else self.route_failed,
+                "tracking_failed": self.route_failed,
                 "route_failed": self.route_failed, "motion_failed": self.motion_failed,
                 "distance_m": float(final[0]-self.initial[0]), "success": success,
                 "interrupted": stop_reason is not None,
@@ -275,11 +257,12 @@ def record_best_video(checkpoint, output, episodes=5):
     if episodes < 2:
         raise ValueError("Best video selection requires at least two evaluation episodes")
     checkpoint, output = Path(checkpoint).resolve(), Path(output).resolve()
-    config, apply, _ = load_evaluation_policy(checkpoint)
+    config, apply, saved_contract = load_evaluation_policy(checkpoint)
     env_config = OmegaConf.to_container(config.environment, resolve=True)
-    env_config["fixed_start"] = True
+    env_config["fixed_start"] = config.environment.get("reward_type") not in (
+        "LYTWalkingReward", "LYTReferenceWalkingReward")
     output.parent.mkdir(parents=True, exist_ok=True)
-    env = LYTRobot(**env_config, headless=True)
+    env = LYTRobot(**env_config, policy_contract=saved_contract, headless=True)
     results, best = [], None
     try:
         limit = (int(env.th.len_trajectory(0))+10 if env.task == "deepmimic"
@@ -290,7 +273,7 @@ def record_best_video(checkpoint, output, episodes=5):
                 candidate = staging / "episode.mp4"
                 episode = EvaluationEpisode(env, apply, 0, int(config.seed)+index, limit, None, None)
                 fell = bool(env._terminal_state_handler.health_failed(env, env._data, np))
-                video = EvaluationVideo([env], candidate, fps=30, width=1920, height=1080)
+                video = EvaluationVideo([env], candidate, fps=60, width=1920, height=1080)
                 try:
                     video.capture()
                     while not episode.finished:
@@ -324,7 +307,7 @@ def record_best_video(checkpoint, output, episodes=5):
 
 
 def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False, terrain=None,
-             record=True, output=None, checkpoint_kind="best", video_fps=30, until_closed=False,
+             record=True, output=None, checkpoint_kind="best", video_fps=60, until_closed=False,
              num_robots=1, keyboard=False):
     if episodes < 1:
         raise ValueError("episodes must be positive")
@@ -342,7 +325,8 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
     commanded_walking = config.environment.get("walking_commands") is not None
     keyboard = keyboard or (render and commanded_walking)
     walking_contract = saved_contract.get("walking_commands", {}) if saved_contract is not None else {}
-    translation_only_gait = bool(walking_contract) and "turn_radius_m" not in walking_contract
+    translation_only_gait = (bool(walking_contract) and saved_contract["control_mode"] == "reference_length_residual"
+                             and "turn_radius_m" not in walking_contract)
     if translation_only_gait:
         # Without a turn radius, gait speed is the forward command alone.
         saved_contract = {**saved_contract, "walking_commands": {**walking_contract, "turn_radius_m": 0.0}}
@@ -351,7 +335,7 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
         with np.load(checkpoint_run_directory(checkpoint) / "control_reference.npz") as reference:
             reference_commands = reference["commands_m"]
     if keyboard and not commanded_walking:
-        raise ValueError("Keyboard control requires a commanded walking checkpoint (amp_command or supermimic)")
+        raise ValueError("Keyboard control requires a commanded walking checkpoint")
     terrains = ["flat", "slope_up", "slope_down", "rough"] if task == "amp" else ["stairs"]
     if commanded_walking:
         terrains = ["flat"]
@@ -404,7 +388,7 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                     environments[kind] = []
                     from .train import observation_contract
                     for _ in range(num_robots):
-                        env = LYTRobot(**env_config, headless=True)
+                        env = LYTRobot(**env_config, policy_contract=saved_contract, headless=True)
                         environments[kind].append(env)
                         if translation_only_gait:
                             env.turn_radius = 0.0
@@ -498,7 +482,7 @@ def main():
     parser.add_argument("--output", help="Optional report JSON path; videos are saved inside the selected run")
     parser.add_argument("--checkpoint-kind", choices=("best", "latest"), default="best")
     parser.add_argument("--no-video", action="store_true", help="Skip video recording for metric-only evaluation")
-    parser.add_argument("--video-fps", type=int, default=30)
+    parser.add_argument("--video-fps", type=int, default=60)
     parser.add_argument("--best-video-output", help="Select one complete 1080p episode without a fall for training")
     args = parser.parse_args()
     if args.best_video_output is not None:

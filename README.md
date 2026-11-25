@@ -1,6 +1,6 @@
 # 任务训练与测试命令
 
-训练统一使用 MJX-Warp 后端，启动日志会显示 `[仿真] MJX-warp`。
+`scripts/train.py` 使用 MJX-Warp 后端，启动日志会显示 `[仿真] MJX-warp`。
 上下楼梯训练使用 `robot/MJCFmodel_stair.xml`（包含楼梯和平台），其余训练使用 `robot/MJCFmodelfinal.xml`；评估使用对应任务的同一模型。
 依赖为 MuJoCo / MJX 3.14 及以上、JAX CUDA 12、PyTorch CUDA 12.9 和 Warp 1.17.0 的官方 CUDA 13.0 构建。
 训练环境为 Linux x86-64，需要 NVIDIA 580 或更新驱动。
@@ -26,28 +26,25 @@ JAX_PLATFORMS=cpu .venv/bin/python scripts/evaluate.py runs/amp --num-robots 4 -
 
 ## SuperMimic 平地行走：先站立，再平滑起步
 
-```bash
-cd /home/yeah/code/loco-mujoco
-.venv/bin/python scripts/train.py --config supermimic
-```
-
-
-### 键盘评估
+### 训练
 
 ```bash
-.venv/bin/python scripts/evaluate.py runs/supermimic/1027-13:33/best.onnx --terrain flat --keyboard --num-robots 4
+cd /home/yeah/code/loco-mujoco/supermimic_training
+TORCHINDUCTOR_COMPILE_THREADS=4 uv run --locked python train.py
 ```
 
+### 测试
 
-### 继续训练与导出
+把 `<运行目录>` 换成训练终端打印的 `runs/` 下的实际目录名。
 
 ```bash
-.venv/bin/python scripts/train.py --resume runs/supermimic
-.venv/bin/python -m loco_mujoco.lytrobot.deploy runs/supermimic --output runs/supermimic_export
-```
+cd /home/yeah/code/loco-mujoco/supermimic_training
+# 自动评估并保存视频
+uv run --locked python evaluate.py "supermimic_training/runs/1124-14:08/best.pt" --video "supermimic_training/runs/1124-14:08/best.pt"
+uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
+  "supermimic_training/runs/1125-10:36/latest.pt" --keyboard
 
-继续训练恢复 Actor、Critic、世界模型、归一化统计、优化器和训练进度，从新的站立回合开始采集数据。
-导出的 `sensor_policy.py` 使用 NumPy，执行相同的站立起步、速度渐变和停车流程。
+```
 
 ## 转身、变速与停车站立：0–1.4 m/s
 
@@ -122,7 +119,7 @@ mean_speed_error
 
 ```bash
 cd /home/yeah/code/loco-mujoco
-.venv/bin/python scripts/evaluate.py runs/amp_command/1112-11:58/best.onnx --terrain flat --keyboard --no-video
+.venv/bin/python scripts/evaluate.py runs/amp_command/1118-17:30/best.onnx --terrain flat --keyboard --no-video
 ```
 
 点击 MuJoCo 窗口使其获得焦点后操作，初始零速站立：

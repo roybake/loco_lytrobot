@@ -12,7 +12,6 @@ from flax import struct
 import flax
 import flax.linen as nn
 import optax
-import distrax
 
 from loco_mujoco.algorithms import (JaxRLAlgorithmBase, AgentConfBase, AgentStateBase,
                                     ActorCritic, FullyConnectedNet, Transition, TrainState,
@@ -31,6 +30,7 @@ class GailSummaryMetrics(SummaryMetrics):
     mean_amp_reward_weighted: float = 0.0
     std_task_reward_weighted: float = 0.0
     std_amp_reward_weighted: float = 0.0
+    policy_kl: float = float("nan")
     approx_kl: float = float("nan")
     clip_fraction: float = float("nan")
     value_loss: float = float("nan")
@@ -357,30 +357,18 @@ class GAILJax(JaxRLAlgorithmBase):
             advantages, targets = _calculate_gae(
                 traj_batch._replace(reward=task_weighted+amp_weighted), last_val)
 
-            # Keep the rollout distribution fixed for analytic Gaussian KL.
-            rollout_policy, _ = network.apply(
-                {'params': train_state.params, 'run_stats': train_state.run_stats}, traj_batch.obs)
-            rollout_mean = rollout_policy.mean()
-            rollout_std = jnp.exp(train_state.params["log_std"])
-
-            # UPDATE ACTOR & CRITIC NETWORK
-            # target_kl is an optional epoch-level guard. A per-minibatch
-            # comparison against the rollout policy is cumulative and rejects
-            # almost every update when action standard deviations are small.
-            target_kl = config.get("target_kl", None)
-            if target_kl is not None:
-                target_kl = float(target_kl)
-                if target_kl <= 0:
-                    target_kl = None
-
-            def _rollout_policy_kl(params, run_stats):
-                pi, _ = network.apply({'params': params, 'run_stats': run_stats}, traj_batch.obs)
-                old_pi = distrax.MultivariateNormalDiag(rollout_mean, rollout_std)
-                return jnp.mean(old_pi.kl_divergence(pi))
+            target_kl = float(config.get("target_kl") or 0.0)
+            if target_kl > 0:
+                rollout_policy, _ = network.apply(
+                    {'params': train_state.params, 'run_stats': train_state.run_stats}, traj_batch.obs)
+            batch_size = config.minibatch_size * config.num_minibatches
+            assert batch_size == config.num_steps * config.num_envs
+            batch = jax.tree.map(lambda x: x.reshape((batch_size,) + x.shape[2:]),
+                                 (traj_batch, advantages, targets))
 
             def _update_epoch(update_state, unused):
                 def _update_minbatch(train_state, batch_info):
-                    minibatch, minibatch_advantages, minibatch_targets, minibatch_mean = batch_info
+                    minibatch, minibatch_advantages, minibatch_targets = batch_info
 
                     def _loss_fn(params, traj_batch, gae, targets):
                         # RERUN NETWORK
@@ -415,67 +403,43 @@ class GAILJax(JaxRLAlgorithmBase):
                         loss_actor = loss_actor.mean()
                         entropy = pi.entropy().mean()
 
-                        total_loss = (
+                        return (
                             loss_actor
                             + config.vf_coef * value_loss
                             - config.ent_coef * entropy
                         )
-                        old_pi = distrax.MultivariateNormalDiag(minibatch_mean, rollout_std)
-                        policy_kl = jnp.mean(old_pi.kl_divergence(pi))
-                        return total_loss, policy_kl
 
-                    grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
-                    (_, policy_kl), grads = grad_fn(
+                    grads = jax.grad(_loss_fn)(
                         train_state.params, minibatch, minibatch_advantages, minibatch_targets)
                     candidate = train_state.apply_gradients(grads=grads)
                     params = dict(candidate.params)
                     params["log_std"] = jnp.clip(params["log_std"],
                                                 jnp.log(network.min_action_std),
                                                 jnp.log(network.max_action_std))
-                    candidate = candidate.replace(params=params)
-                    return candidate, policy_kl
+                    return candidate.replace(params=params), None
 
                 train_state, update_active, rng = update_state
-                rng, _rng = jax.random.split(rng)
-                batch_size = config.minibatch_size * config.num_minibatches
-                assert (
-                    batch_size == config.num_steps * config.num_envs
-                ), "batch size must be equal to number of steps * number of envs"
-                permutation = jax.random.permutation(_rng, batch_size)
-                batch = (traj_batch, advantages, targets, rollout_mean)
-                batch = jax.tree.map(
-                    lambda x: x.reshape((batch_size,) + x.shape[2:]), batch
-                )
-                shuffled_batch = jax.tree.map(
-                    lambda x: jnp.take(x, permutation, axis=0), batch
-                )
-                minibatches = jax.tree.map(
-                    lambda x: jnp.reshape(
-                        x, [config.num_minibatches, -1] + list(x.shape[1:])
-                    ),
-                    shuffled_batch,
-                )
+                rng, epoch_key = jax.random.split(rng)
 
-                if target_kl is None:
-                    def _run_epoch(state):
-                        state, _ = jax.lax.scan(_update_minbatch, state, minibatches)
-                        return state, jnp.asarray(0.0)
-                else:
-                    def _run_epoch(state):
-                        state, _ = jax.lax.scan(_update_minbatch, state, minibatches)
-                        return state, _rollout_policy_kl(state.params, state.run_stats)
+                def _run_epoch(state):
+                    permutation = jax.random.permutation(epoch_key, batch_size)
+                    minibatches = jax.tree.map(
+                        lambda x: x[permutation].reshape(
+                            (config.num_minibatches, config.minibatch_size) + x.shape[1:]), batch)
+                    candidate, _ = jax.lax.scan(_update_minbatch, state, minibatches)
+                    if target_kl <= 0:
+                        return candidate, jnp.asarray(True)
+                    policy, _ = network.apply(
+                        {'params': candidate.params, 'run_stats': candidate.run_stats}, traj_batch.obs)
+                    kl = jnp.mean(rollout_policy.kl_divergence(policy))
+                    accepted = jnp.isfinite(kl) & (kl <= target_kl)
+                    # Commit both the parameters and the optimizer state only within the KL limit.
+                    return jax.lax.cond(accepted, lambda: candidate, lambda: state), accepted
 
-                train_state, epoch_kl = jax.lax.cond(
+                train_state, update_active = jax.lax.cond(
                     update_active, _run_epoch,
-                    lambda state: (state, jnp.asarray(0.0)), train_state)
-                if target_kl is None:
-                    continue_updates = update_active
-                else:
-                    # Standard PPO early stop: check once per epoch, after
-                    # all minibatches of that epoch have been applied.
-                    continue_updates = (update_active & jnp.isfinite(epoch_kl)
-                                        & (epoch_kl <= target_kl))
-                return (train_state, continue_updates, rng), epoch_kl
+                    lambda state: (state, jnp.asarray(False)), train_state)
+                return (train_state, update_active, rng), None
 
             (train_state, _, rng), _ = jax.lax.scan(
                 _update_epoch, (train_state, jnp.asarray(True), rng), None, config.update_epochs
@@ -483,6 +447,7 @@ class GAILJax(JaxRLAlgorithmBase):
 
             pi, value = network.apply({'params': train_state.params, 'run_stats': train_state.run_stats},
                                       traj_batch.obs)
+            policy_kl = jnp.mean(rollout_policy.kl_divergence(pi)) if target_kl > 0 else jnp.nan
             log_ratio = pi.log_prob(traj_batch.action) - traj_batch.log_prob
             approx_kl = jnp.mean(jnp.expm1(log_ratio) - log_ratio)
             clip_fraction = jnp.mean(jnp.abs(jnp.expm1(log_ratio)) > config.clip_eps)
@@ -598,6 +563,7 @@ class GAILJax(JaxRLAlgorithmBase):
                 mean_amp_reward_weighted=jnp.mean(amp_weighted),
                 std_task_reward_weighted=jnp.std(task_weighted),
                 std_amp_reward_weighted=jnp.std(amp_weighted),
+                policy_kl=policy_kl,
                 approx_kl=approx_kl,
                 clip_fraction=clip_fraction,
                 value_loss=value_loss,

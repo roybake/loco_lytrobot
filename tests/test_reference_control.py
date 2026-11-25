@@ -81,7 +81,8 @@ def test_knee_flexor_keeps_original_routing_and_symmetric_pull_direction(env):
 def test_numpy_runtime_uses_the_same_reference_clock_and_residual_units(env, tmp_path, phase):
     phase = phase % len(env.reference_tendon_commands)
     contract = observation_contract(env)
-    manifest = {**contract, "layers": 1, "task": "deepmimic", "default_target_speed": 1.28,
+    manifest = {**contract, "format": "lytrobot_sensor_actor_v5", "layers": 1,
+        "task": "deepmimic", "default_target_speed": 1.28,
         "route_duration": (len(env.reference_tendon_commands)-1)*env.dt,
         "control": {"smoothing": 1, "max_length_rate": 100}}
     import json
@@ -97,7 +98,7 @@ def test_numpy_runtime_uses_the_same_reference_clock_and_residual_units(env, tmp
     policy.reset(lengths)
     target = policy.step(np.zeros((7, 6)), lengths, elapsed=phase*env.dt)
     angle = 2*np.pi*np.asarray([1, 2, 4, 8, 16, 32, 64, 128])*phase/(len(env.reference_tendon_commands)-1)
-    residual = -0.25+0.02*np.sum(np.sin(angle)+np.cos(angle))
+    residual = np.tanh(-0.25+0.02*np.sum(np.sin(angle)+np.cos(angle)))
     expected = np.clip(env.reference_tendon_commands[min(phase+1, len(env.reference_tendon_commands)-1)]
                        +residual*env._control_func.residual_scale,
                        env.model.actuator_ctrlrange[:, 0], env.model.actuator_ctrlrange[:, 1])

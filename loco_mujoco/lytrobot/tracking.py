@@ -32,7 +32,7 @@ def reward_breakdown(metrics, experiment, index=None):
 
 def ppo_breakdown(metrics, index=None):
     result = {}
-    for name in ("approx_kl", "clip_fraction", "value_loss", "action_std_mean", "action_std_max"):
+    for name in ("policy_kl", "approx_kl", "clip_fraction", "value_loss", "action_std_mean", "action_std_max"):
         if not hasattr(metrics, name):
             continue
         values = np.atleast_1d(np.asarray(getattr(metrics, name)))
@@ -92,7 +92,7 @@ class TrainingTracker:
             self.run.config.update({**OmegaConf.to_container(self.config, resolve=True),
                                     "observation_contract": self.contract}, allow_val_change=True)
             self.run.define_metric("train/timesteps")
-            for pattern in ("train/*", "amp/*", "supermimic/*", "eval/*"):
+            for pattern in ("train/*", "amp/*", "eval/*"):
                 self.run.define_metric(pattern, step_metric="train/timesteps")
             state_path.write_text(json.dumps({
                 "id": self.run.id, "project": project, "requested_entity": entity,
@@ -158,7 +158,7 @@ class TrainingTracker:
 
         video_path = self.output / "evaluation" / f"best_{completed_timesteps}.mp4"
         video_path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[最佳模型评估] {self.best_video_episodes} 个完整回合；1920×1080，30 FPS", flush=True)
+        print(f"[最佳模型评估] {self.best_video_episodes} 个完整回合；1920×1080，60 FPS", flush=True)
         with tempfile.TemporaryDirectory(prefix=".best-policy-", dir=self.output) as staging:
             checkpoint = Path(staging) / "candidate.onnx"
             write_onnx(checkpoint, arrays, str(self.config.experiment.activation),

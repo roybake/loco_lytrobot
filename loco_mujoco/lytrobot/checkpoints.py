@@ -202,30 +202,6 @@ def _actor_state_dict(arrays):
     return weights
 
 
-def torch_actor_arrays(data):
-    """Read the same export arrays from a directly trained PyTorch sensor actor."""
-    if data["actor_config"].get("architecture") == "supermimic_command":
-        state, config = data["actor_state_dict"], data["actor_config"]
-        count = len(config["hidden_layers"])+1
-        arrays = {"mean": np.zeros(config["observation_dim"], dtype=np.float32),
-                  "variance": np.ones(config["observation_dim"], dtype=np.float32),
-                  "goal_indices": np.arange(config["observation_dim"]-config["goal_dim"],
-                                            config["observation_dim"], dtype=np.int64)}
-        for index in range(count):
-            for module, prefix in (("encoder", "encoder_"), ("decoder", "")):
-                arrays[f"{prefix}kernel_{index}"] = state[f"{module}.{2*index}.weight"].detach().cpu().numpy().T.copy()
-                arrays[f"{prefix}bias_{index}"] = state[f"{module}.{2*index}.bias"].detach().cpu().numpy().copy()
-        return arrays
-    state = data["actor_state_dict"]
-    arrays = {name: state[name].detach().cpu().numpy().copy() for name in ("mean", "variance")}
-    for index in range(len(data["actor_config"]["hidden_layers"])+1):
-        arrays[f"kernel_{index}"] = state[f"layers.{index}.weight"].detach().cpu().numpy().T.copy()
-        arrays[f"bias_{index}"] = state[f"layers.{index}.bias"].detach().cpu().numpy().copy()
-        if f"skips.{index}.weight" in state:
-            arrays[f"skip_kernel_{index}"] = state[f"skips.{index}.weight"].detach().cpu().numpy().T.copy()
-    return arrays
-
-
 def _module_config(module):
     return {field.name: getattr(module, field.name) for field in fields(module)
             if field.init and field.name not in ("parent", "name")}
@@ -237,34 +213,13 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
         return write_student_onnx(path, arrays, config, contract, actor_indices)
     import onnx
     from onnx import TensorProto, helper, numpy_helper
-    reference_actor = "goal_indices" in arrays
-    if activation not in ACTIVATIONS and not (reference_actor and activation == "silu"):
+    if activation not in ACTIVATIONS:
         raise ValueError(f"PT/ONNX export supports {', '.join(ACTIVATIONS)}; got {activation}")
     initializers = [numpy_helper.from_array(arrays["mean"], "mean"),
                     numpy_helper.from_array(np.sqrt(arrays["variance"]+np.float32(1e-8)), "std")]
     nodes = [helper.make_node("Sub", ["observations", "mean"], ["centered"]),
              helper.make_node("Div", ["centered", "std"], ["normalized"])]
     current = "normalized"
-    if reference_actor:
-        initializers.append(numpy_helper.from_array(arrays["goal_indices"], "goal_indices"))
-        nodes.append(helper.make_node("Gather", [current, "goal_indices"], ["goal"], axis=-1))
-        latent = "goal"
-        encoder_count = sum(name.startswith("encoder_kernel_") for name in arrays)
-        for i in range(encoder_count):
-            kernel, bias = f"encoder_kernel_{i}", f"encoder_bias_{i}"
-            initializers.extend([numpy_helper.from_array(arrays[kernel], kernel),
-                                 numpy_helper.from_array(arrays[bias], bias)])
-            output = f"encoder_linear_{i}"
-            nodes.extend([helper.make_node("MatMul", [latent, kernel], [f"encoder_matmul_{i}"]),
-                          helper.make_node("Add", [f"encoder_matmul_{i}", bias], [output])])
-            latent = output
-            if i+1 < encoder_count:
-                latent = f"encoder_activation_{i}"
-                nodes.extend([helper.make_node("Sigmoid", [output], [f"encoder_sigmoid_{i}"]),
-                              helper.make_node("Mul", [output, f"encoder_sigmoid_{i}"], [latent])])
-        nodes.extend([helper.make_node("Tanh", [latent], ["reference_latent"]),
-                      helper.make_node("Concat", ["reference_latent", current], ["reference_conditioned"], axis=-1)])
-        current = "reference_conditioned"
     count = sum(name.startswith("kernel_") for name in arrays)
     for i in range(count):
         residual = current
@@ -277,11 +232,7 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
         current = output
         if i+1 < count:
             current = f"activation_{i}"
-            if activation == "silu":
-                nodes.extend([helper.make_node("Sigmoid", [output], [f"sigmoid_{i}"]),
-                              helper.make_node("Mul", [output, f"sigmoid_{i}"], [current])])
-            else:
-                nodes.append(helper.make_node(ACTIVATIONS[activation], [output], [current]))
+            nodes.append(helper.make_node(ACTIVATIONS[activation], [output], [current]))
             if config["experiment"].get("residual_connections", False):
                 skip_kernel = f"skip_kernel_{i}"
                 if skip_kernel in arrays:
@@ -310,7 +261,7 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
     onnx.save_model(model, path)
 
 
-def save_checkpoint(output, name, algorithm, conf, state, config, contract, metadata):
+def save_checkpoint(output, name, algorithm, conf, state, config, contract, metadata, *, walking_reference=None):
     """Stage the complete bundle before replacing a latest or best checkpoint."""
     import torch
     output = Path(output)
@@ -343,7 +294,16 @@ def save_checkpoint(output, name, algorithm, conf, state, config, contract, meta
         write_onnx(staging / f"{name}.onnx", arrays, actor_config["activation"], recipe, contract,
                    actor_config["actor_indices"])
         OmegaConf.save(config, staging / f"{name}_config.yaml")
-        for suffix in (".onnx", "_config.yaml", ".pt"):
+        suffixes = [".onnx", "_config.yaml", ".pt"]
+        if walking_reference is not None:
+            from .torch_policy import SensorActor
+            from .walking_export import write_controller_onnx
+
+            actor = SensorActor(**actor_config)
+            actor.load_state_dict(data["actor_state_dict"])
+            write_controller_onnx(staging / f"{name}_controller.onnx", actor, contract, walking_reference)
+            suffixes.insert(0, "_controller.onnx")
+        for suffix in suffixes:
             (staging / f"{name}{suffix}").replace(output / f"{name}{suffix}")
     return output / f"{name}.pt"
 

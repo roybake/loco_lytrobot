@@ -53,11 +53,7 @@ class RecurrentSensorActor(nn.Module):
 
 def load_actor(path):
     data = read_pt(path)
-    if data["actor_config"].get("architecture") == "supermimic_command":
-        from .supermimic_model import ReferenceSensorActor
-        actor_type = ReferenceSensorActor
-    else:
-        actor_type = RecurrentSensorActor if data["actor_config"].get("recurrent", False) else SensorActor
+    actor_type = RecurrentSensorActor if data["actor_config"].get("recurrent", False) else SensorActor
     actor = actor_type(**data["actor_config"])
     actor.load_state_dict(data["actor_state_dict"])
     return actor.eval(), data

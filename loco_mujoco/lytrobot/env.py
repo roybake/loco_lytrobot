@@ -21,11 +21,12 @@ from .footsteps import (sole_corners, tread_contacts, reference_footsteps,
 from .feasibility import audit_dynamics
 from .reference_reward import LYTReferenceReward
 from .student_observations import LYTStudentSensors, LYTStudentContext
-from .walking import (LYTWalkingSensors, SPEED_RANGE, STANDING_TRANSITION_SPEED, advance_commands,
+from .walking import (LYTWalkingSensors, LYTWalkingReward, initialize_walking_experts,
+                      SPEED_RANGE, STANDING_TRANSITION_SPEED, advance_commands,
                       rotate_quaternion, walking_reference_pose, walking_reference_height, walking_phase_rate, wrap_angle, yaw,
-                      slew_walking_command, walking_gait_speed, walking_turn_rate, walking_expert_state)
-from .supermimic_task import (LYTSuperMimicReward, LYTSuperMimicTerminal, LYTSuperMimicInitialState,
-                             LYTSuperMimicSensors, advance_supermimic_commands)
+                      slew_walking_command, walking_gait_speed, walking_turn_rate,
+                      walking_command_velocity)
+from .reference_walking import LYTReferenceWalkingSensors
 
 
 CLOCK_OCTAVES = (1, 2, 4, 8, 16, 32, 64, 128)   # phase = t / T over the whole route
@@ -78,14 +79,23 @@ class LYTClockFeatures(StatefulObservation):
 
 
 class LYTPrivileged(StatefulObservation):
+    walking_context_fields = (
+        "goal_speed_m_s", "goal_yaw_rate_rad_s", "command_hold_remaining_s", "initial_stand_remaining_s",
+        "progress_distance_m", "progress_command_distance_m", "progress_elapsed_s", "progress_failed",
+    )
+
     def __init__(self, obs_name="privileged", **kwargs):
         super().__init__(obs_name, group="critic", allow_randomization=False, **kwargs)
 
     def _init_from_mj(self, env, model, data, current_obs_size):
         # +26: joint errors (12), root position error (3), root angle error (1),
         # world foot errors (6), actual and reference contacts (2+2).
-        command_dim = 6+model.nu if env.walking_commands is not None else 3
+        command_dim = ((6+model.nu if env.reference_control else 4)
+                       if env.walking_commands is not None else 3)
+        self.include_walking_context = env.walking_commands is not None and not env.reference_control
         self.dim = model.nq+model.nv+command_dim+model.nu+((30+26) if env.task == "deepmimic" else 0)
+        if self.include_walking_context:
+            self.dim += len(self.walking_context_fields)
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
         self._initialized_from_mj = True
@@ -100,6 +110,13 @@ class LYTPrivileged(StatefulObservation):
         else:
             command = backend.asarray([target/3, 0.0, 0.0])
         values = (data.qpos, data.qvel, command, carry.control_func_state.applied)
+        if self.include_walking_context:
+            state = carry.observation_states.sensors
+            values += (backend.stack((
+                state.goal_speed, state.goal_yaw_rate, state.remaining, state.stand_remaining*env.dt,
+                state.progress_distance, state.progress_command_distance, state.progress_steps*env.dt,
+                backend.asarray(state.stalled, dtype=float),
+            )),)
         if env.task == "deepmimic":
             index = carry.traj_state.subtraj_step_no
             ref = env.th.get_current_traj_data(carry, backend)
@@ -156,7 +173,7 @@ class LYTAMPFeatures(StatefulObservation):
         state = self.init_state(env, carry.key, model, data, backend)
         return data, carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
 
-    def kinematic_features(self, env, data, backend):
+    def kinematic_features(self, env, data, backend, target_velocity):
         rotation = data.xmat[self.root_id].reshape((3, 3))
         feet = (data.xpos[self.foot_ids]-data.xpos[self.root_id]) @ rotation
         orientation = data.qpos[3:7]
@@ -167,7 +184,8 @@ class LYTAMPFeatures(StatefulObservation):
             orientation = rotate_quaternion(orientation, -yaw(orientation, backend), backend)
             orientation = backend.where(orientation[0] < 0, -orientation, orientation)
             angular = angular-rotation[2]*(rotation @ angular)[2]
-        velocity = backend.concatenate((data.qvel[:3] @ rotation, angular, data.qvel[self.joint_qvel]))
+        linear = data.qvel[:3]-backend.concatenate((target_velocity, backend.zeros(1)))
+        velocity = backend.concatenate((linear @ rotation, angular, data.qvel[self.joint_qvel]))
         features = backend.concatenate((orientation, data.qpos[self.joint_qpos], velocity, feet.ravel()))
         if env.task == "amp":
             height = data.qpos[2]-env.terrain_height(data.qpos[0], data.qpos[1], backend)
@@ -175,7 +193,13 @@ class LYTAMPFeatures(StatefulObservation):
         return features
 
     def get_obs_and_update_state(self, env, model, data, carry, backend):
-        frame = self.kinematic_features(env, data, backend)
+        target_velocity = backend.zeros(2)
+        if (env.reference_walking_contract is not None and env.reference_walking_contract.get(
+                "amp_root_velocity") == "actual_minus_commanded_horizontal_velocity"):
+            sensor = carry.observation_states.sensors
+            target_velocity = walking_command_velocity(
+                sensor.reward_speed, sensor.reward_heading, backend)
+        frame = self.kinematic_features(env, data, backend, target_velocity)
         if not self.history_offset:
             return frame, carry
         state = getattr(carry.observation_states, self.name)
@@ -257,8 +281,21 @@ class LYTRobot(LocoEnv):
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
                  fixed_start=False, collision="box", target_speed=0.8, robot_dir=None,
                  timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, terminal=None,
-                 student_policy=False, walking_commands=None, **kwargs):
+                 student_policy=False, walking_commands=None, policy_contract=None, **kwargs):
         self.task, self.target_speed = task, target_speed
+        self.reference_walking_contract = None
+        if kwargs.get("reward_type") == "LYTReferenceWalkingReward":
+            if walking_commands is None:
+                raise ValueError("LYTReferenceWalkingReward requires walking_commands")
+            self.reference_walking_contract = {
+                "amp_root_velocity": "actual_minus_commanded_horizontal_velocity",
+                "velocity_error_penalty": "forward_error_over_tracking_sigma_uncapped",
+            }
+        elif (walking_commands is not None and kwargs.get("reward_type", "LYTWalkingReward") == "LYTWalkingReward"
+              and policy_contract is not None and policy_contract.get("control_mode") == "reference_length_residual"):
+            self.reference_walking_contract = dict(policy_contract["walking_commands"])
+            kwargs["reward_type"] = "LYTReferenceWalkingReward"
+        self.reference_control = task == "deepmimic" or self.reference_walking_contract is not None
         self.student_policy = student_policy
         self.manual_commands = False
         self.walking_commands = None
@@ -307,6 +344,8 @@ class LYTRobot(LocoEnv):
         if self.expert_samples < 2:
             raise ValueError("expert_samples must be >= 2")
         reference = dict(reference or {})
+        self.reference_config = reference
+        self.reference_clip_to_joint_limits = bool(reference.get("clip_to_joint_limits", False))
         self.reference_expert_paths = [
             Path(path) if Path(path).is_absolute() else PROJECT_ROOT / path
             for path in reference.get("expert_paths", [])]
@@ -325,12 +364,15 @@ class LYTRobot(LocoEnv):
         spec = build_spec(task, collision, terrain, robot_root)
         sensor_type = (LYTWalkingSensors if self.walking_commands is not None else
                        LYTStudentSensors if student_policy else LYTSensorHistory)
-        if kwargs.get("reward_type") == "LYTSuperMimicReward":
-            sensor_type = LYTSuperMimicSensors
+        if self.reference_walking_contract is not None:
+            sensor_type = LYTReferenceWalkingSensors
         obs = [sensor_type(**dict(sensors or {}))]
         if task == "deepmimic":
             obs.append(LYTClockFeatures())
         obs += [LYTStudentContext() if student_policy else LYTPrivileged(), LYTAMPFeatures()]
+        if sensor_type is LYTWalkingSensors:
+            obs[0].group.append("critic")
+            obs.append(ObservationType.LastAction("last_action", group="critic", allow_randomization=False))
         actions = [act.name for act in spec.actuators]
         core_params = dict(
             control_type="LYTTendonControl", control_params=dict(control or {}),
@@ -450,9 +492,11 @@ class LYTRobot(LocoEnv):
             self.reference_audit["terrain_sources"] = [str(Path(self.terrain_config.get("files", {}).get(
                 kind, robot_root / "terrains" / TERRAIN_FILES[kind])).resolve())
                 for kind in self.terrain_types if kind != "flat"]
-        if isinstance(self._reward_function, LYTReferenceReward):
+        if isinstance(self._reward_function, LYTWalkingReward):
+            initialize_walking_experts(self)
+        elif isinstance(self._reward_function, LYTReferenceReward):
             self._reward_function.initialize_reference(self)
-            if self.walking_commands is not None:
+            if self.walking_commands is not None and self.reference_control:
                 low, high = self.model.actuator_ctrlrange.T
                 self.reference_tendon_commands = (
                     (high+low)/2+self._reward_function.reference_tendon_commands*((high-low)/2)
@@ -534,21 +578,13 @@ class LYTRobot(LocoEnv):
 
     def _simulation_post_step(self, model, data, carry):
         data, carry = super()._simulation_post_step(model, data, carry)
-        if isinstance(self._reward_function, LYTSuperMimicReward):
-            mujoco.mj_forward(model, data)
-            carry = advance_supermimic_commands(self, data, carry, np)
-        elif self.walking_commands is not None:
+        if self.walking_commands is not None:
             carry = advance_commands(self, data, carry, np)
         return data, carry
 
     def _mjx_simulation_post_step(self, model, data, carry):
         data, carry = super()._mjx_simulation_post_step(model, data, carry)
-        if isinstance(self._reward_function, LYTSuperMimicReward):
-            from mujoco import mjx
-            sys, data, carry = self._domain_randomizer._apply(self.sys, data, carry, jnp)
-            data = mjx.forward(sys, data)
-            carry = advance_supermimic_commands(self, data, carry, jnp)
-        elif self.walking_commands is not None:
+        if self.walking_commands is not None:
             carry = advance_commands(self, data, carry, jnp)
         return data, carry
 
@@ -574,14 +610,20 @@ class LYTRobot(LocoEnv):
         return Mjx.mjx_set_sim_state_from_traj_data(data, traj_data, carry)
 
     def create_dataset(self, rng_key=None):
-        # Perturb final expert states after speed/standing transforms and before
-        # FK, including zero-speed samples. Controller/reward references stay clean.
         full_dim = self.info.observation_space.shape[0]
         indices = self.obs_container.get_obs_ind_by_group("discriminator")
         feature = self.obs_container["amp_features"]
-        use_walking_reference = self._reward_function.get_name() == "LYTWalkingReward"
+        recorded_walking = (self._reward_function.get_name() == "LYTWalkingReward"
+                            or bool(self.reference_expert_paths))
+        transform_walking = self.walking_commands is not None and not recorded_walking
+        if recorded_walking:
+            speed_range = np.asarray(self.walking_commands["walking_speed_range"])
+            walking_rate_range = speed_range/self.reference_speed
+        relative_velocity = (self.reference_walking_contract is not None and self.reference_walking_contract.get(
+            "amp_root_velocity") == "actual_minus_commanded_horizontal_velocity")
         data = mujoco.MjData(self.model)
         observations, next_observations, dones = [], [], []
+        expert_speeds = []
         q, v = np.array(self.th.traj.data.qpos), np.array(self.th.traj.data.qvel)
         rng = np.random.default_rng(np.asarray(rng_key) if rng_key is not None else 0)
         if any(self.reference_noise):
@@ -593,24 +635,30 @@ class LYTRobot(LocoEnv):
                                          self.th.traj.data.split_points[1:], self.reference_audit["clips"])]
         if self.reference_expert_paths:
             clips = []
-            frequency = self.reference_audit["clips"][0]["source_frequency"]
             for path in self.reference_expert_paths:
                 with np.load(path, allow_pickle=True) as source:
-                    factor = float(source["frequency"])/frequency
-                    demonstrated_speed = float(source["speed_m_s"])
-                # Normalize to the controller's phase grid, retaining the
-                # archive's physical velocities. Runtime cadence is applied
-                # once below, relative to this clip's own speed.
-                clip_q, clip_v, _ = load_clip(
-                    path, self.model, self.dt/factor, preserve_root_xy_velocity=True, loop=True)
-                if len(clip_q) != self.th.len_trajectory(0):
-                    raise ValueError(f"{path}: expert must share the walking reference phase grid")
-                clips.append((clip_q, clip_v, True, self.reference_speed*factor, demonstrated_speed))
+                    clip_count = len(source["split_points"])-1
+                    nominal_speed = float(source["speed_m_s"]) if "speed_m_s" in source else None
+                    nominal_turn = float(source["yaw_rate_rad_s"]) if "yaw_rate_rad_s" in source else 0.0
+                if nominal_speed is not None and (not np.isfinite(nominal_speed) or nominal_speed <= 0):
+                    raise ValueError(f"{path}: speed_m_s must be finite and positive")
+                if (nominal_speed is not None and not nominal_turn
+                        and not speed_range[0] <= nominal_speed <= speed_range[1]):
+                    continue
+                if (abs(nominal_turn) > self.walking_commands["max_yaw_rate"]
+                        or (nominal_turn and nominal_speed is not None
+                            and nominal_speed > self.walking_commands["max_turn_speed"])):
+                    continue
+                for clip_index in range(clip_count):
+                    clip_q, clip_v, _ = load_clip(
+                        path, self.model, self.dt, self.reference_clip_to_joint_limits,
+                        preserve_root_xy_velocity=True, clip_index=clip_index)
+                    clips.append((clip_q, clip_v, False, None, nominal_speed))
         for q, v, loop, clip_speed, demonstrated_speed in clips:
-            a, b = 0, len(q)
-            count = b-a if loop else b-a-1
-            selected = np.unique(np.linspace(a, a+count-1, min(self.expert_samples, count)).astype(int))
-            if self.walking_commands is not None:
+            frame_count = len(q)
+            count = frame_count if loop else frame_count-1
+            selected = np.linspace(0, count-1, min(self.expert_samples, count), dtype=int)
+            if transform_walking:
                 maximum = self.walking_commands["walking_speed_range"][1]
                 speeds = rng.uniform(0.0, maximum, (6, len(selected)))
                 speeds[rng.random(speeds.shape) < 0.2] = 0.0
@@ -624,53 +672,46 @@ class LYTRobot(LocoEnv):
                 speeds[1] = np.where(turns[1] != 0, min(maximum, self.walking_commands["max_turn_speed"]), maximum)
                 speeds[2] = self.walking_commands["walking_speed_range"][0]
                 turns = walking_turn_rate(speeds, turns, self.walking_commands["max_turn_speed"], max_turn)
-                if demonstrated_speed is not None:
-                    speeds = np.concatenate((speeds, np.full((1, len(selected)), demonstrated_speed)))
-                    turns = np.concatenate((turns, np.zeros((1, len(selected)))))
                 gait_speeds = walking_gait_speed(speeds, turns, self.turn_radius)
+                rates = gait_speeds/clip_speed
+                phase_rates = walking_phase_rate(gait_speeds, self.reference_speed, STANDING_TRANSITION_SPEED)
+            elif recorded_walking:
+                if self.reference_expert_paths:
+                    # Prepared clips already have consistent timestamps, poses and velocities.
+                    rates = np.ones((1, len(selected)))
+                else:
+                    rates = rng.uniform(*walking_rate_range, size=(1, len(selected)))
+                phase_rates = rates
+                expert_speeds.append(rates[0]*np.linalg.norm(v[selected, :2], axis=1))
             else:
-                speeds = gait_speeds = np.ones((1, len(selected)))
-            for batch in range(len(gait_speeds)):
+                rates = phase_rates = np.ones((1, len(selected)))
+            for batch, (batch_rates, batch_phase_rates) in enumerate(zip(rates, phase_rates)):
                 pairs = np.zeros((2, len(selected), full_dim), dtype=np.float32)
-                for row, i in enumerate(selected):
-                    gait_speed = gait_speeds[batch, row]
-                    acceleration, blend = 0.0, 1.0
-                    if use_walking_reference:
-                        blend = float(rng.uniform(0.0, 1.0)) if batch == 2 else 1.0
-                        if speeds[batch, row] > 0 and blend == 1.0:
-                            acceleration = float(rng.choice((-1, 0, 1)))*self.walking_commands["acceleration"]
-                    rate = gait_speed/clip_speed if self.walking_commands is not None else 1.0
-                    phase_rate = (walking_phase_rate(gait_speed, self.reference_speed, STANDING_TRANSITION_SPEED)
-                                  if self.walking_commands is not None else rate)
+                for row, (i, rate, phase_rate) in enumerate(zip(selected, batch_rates, batch_phase_rates)):
                     for side in (0, 1):
-                        current = a+(i+side*phase_rate-a) % (b-a) if loop else i+side
-                        past = (a+(current-feature.history_offset*phase_rate-a) % (b-a) if loop
-                                else max(a, current-feature.history_offset))
+                        current = i+side*phase_rate
+                        current = current % frame_count if loop else min(current, frame_count-1)
+                        past = current-feature.history_offset*phase_rate
+                        past = past % frame_count if loop else max(0, past)
                         frames = (past, current) if feature.history_offset else (current,)
-                        frame_ticks = ((side-feature.history_offset, side) if feature.history_offset else (side,))
                         motion = []
-                        for frame, tick in zip(frames, frame_ticks):
-                            if use_walking_reference:
-                                position, velocity = walking_expert_state(
-                                    self, q, i, speeds[batch, row], turns[batch, row], acceleration, blend, tick)
-                            else:
-                                index = int(np.floor(frame))
-                                following = a+(index+1-a) % (b-a) if loop else min(index+1, b-1)
-                                fraction = frame-index
-                                position = (1-fraction)*q[index]+fraction*q[following]
-                                # Interpolate the shortest quaternion arc.
-                                sign = 1 if np.dot(q[index, 3:7], q[following, 3:7]) >= 0 else -1
-                                position[3:7] = (1-fraction)*q[index, 3:7]+fraction*sign*q[following, 3:7]
-                                position[3:7] /= np.linalg.norm(position[3:7])
-                                velocity = (1-fraction)*v[index]+fraction*v[following]
-                                if self.walking_commands is not None:
-                                    position = walking_reference_pose(position, self.standing_qpos, gait_speed,
-                                                                      STANDING_TRANSITION_SPEED)
-                                velocity *= rate
-                                if self.walking_commands is not None:
-                                    velocity[:2] *= speeds[batch, row]/max(gait_speed, 1e-8)
-                                    _, vertical_velocity = walking_reference_height(self, gait_speed, frame)
-                                    velocity[2] = vertical_velocity
+                        for frame in frames:
+                            index = int(np.floor(frame))
+                            following = (index+1) % frame_count if loop else min(index+1, frame_count-1)
+                            fraction = frame-index
+                            position = (1-fraction)*q[index]+fraction*q[following]
+                            # Interpolate the shortest quaternion arc.
+                            sign = 1 if np.dot(q[index, 3:7], q[following, 3:7]) >= 0 else -1
+                            position[3:7] = (1-fraction)*q[index, 3:7]+fraction*sign*q[following, 3:7]
+                            position[3:7] /= np.linalg.norm(position[3:7])
+                            velocity = rate*((1-fraction)*v[index]+fraction*v[following])
+                            if transform_walking:
+                                gait_speed = gait_speeds[batch, row]
+                                position = walking_reference_pose(position, self.standing_qpos, gait_speed,
+                                                                  STANDING_TRANSITION_SPEED)
+                                velocity[:2] *= speeds[batch, row]/max(gait_speed, 1e-8)
+                                _, vertical_velocity = walking_reference_height(self, gait_speed, frame)
+                                velocity[2] = vertical_velocity
                             if any(self.reference_noise):
                                 position[feature.joint_qpos] += rng.normal(
                                     0.0, self.reference_noise[0], len(feature.joint_qpos))
@@ -682,17 +723,43 @@ class LYTRobot(LocoEnv):
                             data.qpos[:] = position
                             data.qvel[:] = velocity
                             mujoco.mj_forward(self.model, data)
-                            if self.walking_commands is not None:
+                            if transform_walking:
                                 data.qpos[2] -= reference_ground_distances(self, data).min()
                                 mujoco.mj_forward(self.model, data)
-                            motion.append(feature.kinematic_features(self, data, np))
+                            command_velocity = np.zeros(2)
+                            if relative_velocity:
+                                if recorded_walking:
+                                    direction = walking_command_velocity(1.0, yaw(position[3:7], np), np)
+                                    commanded = (max(np.dot(velocity[:2], direction), 0.0)
+                                                 if demonstrated_speed is None else demonstrated_speed * rate)
+                                    command_velocity = commanded*direction
+                                else:
+                                    command_velocity = walking_command_velocity(
+                                        speeds[batch, row], yaw(position[3:7], np), np)
+                            motion.append(feature.kinematic_features(self, data, np, command_velocity))
                         pairs[side, row, indices] = np.concatenate(motion)
                 observations.append(pairs[0]); next_observations.append(pairs[1])
-                done = np.zeros(len(selected), dtype=np.float32) if loop else (selected == b-2).astype(np.float32)
+                done = (np.zeros(len(selected), dtype=np.float32) if loop else
+                        (selected+batch_phase_rates >= frame_count-1).astype(np.float32))
                 dones.append(done)
-        done = jnp.asarray(np.concatenate(dones))
-        return TrajectoryTransitions(jnp.asarray(np.concatenate(observations)),
-                                     jnp.asarray(np.concatenate(next_observations)), jnp.zeros_like(done), done)
+        observations = np.concatenate(observations)
+        next_observations = np.concatenate(next_observations)
+        done = np.concatenate(dones)
+        if recorded_walking:
+            # Balance speed bands using the retimed velocity seen by the discriminator.
+            groups = np.digitize(np.concatenate(expert_speeds), [0.01, STANDING_TRANSITION_SPEED])
+            selected = []
+            for group, name in enumerate(("standing", "startup/braking", "walking")):
+                candidates = np.flatnonzero(groups == group)
+                if not len(candidates):
+                    raise ValueError(f"Walking experts contain no {name} samples")
+                selected.append(rng.choice(candidates, self.expert_samples, replace=True))
+            selected = np.concatenate(selected)
+            observations, next_observations, done = (
+                observations[selected], next_observations[selected], done[selected])
+        done = jnp.asarray(done)
+        return TrajectoryTransitions(jnp.asarray(observations), jnp.asarray(next_observations),
+                                     jnp.zeros_like(done), done)
 
 
 class MjxLYTRobot(LYTRobot):

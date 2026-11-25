@@ -1,0 +1,138 @@
+import mujoco
+import numpy as np
+import torch
+from torch import nn
+
+from .config import ROOT
+
+IMUS = ("root", "femur_r", "tibia_r", "foot_r", "femur_l", "tibia_l", "foot_l")
+TRACKED = (
+  "pelvis",
+  "femur_r",
+  "tibia_r",
+  "foot_r",
+  "toe_r",
+  "femur_l",
+  "tibia_l",
+  "foot_l",
+  "toe_l",
+)
+FEET = (("foot_r", "toe_r"), ("foot_l", "toe_l"))
+
+
+def robot_spec():
+  spec = mujoco.MjSpec.from_file(str(ROOT / "robot/MJCFmodelfinal.xml"))
+  feet = set(sum(FEET, ()))
+  for geom in spec.geoms:
+    if geom.meshname in feet:
+      geom.name = geom.meshname
+    elif geom.parent.name != "world":
+      geom.contype = geom.conaffinity = 0
+    if geom.contype or geom.conaffinity:
+      geom.margin = geom.gap = 0
+  floor = spec.geom("floor")
+  floor.friction = (1.0, 0.01, 0.001)
+  floor.priority = 1
+  contact_fields = sum(
+    1 << int(field)
+    for field in (
+      mujoco.mjtConDataField.mjCONDATA_FOUND,
+      mujoco.mjtConDataField.mjCONDATA_DIST,
+    )
+  )
+  for foot in sum(FEET, ()):
+    for kind, parameters in (
+      ("contact", [contact_fields, 0, mujoco.mjMAXCONPAIR]),
+      ("force", [1 << int(mujoco.mjtConDataField.mjCONDATA_FORCE), 3, 1]),
+    ):
+      spec.add_sensor(
+        name=f"walking_{kind}_{foot}",
+        type=mujoco.mjtSensor.mjSENS_CONTACT,
+        objtype=mujoco.mjtObj.mjOBJ_GEOM,
+        objname="floor",
+        reftype=mujoco.mjtObj.mjOBJ_GEOM,
+        refname=foot,
+        intprm=parameters,
+      )
+  return spec
+
+
+def build_model(cfg):
+  model = robot_spec().compile()
+  model.opt.timestep = cfg.timestep
+  return model
+
+
+def sensor_addresses(model, name):
+  sensor = model.sensor(name)
+  return range(int(sensor.adr[0]), int(sensor.adr[0] + sensor.dim[0]))
+
+
+class TendonSensors(nn.Module):
+  def __init__(self, model, cfg):
+    super().__init__()
+    self.cfg, self.nq, self.actuators = cfg, model.nq, model.nu
+    self.imu_dim = 6 * len(IMUS)
+    self.measurement_dim = self.imu_dim + model.nu
+    self.frame_dim = self.measurement_dim + 2 * model.nu
+    self.tendon_names = tuple(
+      model.tendon(int(i)).name for i in model.actuator_trnid[:, 0]
+    )
+    low, high = model.actuator_ctrlrange.T
+    for name, value in (
+      (
+        "imu",
+        [
+          i
+          for body in IMUS
+          for kind in ("acc", "gyro")
+          for i in sensor_addresses(model, body + kind)
+        ],
+      ),
+      ("tendons", model.actuator_trnid[:, 0].copy()),
+    ):
+      self.register_buffer(name, torch.as_tensor(value, dtype=torch.long))
+    for name, value in (
+      ("mid", (low + high) / 2),
+      ("half_range", (high - low) / 2),
+      (
+        "residual_scale",
+        -model.actuator_forcerange[:, 0] / model.actuator_gainprm[:, 0],
+      ),
+      ("imu_scale", np.tile((9.81, 9.81, 9.81, 10, 10, 10), len(IMUS))),
+    ):
+      self.register_buffer(name, torch.as_tensor(value.copy(), dtype=torch.float32))
+
+  def normalize_lengths(self, length):
+    return (length - self.mid) / self.half_range
+
+  def lengths(self, normalized):
+    return self.mid + self.half_range * normalized
+
+  def applied(self, action, previous, tendon_scale=1.0):
+    # The actor has already combined the reference and its learned residual.
+    requested = (action.clamp(-1, 1) * tendon_scale).clamp(-1, 1)
+    delta = self.cfg.length_rate * self.cfg.dt / self.half_range
+    return (
+      previous
+      + (self.cfg.control_smoothing * (requested - previous)).clamp(-delta, delta)
+    ).clamp(-1, 1)
+
+  def measure(self, sensordata, tendon_length):
+    imu = sensordata[..., self.imu] / self.imu_scale
+    lengths = self.normalize_lengths(tendon_length[..., self.tendons])
+    return torch.cat((imu, lengths), -1)
+
+  def frame(self, measurement, applied, previous, reset):
+    length = measurement[..., self.imu_dim :]
+    old_length = previous[..., self.imu_dim : self.measurement_dim]
+    old_velocity = previous[
+      ..., self.measurement_dim : self.measurement_dim + self.actuators
+    ]
+    derivative = ((length - old_length) * self.half_range / self.cfg.dt).clamp(
+      -20.0, 20.0
+    )
+    velocity = torch.lerp(old_velocity, derivative, self.cfg.velocity_filter)
+    return torch.cat(
+      (measurement, torch.where(reset[..., None], 0.0, velocity), applied), -1
+    ).clamp(-20, 20)

@@ -1,0 +1,360 @@
+import torch
+from mjlab.utils.lab_api.math import quat_apply_inverse, quat_inv, quat_mul
+from torch import nn
+
+from .robot import FEET, TRACKED
+
+TORQUE_SCALE = 100.0
+
+
+class WalkingReward(nn.Module):
+  def __init__(self, cfg, env, joint_names, tracking=False):
+    super().__init__()
+    self.cfg, self.robot_cfg, self.dt = cfg.reward, cfg, cfg.dt
+    self.tracking = tracking
+    self.num_joints = len(joint_names)
+    self.measurement_dim = self.num_joints + 6
+    self.state_dim = self.num_joints + 37
+    model, device = env.sim.mj_model, env.device
+    names = [
+      f"{joint}_{side}"
+      for side in ("r", "l")
+      for joint in (
+        "hip_flexion",
+        "hip_adduction",
+        "hip_rotation",
+        "knee_angle",
+        "ankle_angle",
+        "subtalar_angle",
+        "mtp_angle",
+      )
+    ]
+    foot_names = [name for foot in FEET for name in foot]
+    foot_bodies = [model.body(f"robot/{name}").id for name in foot_names]
+    points = model.body_geomadr[foot_bodies]
+    contact_addresses, force_addresses = [], []
+    for name in foot_names:
+      for addresses, kind in (
+        (contact_addresses, "contact"),
+        (force_addresses, "force"),
+      ):
+        sensor = model.sensor(f"robot/walking_{kind}_{name}")
+        addresses.extend(range(int(sensor.adr[0]), int(sensor.adr[0] + sensor.dim[0])))
+    values = {
+      "joint_indices": [joint_names.index(name) for name in names],
+      "joint_weights": [
+        1.35
+        if "knee" in name
+        else 1.6
+        if "ankle" in name
+        else 0.8
+        if "subtalar" in name
+        else 0.6
+        if "mtp" in name
+        else 1.0
+        for name in names
+      ],
+      "distal_indices": [
+        i
+        for i, name in enumerate(names)
+        if any(part in name for part in ("ankle", "subtalar", "mtp"))
+      ],
+      "distal_actions": [
+        i for i in range(model.nu) if "ankle" in model.actuator(i).name
+      ],
+      "foot_indices": [TRACKED.index(name) for name in foot_names],
+      "point_geoms": points,
+      "point_offsets": model.geom_pos[points],
+      "contact_addresses": contact_addresses,
+      "force_addresses": force_addresses,
+      "nominal_mass": model.body_mass.copy(),
+    }
+    float_fields = {"joint_weights", "point_offsets", "nominal_mass"}
+    for name, value in values.items():
+      self.register_buffer(
+        name,
+        torch.as_tensor(
+          value,
+          device=device,
+          dtype=torch.float32 if name in float_fields else torch.long,
+        ),
+      )
+    self.forward = torch.compile(
+      self.forward, dynamic=True, disable=torch.device(device).type != "cuda"
+    )
+
+  def points(self, aux, positions, rotations):
+    world = (
+      positions[..., self.foot_indices, :]
+      + (rotations[..., self.foot_indices, :, :] @ self.point_offsets[..., None])[
+        ..., 0
+      ]
+    )
+    rotation = aux[..., None, 3:7].expand(*world.shape[:-1], 4)
+    local = quat_apply_inverse(rotation, world - aux[..., None, :3])
+    return local, world
+
+  def measure(self, env):
+    robot = env.scene["robot"]
+    torque = env.sim.data.qfrc_actuator[:, robot.indexing.joint_v_adr] / TORQUE_SCALE
+    values = env.sim.data.sensordata[:, self.contact_addresses].reshape(
+      env.num_envs, 4, -1, 2
+    )
+    contacts = ((values[..., 0] > 0) & (values[..., 1] <= 0)).any(-1).float()
+    forces = (
+      env.sim.data.sensordata[:, self.force_addresses]
+      .reshape(env.num_envs, 2, 2, 3)
+      .sum(-2)
+    )
+    randomization = env.action_manager.get_term("tendons").randomization
+    weight = (
+      (self.nominal_mass * randomization.mass).sum(-1) + randomization.payload[:, 0]
+    ) * randomization.gravity[:, 0]
+    ratio = forces.norm(dim=-1) / weight[:, None]
+    return torch.cat((torque, contacts, ratio), -1)
+
+  def reset(self, env, env_ids):
+    robot = env.scene["robot"].data
+    world = env.sim.data.geom_xpos[:, self.point_geoms] - env.scene.env_origins[:, None]
+    local = quat_apply_inverse(
+      robot.root_link_quat_w[:, None].expand(-1, 4, -1),
+      world - (robot.root_link_pos_w - env.scene.env_origins)[:, None],
+    )
+    initial = torch.cat(
+      (
+        local.flatten(1),
+        world.flatten(1),
+        robot.joint_pos,
+        (robot.root_link_pos_w - env.scene.env_origins)[:, 2:3],
+        local.flatten(1),
+      ),
+      -1,
+    )
+    env.command_manager.get_term("motion").reward_state[env_ids] = initial[env_ids]
+
+  def forward(
+    self,
+    aux,
+    joint_pos,
+    joint_vel,
+    linear_velocity,
+    angular_velocity,
+    local,
+    world,
+    measurements,
+    previous,
+    action,
+    last_action,
+    targets,
+    stalled,
+  ):
+    cfg = self.cfg
+    (
+      ref_joints,
+      ref_quat,
+      ref_height,
+      ref_feet,
+      expected,
+      target_speed,
+      heading,
+      turn,
+      speed,
+    ) = targets[:9]
+    old_local = previous[..., :12].reshape(-1, 4, 3)
+    old_world = previous[..., 12:24].reshape(-1, 4, 3)
+    old_joints = previous[..., 24 : 24 + self.num_joints]
+    old_height = previous[..., 24 + self.num_joints]
+    old_ref_feet = previous[..., 25 + self.num_joints :].reshape(-1, 4, 3)
+    ref_foot_vel = (ref_feet - old_ref_feet) / self.dt
+    velocity = (local - old_local) / self.dt
+    world_velocity = (world - old_world) / self.dt
+    relative = quat_mul(quat_inv(ref_quat), aux[..., 3:7])
+    angle = 2 * torch.atan2(relative[..., 1:].norm(dim=-1), relative[..., 0].abs())
+    orientation = torch.exp(-angle.square() / 0.35**2)
+    height = torch.exp(-(aux[..., 2] - ref_height).square() / 0.09**2)
+    stability = torch.exp(
+      -0.5 * (angle.square() / 0.35**2 + (aux[..., 2] - ref_height).square() / 0.09**2)
+    )
+    if self.tracking:
+      ref_joint_vel, ref_linear, ref_angular = targets[9:]
+      direction = ref_linear[..., :2] / speed[:, None].clamp_min(1e-6)
+      horizontal_error = linear_velocity[..., :2] - ref_linear[..., :2]
+      linear_error = linear_velocity - ref_linear
+      angular_error = angular_velocity - ref_angular
+      desired_turn = ref_angular[..., 2]
+    else:
+      ref_joint_vel = (ref_joints - old_joints) / self.dt
+      direction = torch.stack((heading.cos(), heading.sin()), -1)
+      horizontal_error = linear_velocity[..., :2] - target_speed[:, None] * direction
+      linear_error = torch.cat(
+        (
+          horizontal_error,
+          (linear_velocity[..., 2] - (ref_height - old_height) / self.dt)[:, None],
+        ),
+        -1,
+      )
+      quat = aux[..., 3:7]
+      actual_heading = torch.atan2(
+        2 * (quat[..., 0] * quat[..., 3] + quat[..., 1] * quat[..., 2]),
+        1 - 2 * (quat[..., 2].square() + quat[..., 3].square()),
+      )
+      heading_error = torch.atan2(
+        (heading - actual_heading).sin(), (heading - actual_heading).cos()
+      )
+      turn_limit = self.robot_cfg.yaw_rate * (
+        speed / self.robot_cfg.max_turn_speed
+      ).clamp(0, 1)
+      desired_turn = (turn + 2 * heading_error).clamp(-turn_limit, turn_limit)
+      angular_error = angular_velocity - torch.stack(
+        (
+          torch.zeros_like(speed),
+          torch.zeros_like(speed),
+          desired_turn,
+        ),
+        -1,
+      )
+    root_velocity = 0.65 * torch.exp(
+      -linear_error.square().mean(-1) / 0.75**2
+    ) + 0.35 * torch.exp(-angular_error.square().mean(-1) / 1.5**2)
+    forward = torch.where(
+      speed > 0, (linear_velocity[..., :2] * direction).sum(-1), 0.0
+    )
+    scale = speed.clamp_min(cfg.standing_velocity_tracking_sigma)
+    progress = (torch.minimum(forward, speed) / scale).clamp(-1, 1)
+    stable_progress = progress.clamp_max(0) + progress.clamp_min(0) * stability
+    sigma = cfg.standing_velocity_tracking_sigma + (speed / 0.6).clamp(0, 1) * (
+      cfg.forward_velocity_tracking_sigma - cfg.standing_velocity_tracking_sigma
+    )
+    speed_score = torch.exp(-horizontal_error.square().sum(-1) / sigma.square())
+    deficit, excess = (
+      ((target_speed - forward) / sigma).clamp_min(0),
+      ((forward - target_speed) / sigma).clamp_min(0),
+    )
+    joint_error = (
+      joint_pos[..., self.joint_indices] - ref_joints[..., self.joint_indices]
+    )
+    pose_error = (joint_error.square() * self.joint_weights).sum(
+      -1
+    ) / self.joint_weights.sum()
+    joint_velocity_error = (
+      joint_vel[..., self.joint_indices] - ref_joint_vel[..., self.joint_indices]
+    )
+    velocity_error = (joint_velocity_error.square() * self.joint_weights).sum(
+      -1
+    ) / self.joint_weights.sum()
+    pose = 0.7 * torch.exp(-pose_error / 0.28**2) + 0.3 * torch.exp(
+      -pose_error / 0.1**2
+    )
+    foot = torch.exp(-(local - ref_feet).square().mean((-1, -2)) / 0.075**2)
+    geom_contact = (
+      measurements[..., self.num_joints : self.num_joints + 4]
+      .clamp(0, 1)
+      .reshape(-1, 2, 2)
+    )
+    contact = geom_contact.amax(-1)
+    contact_match = (1 - (contact - expected).abs().mean(-1)).clamp(0, 1)
+    missed = (expected * (1 - contact)).mean(-1)
+    swing_weights = (1 - expected).repeat_interleave(2, -1)
+    swing_scores = torch.exp(-(velocity - ref_foot_vel).square().mean(-1))
+    swing = (swing_scores * swing_weights).sum(-1) / swing_weights.sum(-1).clamp_min(
+      1e-6
+    )
+    stance_scores = torch.exp(
+      -world_velocity[..., :2].square().sum(-1) / cfg.stance_foot_vel_sigma**2
+    ).reshape(-1, 2, 2)
+    side_scores = (stance_scores * geom_contact).sum(-1) / geom_contact.sum(
+      -1
+    ).clamp_min(1e-6)
+    stance_weights = torch.maximum(contact, expected)
+    stance_count = stance_weights.sum(-1)
+    stance = torch.where(
+      stance_count > 1e-6,
+      (side_scores * stance_weights).sum(-1) / stance_count.clamp_min(1e-6),
+      1.0,
+    )
+    action_delta = action.clamp(-1, 1) - last_action.clamp(-1, 1)
+    torques = (
+      measurements[..., : self.num_joints][..., self.joint_indices] * TORQUE_SCALE
+    )
+    impact = (measurements[..., -2:].clamp_min(0) - 1.5).clamp_min(0).square().sum(-1)
+    yaw_error = angular_velocity[..., 2] - desired_turn
+    reward = (
+      0.05
+      + cfg.reference_joint_position_reward_coef * pose
+      + cfg.reference_joint_velocity_reward_coef * torch.exp(-velocity_error / 4.0**2)
+      + 0.75 * height
+      + 0.9 * orientation
+      + cfg.reference_root_velocity_reward_coef * root_velocity
+      + cfg.forward_velocity_reward_coef * speed_score * stability
+      + cfg.forward_progress_reward_coef * stable_progress
+      - cfg.forward_velocity_deficit_penalty_coef * deficit
+      - cfg.forward_velocity_excess_penalty_coef * excess
+      + cfg.reference_foot_position_reward_coef * foot
+      + cfg.foot_vel_reward_coef * swing
+      + cfg.stance_foot_reward_coef * stance
+      + cfg.contact_reward_coef * contact_match
+      + 0.45
+      * torch.exp(
+        -joint_velocity_error[..., self.distal_indices].square().mean(-1) / 2.0**2
+      )
+      - cfg.torque_penalty_coef * torques.square().mean(-1)
+      - cfg.action_rate_penalty_coef * action_delta.square().mean(-1)
+      - cfg.distal_action_rate_penalty_coef
+      * action_delta[..., self.distal_actions].square().mean(-1)
+      - cfg.missed_contact_penalty_coef * missed
+      - cfg.foot_impact_penalty_coef * impact
+      + 1.5 * torch.exp(-yaw_error.square() / 0.35**2) * stability
+      - cfg.forward_progress_termination_penalty * stalled
+    )
+    upright = 1 - 2 * aux[..., 4:6].square().sum(-1)
+    fallen = (aux[..., 2] < 0.45) | (aux[..., 2] > 1.55) | (upright < 0.45)
+    valid = (
+      torch.isfinite(aux).all(-1)
+      & torch.isfinite(joint_pos).all(-1)
+      & torch.isfinite(joint_vel).all(-1)
+      & torch.isfinite(action).all(-1)
+      & torch.isfinite(reward)
+    )
+    reward = torch.where(valid, reward - cfg.fall_penalty * fallen, -cfg.fall_penalty)
+    state = torch.cat(
+      (
+        local.flatten(1),
+        world.flatten(1),
+        ref_joints,
+        ref_height[:, None],
+        ref_feet.flatten(1),
+      ),
+      -1,
+    )
+    return reward, state
+
+
+def walking_reward(env):
+  motion = env.command_manager.get_term("motion")
+  robot = env.scene["robot"].data
+  aux = torch.cat(
+    (robot.root_link_pos_w - env.scene.env_origins, robot.root_link_quat_w), -1
+  )
+  world = (
+    env.sim.data.geom_xpos[:, motion.reward.point_geoms]
+    - env.scene.env_origins[:, None]
+  )
+  local = quat_apply_inverse(
+    aux[:, None, 3:7].expand(-1, 4, -1), world - aux[:, None, :3]
+  )
+  value, motion.reward_state = motion.reward(
+    aux,
+    robot.joint_pos,
+    robot.joint_vel,
+    robot.root_link_lin_vel_w,
+    robot.root_link_ang_vel_w,
+    local,
+    world,
+    motion.reward.measure(env),
+    motion.reward_state,
+    env.action_manager.action,
+    env.action_manager.prev_action,
+    motion.episode.reward_targets(motion.state),
+    motion.episode.stalled(motion.state),
+  )
+  return value / motion.reward.cfg.max_reward

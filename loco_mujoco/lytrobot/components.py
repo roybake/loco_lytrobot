@@ -14,6 +14,7 @@ from loco_mujoco.core.reward import Reward
 from .model import IMU_NAMES
 from .contacts import contact_geometry, foot_force_ratio, foot_impact_penalty
 from .footsteps import footstep_overlap
+from .motion import couple_reference_joints
 
 
 def random_uniform(carry, shape, low, high, backend):
@@ -32,7 +33,7 @@ def sensor_frame(imu, lengths, last_action, command, low, high, backend=np, tend
     """Shared simulation/hardware preprocessing; IMU is Nx6 (accel, gyro)."""
     imu = backend.asarray(imu) / backend.asarray([9.81, 9.81, 9.81, 10, 10, 10])
     length_obs = (backend.asarray(lengths) - (high+low)/2) / ((high-low)/2)
-    components = [imu.ravel(), length_obs]
+    components = [imu.reshape(-1), length_obs]
     if tendon_velocity is not None:
         components.append(backend.asarray(tendon_velocity))
     components.extend([last_action, command])
@@ -42,10 +43,12 @@ def sensor_frame(imu, lengths, last_action, command, low, high, backend=np, tend
 def reference_at_phase(table, phase, backend=np):
     """Interpolate a cyclic control table in control-frame units."""
     table = backend.asarray(table)
-    phase = phase % len(table)
-    index = backend.floor(phase).astype(int)
+    frames = table.shape[0]
+    phase = phase % frames
+    index = backend.astype(backend.floor(phase), int)
     fraction = phase-index
-    return (1-fraction)*table[index]+fraction*table[(index+1) % len(table)]
+    return ((1-fraction)*backend.take(table, index, axis=0)
+            +fraction*backend.take(table, (index+1) % frames, axis=0))
 
 
 def tendon_velocity_from_lengths(lengths, previous, velocity, initialized, dt, scale, alpha, backend=np):
@@ -204,8 +207,19 @@ class LYTTendonControl(DefaultControl):
             raise ValueError("Invalid tendon smoothing/rate/delay configuration")
         self.smoothing, self.max_length_rate, self.delay_max_steps = smoothing, max_length_rate, delay_max_steps
         self.tendon_ids = env.model.actuator_trnid[:, 0].copy()
-        self.mode = ("reference_length_residual"
-                     if env.task == "deepmimic" or env.walking_commands is not None else "absolute_length")
+        if env.reference_control:
+            self.mode = "reference_length_residual"
+        elif env.walking_commands is not None:
+            self.mode = "standing_length_offset"
+        else:
+            self.mode = "absolute_length"
+        if self.mode == "standing_length_offset":
+            data = mujoco.MjData(env.model)
+            couple_reference_joints(env.model, data.qpos)
+            mujoco.mj_forward(env.model, data)
+            low, high = env.model.actuator_ctrlrange.T
+            self.action_offset = np.clip(data.actuator_length, low, high)
+            self.action_scale = np.maximum(self.action_offset-low, high-self.action_offset)
         self.residual_scale = -env.model.actuator_forcerange[:, 0]/env.model.actuator_gainprm[:, 0]
         super().__init__(env)
 
@@ -233,22 +247,13 @@ class LYTTendonControl(DefaultControl):
     def generate_action(self, env, action, model, data, carry, backend):
         state = carry.control_func_state
         requested = backend.clip(action, -1, 1)
-        if self.mode == "reference_length_residual":
+        if self.mode == "standing_length_offset":
+            lengths = backend.asarray(self.action_offset)+requested*backend.asarray(self.action_scale)
+            requested = backend.clip((lengths-self.norm_act_mean)/self.norm_act_delta, -1, 1)
+        elif self.mode == "reference_length_residual":
             if env.walking_commands is not None:
-                if env._reward_function.get_name() == "LYTSuperMimicReward":
-                    command = env.obs_container["sensors"].command(env, data, carry, backend)
-                    base = command[-model.nu:]*self.norm_act_delta+self.norm_act_mean
-                else:
-                    from .walking import (walking_gait_speed, walking_reference_command, walking_phase_step,
-                                          STANDING_TRANSITION_SPEED)
-                    sensor = carry.observation_states.sensors
-                    gait_speed = walking_gait_speed(sensor.target_speed, sensor.yaw_rate, env.turn_radius, backend)
-                    phase = sensor.phase+walking_phase_step(
-                        sensor.target_speed, sensor.yaw_rate, sensor.goal_speed, sensor.phase, sensor.walk_blend,
-                        env.reference_speed, env.turn_radius, env.walking_commands["acceleration"], env.dt,
-                        env.walking_stop_phases, env.th.len_trajectory(0), backend)
-                    base = walking_reference_command(env.walking_reference_commands, gait_speed, phase,
-                                                     STANDING_TRANSITION_SPEED, backend, blend=sensor.walk_blend)
+                command = env.obs_container["sensors"].command(env, data, carry, backend)
+                base = command[-model.nu:]*self.norm_act_delta+self.norm_act_mean
             else:
                 index = backend.minimum(carry.traj_state.subtraj_step_no+1, len(env.reference_tendon_commands)-1)
                 base = backend.asarray(env.reference_tendon_commands)[index]

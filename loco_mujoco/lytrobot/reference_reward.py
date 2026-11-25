@@ -174,7 +174,11 @@ class LYTReferenceReward(Reward):
         forward = data.qvel[0]
         target = backend.clip(forward, *self.velocity_range)
         progress = backend.clip(forward/self.velocity_range[0], -1, 1)
-        return forward, target, env.target_speed, progress, self.forward_velocity_tracking_sigma
+        return forward, target, progress, self.forward_velocity_tracking_sigma
+
+    def velocity_penalties(self, env, carry, forward, target, sigma, backend):
+        return (backend.maximum((target-forward)/sigma, 0),
+                backend.maximum((forward-target)/sigma, 0))
 
     def __call__(self, state, action, next_state, absorbing, info, env, model, data, carry, backend):
         previous = carry.reward_state
@@ -192,13 +196,12 @@ class LYTReferenceReward(Reward):
         height = backend.exp(-(data.qpos[2]-ref.qpos[2])**2/0.09**2)
         root_velocity = (0.65*backend.exp(-backend.mean(linear_error**2)/0.75**2)
                          +0.35*backend.exp(-backend.mean(angular_error**2)/1.5**2))
-        forward, target, speed_scale, progress, speed_sigma = self.movement_targets(env, data, carry, ref, backend)
+        forward, target, progress, speed_sigma = self.movement_targets(env, data, carry, ref, backend)
         speed = backend.exp(-speed_error/speed_sigma**2)
         stability = backend.sqrt(orientation*height)
-        speed_scale = backend.maximum(backend.abs(speed_scale), 1e-6)
         stable_progress = backend.minimum(progress, 0)+backend.maximum(progress, 0)*stability
-        deficit = backend.clip((target-forward)/speed_scale, 0, 2)
-        excess = backend.clip((forward-target)/speed_scale, 0, 2)
+        # Keep a speed-error signal outside the narrow exponential reward peak.
+        deficit, excess = self.velocity_penalties(env, carry, forward, target, speed_sigma, backend)
         weights = backend.asarray(self.joint_weights)
         pose_error = backend.sum((data.qpos[self.qpos_indices]-ref.qpos[self.qpos_indices])**2*weights)/backend.sum(weights)
         joint_velocity_error = data.qvel[self.qvel_indices]-ref.qvel[self.qvel_indices]*reference_rate

@@ -79,13 +79,15 @@ def couple_reference_joints(model, poses):
 
 
 def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
-              preserve_root_xy_velocity=False, knee_flexion_slowdown=None, loop=False):
+              preserve_root_xy_velocity=False, knee_flexion_slowdown=None, loop=False,
+              clip_index=0):
     """Resample an endpoint-inclusive clip; walking repeats its full duration."""
     with np.load(path, allow_pickle=True) as source:
         names = source["joint_names"].tolist()
-        qpos, qvel = source["qpos"].copy(), source["qvel"].copy()
+        start, end = source["split_points"][clip_index:clip_index+2]
+        qpos, qvel = source["qpos"][start:end].copy(), source["qvel"][start:end].copy()
         frequency = float(source["frequency"])
-        contacts = source["foot_contact"].copy() if "foot_contact" in source else None
+        contacts = source["foot_contact"][start:end].copy() if "foot_contact" in source else None
     if len(names) != len(set(names)) or names[0] != "root":
         raise ValueError(f"{path}: expected unique names and a root free joint first")
     if (qpos.shape[1] != 7 + len(names) - 1 or qvel.shape != (len(qpos), 6 + len(names) - 1)
@@ -169,6 +171,7 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
         raise ValueError(f"{path}: motion exceeds physical joint limits: {list(violations)}. "
                          "Use reference.clip_to_joint_limits=true to explicitly project the reference; "
                          "review the audit before long training.")
+    couple_reference_joints(model, q)
     # Servo ctrlrange bounds target lengths, not reference poses. Keep the
     # gait geometry intact; the controller clips and rate-limits commands.
     q[:, :3] += np.asarray(offset)
@@ -219,7 +222,7 @@ def make_trajectory(model, task, dt, reference=None):
     root_x_offset = float(reference.get("root_x_offset", 0.0))
     qs, vs, split, reports = [], [], [0], []
     for kind in kinds:
-        default_path = ROBOT_ROOT / "reference_data" / "walk_1p0mps_40hz.npz" if task == "amp" else root / "stairs_supported.npz"
+        default_path = ROBOT_ROOT / "reference_data" / "prepared" / "walking_cycle.npz" if task == "amp" else root / "stairs_supported.npz"
         path = Path(reference.get("path", default_path))
         q, v, report = load_clip(path, model, dt, reference.get("clip_to_joint_limits", False),
                                   offset=(root_x_offset, 0.0, 0.0),

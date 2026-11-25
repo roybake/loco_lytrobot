@@ -9,7 +9,7 @@ from loco_mujoco.core.visuals.mp4 import MP4Writer
 
 
 class EvaluationVideo:
-    def __init__(self, envs, path, fps=30, width=1920, height=1080):
+    def __init__(self, envs, path, fps=60, width=1920, height=1080):
         if fps <= 0 or width < 2 or height < 2:
             raise ValueError("Video FPS and dimensions must be positive")
         self.path, self.fps = Path(path), fps
@@ -24,7 +24,7 @@ class EvaluationVideo:
         self.perturb = mujoco.MjvPerturb()
         self.set_environments(envs)
         try:
-            self.writer = MP4Writer(self.path, fps, width, height)
+            self.writer = MP4Writer(self.path, fps, width, height, compress=False)
         except Exception:
             self._close_renderer()
             raise

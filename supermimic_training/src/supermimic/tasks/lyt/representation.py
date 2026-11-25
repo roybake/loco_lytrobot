@@ -1,0 +1,305 @@
+import torch
+from mjlab.utils.lab_api.math import quat_apply
+
+from supermimic.envs.world_model_env import WorldModelEnv
+from supermimic.models import Dynamics
+from supermimic.replay_buffer import ReplayBuffer
+from supermimic.representations import GenCoordRepresentation, _root_loss_blocks
+from supermimic.utils.gencoord_helpers import decompose_rep_state
+
+
+class LytReplayBuffer(ReplayBuffer):
+  """Store training data on the learner's GPU without duplicating sensor frames."""
+
+  def __init__(self, schema, buffer_size, num_envs, device):
+    super().__init__(
+      {name: spec for name, spec in schema.items() if name != "actor_obs"},
+      buffer_size=buffer_size,
+      num_envs=num_envs,
+      device=device,
+    )
+
+  def insert(self, td):
+    super().insert(td.exclude("actor_obs"))
+
+  def sample_causal(self, sequence_length, batch_size):
+    window, padded = super().sample_causal(sequence_length, batch_size)
+    return (
+      window.set("actor_obs", window["state"][..., -84:]),
+      padded,
+    )
+
+
+class LytRepresentation(GenCoordRepresentation):
+  """Generalized robot state plus the causal IMU/tendon sensor frame."""
+
+  LOSS_WEIGHT_CONFIG = {
+    **GenCoordRepresentation.LOSS_WEIGHT_CONFIG,
+    "measurement": "nominal_error_sensor",
+    "reward_measurement": "nominal_error_sensor",
+  }
+
+  def __init__(self, default_joint_pos, full_state_dim):
+    super().__init__(len(default_joint_pos), default_joint_pos)
+    self.physical_full_dim = self.full_state_dim
+    self.physical_rep_dim = self.rep_state_dim
+    self.physical_prediction_dim = self.prediction_dim
+    self.measurement_dim, self.frame_dim, self.actuators = 56, 84, 14
+    self.reward_measurement_dim = self.num_joints + 6
+    self.full_state_dim += self.frame_dim + self.reward_measurement_dim
+    self.rep_state_dim += self.frame_dim + self.reward_measurement_dim
+    self.prediction_dim += self.measurement_dim + self.reward_measurement_dim
+    self.control_history_dim = full_state_dim - self.full_state_dim
+    if self.control_history_dim < 0 or self.control_history_dim % self.actuators:
+      raise ValueError(f"Invalid LYT state width: {full_state_dim}")
+    self.full_state_dim = full_state_dim
+    self.rep_state_dim += self.control_history_dim
+    self.reward_offset = self.physical_rep_dim + self.control_history_dim
+    self.sensor_offset = self.reward_offset + self.reward_measurement_dim
+
+  def bind(self, env, sim_context):
+    super().bind(env, sim_context)
+    self.episode = env.command_manager.get_term("motion").episode
+    self.reward = env.command_manager.get_term("motion").reward
+    self.io = env.action_manager.get_term("tendons").io
+    self.sim_context = sim_context
+    context = sim_context.find("domain_randomization")
+    randomization = env.action_manager.get_term("tendons").randomization
+    tendon_offset = sum(
+      values.shape[1] for values, _ in randomization.context_fields[:-2]
+    )
+    self.tendon_columns = slice(
+      context.start + tendon_offset, context.start + tendon_offset + self.actuators
+    )
+    model = env.sim.mj_model
+    robot = env.scene["robot"]
+    joint_types = model.jnt_type[robot.indexing.joint_ids.cpu().numpy()]
+    self.register_buffer(
+      "joint_units",
+      torch.tensor(
+        [0.01 if kind == 2 else 1.0 for kind in joint_types], device=env.device
+      ),
+    )
+    self.register_buffer(
+      "joint_pos_errors",
+      torch.tensor(
+        [0.005 if kind == 2 else 0.1 for kind in joint_types], device=env.device
+      ),
+    )
+    self.register_buffer(
+      "joint_vel_errors",
+      torch.tensor(
+        [0.05 if kind == 2 else 3.14 for kind in joint_types], device=env.device
+      ),
+    )
+    self._proprio_noise_bounds.zero_()
+
+  def represent(self, full_state):
+    physical = full_state[..., : self.physical_full_dim]
+    # The parent reshape uses full_state_dim; the robot's augmented width
+    # belongs only to this adapter, not to the generalized-coordinate layout.
+    from supermimic.utils.gencoord_helpers import compute_gencoord_state
+
+    represented = compute_gencoord_state(physical.reshape(-1, self.physical_full_dim))
+    represented = represented.reshape(*physical.shape[:-1], self.physical_rep_dim)
+    return torch.cat((represented, full_state[..., self.physical_full_dim :]), -1)
+
+  def reconstruct_full_state(self, aux_state, rep_state):
+    physical = super().reconstruct_full_state(
+      aux_state, rep_state[..., : self.physical_rep_dim]
+    )
+    return torch.cat((physical, rep_state[..., self.physical_rep_dim :]), -1)
+
+  def apply_prediction(self, aux_state, rep_state, prediction, dt):
+    physical = prediction[..., : self.physical_prediction_dim]
+    physical = torch.cat((physical[..., :6], physical[..., 6:] * self.joint_units), -1)
+    next_aux, next_rep = super().apply_prediction(
+      aux_state, rep_state[..., : self.physical_rep_dim], physical, dt
+    )
+    measured = prediction[
+      ...,
+      self.physical_prediction_dim : self.physical_prediction_dim
+      + self.measurement_dim,
+    ]
+    reward_measurements = prediction[..., -self.reward_measurement_dim :]
+    previous = rep_state[..., self.sensor_offset :]
+    frame = self.io.frame(
+      measured,
+      previous[..., -self.actuators :],
+      previous,
+      torch.zeros_like(measured[..., 0], dtype=torch.bool),
+    )
+    history = rep_state[..., self.physical_rep_dim : self.reward_offset]
+    return next_aux, torch.cat((next_rep, history, reward_measurements, frame), -1)
+
+  def joint_state(self, rep_state):
+    return super().joint_state(rep_state[..., : self.physical_rep_dim])
+
+  def world_frame_bodies(self, aux_state, rep_state):
+    return super().world_frame_bodies(
+      aux_state, rep_state[..., : self.physical_rep_dim]
+    )
+
+  def proprio_term_widths(self, num_actions):
+    return [42, 14, 14, 14]
+
+  def proprio_noise_bounds(self, num_actions, device):
+    return torch.zeros(self.frame_dim, device=device)
+
+  def compute_actor_sensor(
+    self,
+    rep_state,
+    sim_ctx,
+    aux_state=None,
+    joint_state=None,
+    last_action=None,
+    sim_actor_obs=None,
+    noisy=False,
+  ):
+    obs = (
+      rep_state[..., self.sensor_offset :] if sim_actor_obs is None else sim_actor_obs
+    )
+    return self.add_proprio_noise(obs) if noisy else obs
+
+  def compute_wm_obs(self, rep_state, aux_state, joint_state, sim_ctx):
+    return rep_state[..., self.sensor_offset :]
+
+  def loss_blocks(self, rep_state, aux_state):
+    _, _, _, _, joints, velocities = decompose_rep_state(
+      rep_state[..., : self.physical_rep_dim]
+    )
+    return {
+      **_root_loss_blocks(aux_state),
+      "joint_pos": joints * (0.1 / self.joint_pos_errors),
+      "joint_vel": velocities * (3.14 / self.joint_vel_errors),
+      "measurement": rep_state[
+        ..., self.sensor_offset : self.sensor_offset + self.measurement_dim
+      ],
+      "reward_measurement": rep_state[..., self.reward_offset : self.sensor_offset],
+    }
+
+
+class LytDynamics(Dynamics):
+  def __init__(self, representation, *args, **kwargs):
+    super().__init__(representation, *args, **kwargs)
+    self.io = representation.io
+    self.sim_context = representation.sim_context
+    self.tendon_columns = representation.tendon_columns
+    self.physical_rep_dim = representation.physical_rep_dim
+    self.sensor_offset = representation.sensor_offset
+    self.reward_offset = representation.reward_offset
+    self.control_history_dim = representation.control_history_dim
+
+  def process_action(self, rep_state, action, tendon_scale=1.0):
+    applied = self.io.applied(action, rep_state[..., -self.num_actions :], tendon_scale)
+    return self.io.lengths(applied)
+
+  def forward(self, rep_state, action, aux_state, sim_ctx):
+    tendon_scale = self.sim_context.denormalize(sim_ctx, self.tendon_columns)
+    controls = self.process_action(rep_state, action, tendon_scale)
+    applied = self.io.normalize_lengths(controls)
+    inputs = torch.cat(
+      (self.state_normalizer(rep_state), self.action_normalizer(controls), sim_ctx), -1
+    )
+    with torch.autocast("cuda", torch.bfloat16, enabled=inputs.is_cuda):
+      prediction = self.mlp(inputs).float()
+    next_aux, next_rep = self._apply_prediction(
+      aux_state, rep_state, prediction, self.dt
+    )
+    history = torch.cat(
+      (
+        rep_state[..., -self.num_actions :],
+        rep_state[..., self.physical_rep_dim : self.reward_offset],
+      ),
+      -1,
+    )
+    history = history[..., : self.control_history_dim]
+    return next_aux, torch.cat(
+      (
+        next_rep[..., : self.physical_rep_dim],
+        history,
+        next_rep[..., self.reward_offset : self.sensor_offset],
+        next_rep[..., self.sensor_offset : -self.num_actions],
+        applied,
+      ),
+      -1,
+    )
+
+
+class LytWorldModelEnv(WorldModelEnv):
+  def _configure_termination(self, env):
+    self.episode = env.unwrapped.command_manager.get_term("motion").episode
+    self.reward = self.representation.reward
+
+  def reset(self, batch):
+    self.command_state = batch["command_state"].detach()
+    self.reward_state = batch["reward_state"].detach()
+    return super().reset(batch)
+
+  def _update_goal(self):
+    self._ref_body_state = self.episode.body_state(self.command_state)
+    self.reward_targets = self.episode.reward_targets(self.command_state)
+    self._wm_goal_obs, actor_goal = self.episode.goal(
+      self.command_state, self.aux_state
+    )
+    self._task_goal_obs = {
+      "motion": actor_goal,
+      "velocity": self.episode.command(self.command_state),
+    }
+
+  def get_observations(self):
+    obs = super().get_observations()
+    return obs.set("critic", torch.cat((obs["critic"], self.reward_state), -1))
+
+  def _compute_reward(self, actions):
+    representation = self.representation
+    _, _, velocity, angular, joints, joint_velocities = decompose_rep_state(
+      self.rep_state[..., : representation.physical_rep_dim]
+    )
+    positions, rotations, *_ = representation.world_frame_bodies(
+      self.aux_state, self.rep_state
+    )
+    local, world = self.reward.points(self.aux_state, positions, rotations)
+    measurements = self.rep_state[
+      ..., representation.reward_offset : representation.sensor_offset
+    ]
+    value, self.reward_state = self.reward(
+      self.aux_state,
+      joints,
+      joint_velocities,
+      quat_apply(self.aux_state[..., 3:7], velocity),
+      quat_apply(self.aux_state[..., 3:7], angular),
+      local,
+      world,
+      measurements,
+      self.reward_state,
+      actions,
+      self.last_actions,
+      self.reward_targets,
+      self.episode.stalled(self.command_state),
+    )
+    return representation.dt * value
+
+  def _compute_commands(self):
+    self.command_state = self.episode.advance(self.command_state)
+    self._update_goal()
+
+  def _compute_term_prob(self, aux_state, ref_body_pos_w, ref_body_quat_w):
+    self.command_state = self.episode.progress(
+      self.command_state, aux_state[:, :2], soft=True
+    )
+    height = aux_state[..., 2]
+    upright = 1 - 2 * aux_state[..., 4:6].square().sum(-1)
+    error = torch.maximum(0.45 / height.clamp_min(1e-6), 1.45 - upright)
+    error = torch.maximum(error, height / 1.55)
+    # Preserve the 50 Hz reference implementation's survival over physical time.
+    log_survival = torch.nn.functional.logsigmoid(
+      (1 - error) / self._termination_softness
+    )
+    health = -torch.expm1(log_survival * (self.representation.dt / 0.02))
+    failure = 1 - (1 - health) * (1 - self.episode.stalled(self.command_state))
+    timeout = self.episode.finished(self.command_state)
+    finite = torch.isfinite(aux_state).all(-1) & torch.isfinite(
+      self.rep_state[..., : self.representation.physical_rep_dim]
+    ).all(-1)
+    return torch.where(timeout | ~finite, 1.0, failure)
