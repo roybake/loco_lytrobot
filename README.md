@@ -42,7 +42,7 @@ cd /home/yeah/code/loco-mujoco/supermimic_training
 # 自动评估并保存视频
 uv run --locked python evaluate.py "supermimic_training/runs/1124-14:08/best.pt" --video "supermimic_training/runs/1124-14:08/best.pt"
 uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
-  "supermimic_training/runs/1125-10:36/latest.pt" --keyboard
+  "supermimic_training/runs/1125-15:57/best.onnx" --keyboard
 
 ```
 
