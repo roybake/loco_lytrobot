@@ -33,46 +33,32 @@ def main():
   display = parser.add_mutually_exclusive_group()
   display.add_argument("--keyboard", action="store_true")
   display.add_argument("--video", type=Path)
-  parser.add_argument("--speed", type=float, default=0.0)
-  parser.add_argument("--turn", type=float, default=0.0)
   args = parser.parse_args()
   onnx = args.checkpoint.suffix == ".onnx"
-  if onnx and not args.keyboard:
-    parser.error("ONNX preview requires --keyboard")
-  if args.keyboard and args.speed == 0 and args.turn != 0:
-    parser.error("Turning requires a positive walking speed")
-  if not torch.cuda.is_available() or torch.device(args.device).type != "cuda":
+  if not args.keyboard and (
+    not torch.cuda.is_available() or torch.device(args.device).type != "cuda"
+  ):
     parser.error("Evaluation requires a CUDA GPU")
-  device = setup_device(args.device)
-  torch.cuda.set_device(device)
+  device = setup_device("cpu" if args.keyboard else args.device)
   if args.keyboard:
+    torch.set_num_threads(1)
     torch.compiler.set_stance("force_eager")
+  else:
+    torch.cuda.set_device(device)
   if onnx:
+    actor = OnnxPolicy(args.checkpoint.expanduser())
     root = args.checkpoint.expanduser().resolve().parent
     robot = RobotConfig(**json.loads((root / "config.json").read_text())["robot"])
     motions = sorted(str(path) for path in (root / "motions").glob("*.npz"))
-    policy = OnnxPolicy(args.checkpoint.expanduser())
   else:
     robot, actor, motions = load_actor(args.checkpoint, device)
-    if args.keyboard:
-      policy = SinglePolicy(actor)
-  if not (
-    0 <= args.speed <= robot.walking_speed[1]
-    and -robot.yaw_rate <= args.turn <= robot.yaw_rate
-  ):
-    parser.error("Speed or turn exceeds the robot command limits")
   if args.episodes < 1 or (
     args.clip is not None and not 0 <= args.clip < len(motions)
   ):
     parser.error("Invalid episode count or motion clip index")
   if args.keyboard:
-    import warp as wp
-
-    wp.init()
-    stream = torch.cuda.Stream(device=device, priority=-1)
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream), wp.ScopedStream(wp.stream_from_torch(stream)):
-      keyboard(robot, policy, motions, device, args.speed, args.turn)
+    policy = actor if onnx else SinglePolicy(actor)
+    keyboard(robot, policy, motions, args.clip)
   else:
     evaluator = Evaluation(robot, actor, motions, device, args.episodes, args.clip)
     try:

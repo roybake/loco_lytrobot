@@ -76,10 +76,15 @@ class RewardConfig:
   forward_progress_termination_penalty: float = 2.0
   stance_foot_reward_coef: float = 1.0
   stance_foot_vel_sigma: float = 0.15
+  gait_alignment_penalty_coef: float = 0.4
+  foot_lateral_tracking_sigma: float = 0.04
+  foot_heading_tracking_sigma: float = 0.15
+  joint_acceleration_penalty_coef: float = 0.15
+  joint_acceleration_scale: float = 100.0
   foot_impact_penalty_coef: float = 0.5
   torque_penalty_coef: float = 0.0004
-  action_rate_penalty_coef: float = 0.1
-  distal_action_rate_penalty_coef: float = 0.12
+  action_rate_penalty_coef: float = 2.0
+  leg_action_rate_penalty_coef: float = 2.4
   fall_penalty: float = 10.0
 
   @property
@@ -104,7 +109,7 @@ class RewardConfig:
 
 @dataclass(frozen=True)
 class RobotConfig:
-  reference_path: str = "../robot/reference_data/prepared/walking_cycle.npz"
+  reference_path: str = "robot/reference_data/Bwalk"
   timestep: float = 0.002
   substeps: int = 5
   episode_steps: int = 3000
@@ -184,6 +189,8 @@ class TrainingConfig:
   lr: float = 2e-4
   log_interval: int = 100
   checkpoint_interval: int = 4000
+  model_warmup_updates: int = 200
+  model_warmup_action_noise_std: float = 0.02
   wandb_project: str = "lytrobot"
 
 
@@ -198,6 +205,13 @@ def load_config(path):
   training = TrainingConfig(**data.get("training", {}))
   if min(training.num_envs, training.policy_batch_size) < 1:
     raise ValueError("Environment and policy batch sizes must be positive")
+  if training.model_warmup_updates < 0:
+    raise ValueError("World model warmup updates must be nonnegative")
+  if (
+    not math.isfinite(training.model_warmup_action_noise_std)
+    or training.model_warmup_action_noise_std < 0
+  ):
+    raise ValueError("World model warmup action noise must be finite and nonnegative")
   return robot, training
 
 
@@ -217,7 +231,7 @@ def runner_config(robot, training):
     buffer_size=training.replay_steps,
     replay_ratio=training.replay_ratio,
     latent_bc_weight=0.0,
-    sampling_mode="start",
+    sampling_mode="uniform",
     slot_mix={},
     log_interval=training.log_interval,
     save_interval=training.checkpoint_interval,
@@ -229,7 +243,7 @@ def runner_config(robot, training):
       horizon=round(0.14 / robot.dt) + 1,
     ),
     policy=ActorCriticPolicyLearnerCfg(
-      lr=2 * training.lr,
+      lr=training.lr,
       critic_lr=training.lr,
       start_candidates=8,
       batch_size=training.policy_batch_size,

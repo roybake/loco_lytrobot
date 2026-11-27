@@ -267,8 +267,20 @@ def test_actor_has_no_privileged_inputs_and_amp_dataset_is_clean(walk_env):
 def test_randomized_mjx_mass_keeps_subtree_mass_consistent(walk_env):
     from mujoco import mjx
     walk_env.reset(jax.random.PRNGKey(1))
-    model = mjx.put_model(walk_env.model)
-    data = mjx.put_data(walk_env.model, walk_env._data)
+    # This test exercises mass randomization only. JAX does not implement the
+    # production Warp model's contact-force sensors, so omit those observers.
+    spec = walk_env._mjspec.copy()
+    for sensor in list(spec.sensors):
+        if sensor.type == mujoco.mjtSensor.mjSENS_CONTACT:
+            spec.delete(sensor)
+    mechanical = spec.compile()
+    np.testing.assert_array_equal(mechanical.body_mass, walk_env.model.body_mass)
+    state_data = mujoco.MjData(mechanical)
+    state_data.qpos[:] = walk_env._data.qpos
+    state_data.qvel[:] = walk_env._data.qvel
+    mujoco.mj_forward(mechanical, state_data)
+    model = mjx.put_model(mechanical)
+    data = mjx.put_data(mechanical, state_data)
     carry = walk_env._additional_carry
     state = carry.domain_randomizer_state.replace(mass=jnp.full(walk_env.model.nbody, 1.15))
     model, _, _ = walk_env._domain_randomizer.update(walk_env, model, data,

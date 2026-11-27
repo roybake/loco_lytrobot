@@ -1,5 +1,5 @@
 [robot]
-reference_path = "../robot/reference_data/prepared/walking_cycle.npz"
+reference_path = "robot/reference_data/Bwalk"
 timestep = 0.002
 substeps = 5
 episode_steps = 3000
@@ -35,10 +35,15 @@ forward_velocity_excess_penalty_coef = 1.0
 forward_progress_termination_penalty = 2.0
 stance_foot_reward_coef = 1.0
 stance_foot_vel_sigma = 0.15
+gait_alignment_penalty_coef = 0.4
+foot_lateral_tracking_sigma = 0.04
+foot_heading_tracking_sigma = 0.15
+joint_acceleration_penalty_coef = 0.15
+joint_acceleration_scale = 100.0
 foot_impact_penalty_coef = 0.5
 torque_penalty_coef = 0.0004
-action_rate_penalty_coef = 0.1
-distal_action_rate_penalty_coef = 0.12
+action_rate_penalty_coef = 2.0
+leg_action_rate_penalty_coef = 2.4
 fall_penalty = 10.0
 
 [randomization]
@@ -67,3 +72,5 @@ model_batches = 10
 policy_batch_size = 256
 replay_steps = 1000
 replay_ratio = 16.0
+model_warmup_updates = 200
+model_warmup_action_noise_std = 0.02

@@ -26,6 +26,7 @@ class WalkingReference(nn.Module):
   tensor_names = (
     "cycle_joints",
     "cycle_quat",
+    "root_offsets",
     "standing",
     "heights",
     "stop_phases",

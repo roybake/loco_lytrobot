@@ -1,9 +1,9 @@
-import os
 import math
-from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import numpy as np
 
@@ -13,8 +13,8 @@ from .config import ROOT, RobotConfig
 def render_video(
   path,
   motions,
-  velocity,
   fps,
+  velocity=None,
   readings=None,
   stages=None,
   velocity_result="",
@@ -28,12 +28,14 @@ def render_video(
       motion_ends=np.cumsum([len(clip["motion"]) for clip in motions]),
       motion_names=[clip["name"] for clip in motions],
       motion_results=[clip["motion_result"] for clip in motions],
-      velocity=velocity,
       fps=fps,
     )
+    if velocity is None or readings is not None:
+      fields["reference"] = np.concatenate([clip["reference"] for clip in motions])
+    if velocity is not None:
+      fields["velocity"] = velocity
     if readings is not None:
       fields.update(
-        reference=np.concatenate([clip["reference"] for clip in motions]),
         readings=readings,
         stages=stages,
         velocity_result=velocity_result,
@@ -56,6 +58,7 @@ def encode(data, path):
 
   if os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1":
     import ctypes
+
     from mujoco.egl import egl_ext as EGL
 
     extensions = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int)(
@@ -71,18 +74,18 @@ def encode(data, path):
   from .robot import build_model
 
   with np.load(data) as poses:
-    motion, velocity = (
-      poses["motion"].astype(np.float64),
-      poses["velocity"].astype(np.float64),
-    )
+    motion = poses["motion"].astype(np.float64)
+    tracking_only = "velocity" not in poses
+    trajectories = (motion,) if tracking_only else (motion, poses["velocity"])
     fps = float(poses["fps"])
     motion_ends = poses["motion_ends"]
     motion_starts = np.concatenate(([0], motion_ends[:-1]))
     motion_names = poses["motion_names"]
     motion_results = poses["motion_results"]
     control = "readings" in poses
-    if control:
+    if tracking_only or control:
       reference = poses["reference"].astype(np.float64)
+    if control:
       readings, stages = poses["readings"], poses["stages"]
       velocity_result = str(poses["velocity_result"])
   model = build_model(RobotConfig())
@@ -93,6 +96,7 @@ def encode(data, path):
   camera = mujoco.MjvCamera()
   camera.distance, camera.azimuth, camera.elevation = 2.5, 135, -13
   width, height, video_fps = 960, 1080, 60
+  panels = 1 if tracking_only else 2
   motion_video_ends = np.cumsum(
     np.ceil((motion_ends - motion_starts) * video_fps / fps).astype(int)
   )
@@ -100,10 +104,9 @@ def encode(data, path):
   model.vis.global_.offwidth, model.vis.global_.offheight = width, height
   delta = np.empty(model.nv)
   label = "fontcolor=white:fontsize=36:box=1:boxcolor=black@0.65:boxborderw=6:y=16"
-  overlay = (
-    f"drawtext=text='Motion tracking':x=16:{label},"
-    f"drawtext=text='Velocity control':x={width + 16}:{label}"
-  )
+  overlay = f"drawtext=text='Motion tracking':x=16:{label}"
+  if not tracking_only:
+    overlay += f",drawtext=text='Velocity control':x={width + 16}:{label}"
   if control:
     overlay = (
       f"drawtext=text='Motion + reference gait':x=16:{label},"
@@ -120,7 +123,7 @@ def encode(data, path):
     "-pixel_format",
     "rgb24",
     "-video_size",
-    f"{width * 2}x{height}",
+    f"{width * panels}x{height}",
     "-framerate",
     str(video_fps),
     "-i",
@@ -144,17 +147,19 @@ def encode(data, path):
     mujoco.Renderer(model, height=height, width=width) as renderer,
     subprocess.Popen(command, stdin=subprocess.PIPE) as encoder,
   ):
-    image = np.empty((height, width * 2, 3), dtype=np.uint8)
+    image = np.empty((height, width * panels, 3), dtype=np.uint8)
     pixels = np.empty((height, width, 3), dtype=np.uint8)
     viewport = mujoco.MjrRect(0, 0, width, height)
-    frames = max(int(motion_video_ends[-1]), math.ceil(len(velocity) * video_fps / fps))
+    frames = int(motion_video_ends[-1])
+    if not tracking_only:
+      frames = max(frames, math.ceil(len(trajectories[1]) * video_fps / fps))
     if control:
       frames += video_fps
     for i in range(frames):
       clip = min(
         np.searchsorted(motion_video_ends, i, side="right"), len(motion_ends) - 1
       )
-      for panel, trajectory in enumerate((motion, velocity)):
+      for panel, trajectory in enumerate(trajectories):
         if panel == 0:
           start, end = motion_starts[clip], motion_ends[clip]
           source_frame = start + (i - motion_video_starts[clip]) * fps / video_fps
@@ -173,7 +178,7 @@ def encode(data, path):
         mujoco.mj_forward(model, state)
         camera.lookat[:] = (state.qpos[0], state.qpos[1], 0.50)
         renderer.update_scene(state, camera)
-        if control and panel == 0:
+        if (tracking_only or control) and panel == 0:
           reference_state.qpos[:] = reference[first]
           mujoco.mj_differentiatePos(
             model, delta, 1.0, reference[first], reference[following]
@@ -214,7 +219,7 @@ def encode(data, path):
             f"Clip {clip + 1}/{len(motion_ends)}: {motion_names[clip]}\n"
             f"Time: {elapsed:.2f} s | {status}"
           )
-          if control:
+          if tracking_only or control:
             text += (
               "\n"
               "Solid: policy | Cyan: reference\n"

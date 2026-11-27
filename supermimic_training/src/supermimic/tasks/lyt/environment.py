@@ -155,17 +155,22 @@ def full_state(env):
   )
 
 
-def unhealthy(env):
-  pose = env.scene["robot"].data.root_link_pose_w
+def unhealthy_state(pose, qpos, qvel):
   upright = 1 - 2 * pose[:, 4:6].square().sum(-1)
-  height = pose[:, 2] - env.scene.env_origins[:, 2]
+  height = pose[:, 2]
   return (
     (height < 0.45)
     | (height > 1.55)
     | (upright < 0.45)
-    | ~torch.isfinite(env.sim.data.qpos).all(-1)
-    | ~torch.isfinite(env.sim.data.qvel).all(-1)
+    | ~torch.isfinite(qpos).all(-1)
+    | ~torch.isfinite(qvel).all(-1)
   )
+
+
+def unhealthy(env):
+  pose = env.scene["robot"].data.root_link_pose_w
+  pose[:, :3] -= env.scene.env_origins
+  return unhealthy_state(pose, env.sim.data.qpos, env.sim.data.qvel)
 
 
 def forward_progress_failed(env):
@@ -213,6 +218,7 @@ class LytMotionCommand(MotionCommand):
     self.reward_state = torch.zeros(
       (env.num_envs, self.reward.state_dim), device=self.device
     )
+    self.quality = torch.zeros((env.num_envs, 4), device=self.device)
     self.state = self.episode.sample(env.num_envs)
     self._refresh_reference()
 
@@ -291,6 +297,9 @@ class LytMotionCommand(MotionCommand):
 
 class LytTerminationManager(TerminationManager):
   def compute(self):
+    # Contacts, spatial velocities and joint state must describe the same
+    # post-integration instant used by the imagined reward.
+    self._env.sim.forward()
     dones = super().compute()
     env = self._env
     motion = env.command_manager.get_term("motion")
@@ -333,6 +342,8 @@ class LytEnv(ManagerBasedRlEnv):
 
   def __init__(self, cfg, device):
     super().__init__(cfg, device)
+    if not cfg.actions["tendons"].randomization_enabled:
+      self.sim.wp_model.opt.deterministic = True
     # The per-world gravity array is allocated while the action term is built.
     self.sim.model.clear_cache()
     self.sim.create_graph()

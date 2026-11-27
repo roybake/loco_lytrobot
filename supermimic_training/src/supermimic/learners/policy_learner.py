@@ -83,7 +83,9 @@ class BpttPolicyLearner:
     self._rollout_actor = (
       torch.compile(self.actor) if torch.device(device).type == "cuda" else self.actor
     )
-    self._captured_update = CapturedUpdate(self._update_from, self._graph_state)
+    self._captured_update = CapturedUpdate(
+      self._update_from, self._graph_state, owner=wm_env.dynamics
+    )
 
   @property
   def start_batch_size(self) -> int:

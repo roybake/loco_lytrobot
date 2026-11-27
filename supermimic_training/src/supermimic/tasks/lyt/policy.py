@@ -23,6 +23,8 @@ class WalkingPolicy(nn.Module):
     self.mlp = build_mlp(
       history_length * obs_dim + motion_goal_dim + 3, hidden_dims, action_dim
     )
+    nn.init.zeros_(self.mlp[-1].weight)
+    nn.init.zeros_(self.mlp[-1].bias)
     self.mlp.append(nn.Tanh())
 
   def act(self, sensor_history, motion_goal, velocity_goal):

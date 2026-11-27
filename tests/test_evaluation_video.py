@@ -67,9 +67,9 @@ def test_evaluation_automatically_saves_playable_videos(tmp_path, format):
         try:
             assert capture.isOpened()
             ok, frame = capture.read()
-            assert ok and frame.shape == (540, 960, 3) and frame.std() > 1
+            assert ok and frame.shape == (1080, 1920, 3) and frame.std() > 1
             assert capture.get(cv2.CAP_PROP_FRAME_COUNT) >= 1
-            assert capture.get(cv2.CAP_PROP_FPS) == pytest.approx(30)
+            assert capture.get(cv2.CAP_PROP_FPS) == pytest.approx(60)
         finally:
             capture.release()
 

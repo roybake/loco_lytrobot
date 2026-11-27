@@ -1,13 +1,23 @@
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import torch
+from mjlab.tasks.tracking.mdp.commands import MotionLoader
+from mjlab.utils.forward_kinematics import ForwardKinematics
+from mjlab.utils.lab_api.math import quat_apply_inverse
 from torch import nn
 
-from supermimic.tasks.lyt.controls import VelocityPanel
-from supermimic.tasks.lyt.environment import LytEnv, environment_config
+from supermimic.tasks.lyt.bwalk_drive import BwalkDrive
+from supermimic.tasks.lyt.environment import (
+  LytEnv,
+  environment_config,
+  unhealthy_state,
+)
 from supermimic.tasks.lyt.episode import limit_velocity, slew_velocity
+from supermimic.tasks.lyt.motion_episode import MotionEpisode
+from supermimic.tasks.lyt.robot import TRACKED, TendonSensors, build_model
 
 
 class SinglePolicy(nn.Module):
@@ -29,8 +39,8 @@ class OnnxPolicy:
       str(path), sess_options=options, providers=["CPUExecutionProvider"]
     )
     metadata = self.session.get_modelmeta().custom_metadata_map
-    if metadata.get("format") != "supermimic_lyt_v13":
-      raise ValueError("Preview requires a newly trained v13 residual tendon policy")
+    if metadata.get("format") != "supermimic_lyt_v16_bwalk_tracking":
+      raise ValueError("Preview requires a Bwalk tracking policy")
 
   def __call__(self, sensor_history, motion_goal, velocity_goal):
     history_width = sensor_history.shape[1] * sensor_history.shape[2]
@@ -128,11 +138,26 @@ def advance_history(history, frame, done):
 
 def body_velocity(env):
   robot = env.scene["robot"].data
-  from mjlab.utils.lab_api.math import quat_apply_inverse
-
   return quat_apply_inverse(
     robot.root_link_quat_w, robot.root_link_lin_vel_w
   ), quat_apply_inverse(robot.root_link_quat_w, robot.root_link_ang_vel_w)
+
+
+def evaluation_score(metrics, robot):
+  cost = (
+    metrics["motion_foot_slip_mps"] / robot.reward.stance_foot_vel_sigma
+    + metrics["motion_joint_acceleration_rad_s2"]
+    / robot.reward.joint_acceleration_scale
+    + metrics["motion_foot_lateral_error_m"] / robot.reward.foot_lateral_tracking_sigma
+    + metrics["motion_foot_heading_error_rad"]
+    / robot.reward.foot_heading_tracking_sigma
+  )
+  clip_completion = min(
+    value
+    for name, value in metrics.items()
+    if name.startswith("motion_clip_") and name.endswith("_completion")
+  )
+  return clip_completion, metrics["motion_return"] - cost, metrics["motion_seconds"]
 
 
 def control_sequence(robot):
@@ -161,6 +186,7 @@ def control_sequence(robot):
 class Evaluation:
   def __init__(self, robot, actor, motions, device, episodes=5, clip=None):
     self.robot, self.actor = robot, actor
+    self.motions = motions
     self.episodes, self.device, self.clip = episodes, device, clip
     self.control_env = None
     low, high = robot.walking_speed
@@ -179,30 +205,48 @@ class Evaluation:
       device=device,
     )
     self.goals = limit_velocity(self.goals, robot)
-    self.envs = []
-    for tracking, batch in ((True, episodes), (False, len(self.goals) * episodes)):
-      cfg = environment_config(robot, motions, play=True, tracking=tracking)
-      cfg.scene.num_envs = batch
+    self.envs = [None, None]
+    self.policy = actor if isinstance(actor, OnnxPolicy) else SinglePolicy(actor)
+
+  def _environment(self, tracking):
+    index = 0 if tracking else 1
+    if self.envs[index] is None:
+      cfg = environment_config(self.robot, self.motions, play=True, tracking=tracking)
+      cfg.scene.num_envs = (
+        self.episodes if tracking else len(self.goals) * self.episodes
+      )
       if tracking:
         cfg.commands["motion"].sampling_mode = "start"
-      self.envs.append(LytEnv(cfg, device))
-    self.policy = torch.compile(SinglePolicy(actor), dynamic=False)
+      self.envs[index] = LytEnv(cfg, self.device)
+    return self.envs[index]
 
   def run(self, record_video=False):
-    motion = self.envs[0].command_manager.get_term("motion").motion
+    motion = self._environment(True).command_manager.get_term("motion").motion
     clips = range(len(motion.motion_names)) if self.clip is None else (self.clip,)
-    results = [self._rollout(clip=clip)[0] for clip in clips]
+    rollouts = [self._rollout(clip=clip, record_video=record_video) for clip in clips]
+    results = [result for result, _ in rollouts]
     metrics = {
       name: sum(result[name] for result in results) / len(results)
       for name in results[0]
     }
-    velocity_metrics, video = self.record() if record_video else self._rollout()
-    return {**metrics, **velocity_metrics}, video
+    for clip, result in zip(clips, results, strict=True):
+      metrics[f"motion_clip_{clip}_completion"] = result["motion_completion"]
+      metrics[f"motion_clip_{clip}_joint_rmse_rad"] = result["motion_joint_rmse_rad"]
+    video = None
+    if record_video:
+      video = {
+        "motions": [
+          {"name": motion.motion_names[clip], **frames}
+          for clip, (_, frames) in zip(clips, rollouts, strict=True)
+        ],
+        "fps": 1 / self.robot.dt,
+      }
+    return metrics, video
 
   def record(self):
     metrics, video = self._rollout(record_video=True)
     video["motions"] = []
-    motion = self.envs[0].command_manager.get_term("motion").motion
+    motion = self._environment(True).command_manager.get_term("motion").motion
     for clip, name in enumerate(motion.motion_names):
       _, frames = self._rollout(clip=clip, record_video=True)
       video["motions"].append({"name": name, **frames})
@@ -213,14 +257,14 @@ class Evaluation:
   def _rollout(self, clip=None, record_video=False):
     metrics, video = {}, {}
     tracking = clip is not None
-    index = 0 if tracking else 1
-    env = self.envs[index]
+    env = self._environment(tracking)
     motion = env.command_manager.get_term("motion")
     limit = self.robot.episode_steps
     if tracking:
       motion.cfg.motion_clip = clip
       length = int((motion.episode.ends - motion.episode.starts)[clip])
       limit = min(limit, length - 1)
+    env.sim.reset()
     obs, _ = env.reset()
     frame = obs["actor"]
     history = frame[:, None].repeat(1, self.robot.history, 1)
@@ -231,16 +275,32 @@ class Evaluation:
     command = torch.zeros(env.num_envs, 3, device=self.device)
     steady_steps = torch.zeros(env.num_envs, device=self.device)
     steady_totals = torch.zeros(env.num_envs, 4, device=self.device)
+    quality_totals = torch.zeros(env.num_envs, 4, device=self.device)
+    quality_steps = torch.zeros(env.num_envs, device=self.device)
+    joint_squared_error = torch.zeros_like(steps)
     target = (
       self.goals.repeat_interleave(self.episodes, dim=0) if not tracking else command
     )
-    drive_until = self.robot.episode_steps - round(
-      (self.robot.walking_speed[1] / self.robot.acceleration + self.robot.stand_seconds)
-      / self.robot.dt
+    drive_until = max(
+      self.robot.episode_steps // 2,
+      self.robot.episode_steps
+      - round(
+        (
+          self.robot.walking_speed[1] / self.robot.acceleration
+          + self.robot.stand_seconds
+        )
+        / self.robot.dt
+      ),
     )
     poses, references = [], []
     for tick in range(limit):
       reached_end = motion.episode.clip_finished(motion.state) if tracking else None
+      if tracking:
+        frames = motion.episode.frames(motion.state)
+        error = env.scene["robot"].data.joint_pos - motion.motion.joint_pos[frames]
+        joint_squared_error += (
+          error[:, motion.reward.joint_indices].square().mean(-1) * active
+        )
       if record_video:
         poses.append(env.sim.data.qpos.clone())
       if record_video and tracking:
@@ -285,6 +345,9 @@ class Evaluation:
       velocity_goal = motion.episode.command(motion.state)
       action = self.policy(history, motion_goal, velocity_goal)
       obs, reward, terminated, truncated, _ = env.step(action)
+      quality_active = active if tracking else active & (command[:, 0] > 0)
+      quality_totals += motion.quality * quality_active[:, None]
+      quality_steps += quality_active
       done = terminated | truncated
       returns += reward * active
       steps += active
@@ -301,12 +364,14 @@ class Evaluation:
         motion_completion=float(complete.mean()),
         motion_return=float(returns.mean()),
         motion_seconds=float(steps.mean() * self.robot.dt),
+        motion_joint_rmse_rad=float((joint_squared_error.sum() / steps.sum()).sqrt()),
       )
     else:
       count = steps.sum().clamp_min(1)
       metrics.update(
         velocity_return=float(returns.mean()),
         velocity_survival=float((failed == 0).float().mean()),
+        velocity_seconds=float(steps.mean() * self.robot.dt),
         velocity_error_mps=float(speed_error.sum() / count),
         yaw_error_rad_s=float(yaw_error.sum() / count),
       )
@@ -345,6 +410,19 @@ class Evaluation:
           metrics[f"velocity_case_{case}/{name}"] = (
             None if 2 <= index <= 5 and values[6] == 0 else value
           )
+    prefix = "motion" if tracking else "velocity"
+    means = quality_totals.sum(0) / quality_steps.sum().clamp_min(1)
+    for name, value in zip(
+      (
+        "foot_slip_mps",
+        "joint_acceleration_rad_s2",
+        "foot_lateral_error_m",
+        "foot_heading_error_rad",
+      ),
+      means.cpu().tolist(),
+      strict=True,
+    ):
+      metrics[f"{prefix}_{name}"] = value
     if record_video:
       if tracking:
         selected = int(steps.argmax())
@@ -374,7 +452,7 @@ class Evaluation:
       robot = replace(self.robot, episode_steps=total_steps + 1)
       cfg = environment_config(
         robot,
-        self.envs[1].command_manager.get_term("motion").cfg.motion_file,
+        self.motions,
         play=True,
       )
       cfg.scene.num_envs = 1
@@ -419,77 +497,142 @@ class Evaluation:
 
   def close(self):
     for env in self.envs:
-      env.close()
+      if env is not None:
+        env.close()
     if self.control_env is not None:
       self.control_env.close()
 
 
+class KeyboardSimulation:
+  def __init__(self, robot, motions, clip, tracking):
+    import mujoco
+
+    self.robot, self.clip, self.tracking = robot, clip, tracking
+    cfg = environment_config(
+      robot, motions, play=True, tracking=True, external_control=True
+    )
+    self.model = build_model(robot)
+    cfg.sim.mujoco.apply(self.model)
+    self.substeps = cfg.decimation
+    self.data = mujoco.MjData(self.model)
+    self.root_id = self.model.body("pelvis").id
+    self.joint_qadr = self.model.jnt_qposadr[1:]
+    self.joint_vadr = self.model.jnt_dofadr[1:]
+    self.joint_limits = np.where(
+      self.model.jnt_limited[1:, None],
+      self.model.jnt_range[1:],
+      [-np.inf, np.inf],
+    )
+    fk = ForwardKinematics(
+      self.model,
+      torch.arange(1, self.model.nbody),
+      torch.as_tensor(self.joint_qadr),
+      torch.tensor([self.model.body(name).id - 1 for name in TRACKED]),
+    )
+    self.motion = MotionLoader(motions, fk)
+    self.episode = MotionEpisode(robot, self.motion)
+    self.io = TendonSensors(self.model, robot)
+
+  @property
+  def joint_pos(self):
+    return torch.from_numpy(self.data.qpos[self.joint_qadr]).float()[None]
+
+  @property
+  def joint_vel(self):
+    return torch.from_numpy(self.data.qvel[self.joint_vadr]).float()[None]
+
+  def root_pose(self):
+    return torch.from_numpy(
+      np.concatenate((self.data.xpos[self.root_id], self.data.xquat[self.root_id]))
+    ).float()[None]
+
+  def observe(self, reset=False):
+    measurement = self.io.measure(
+      torch.from_numpy(self.data.sensordata).float()[None],
+      torch.from_numpy(self.data.ten_length).float()[None],
+    )
+    self.frame = self.io.frame(
+      measurement, self.applied, self.frame, torch.tensor([reset])
+    )
+    return {"actor": self.frame, "full_state": self.root_pose()}
+
+  def reset(self, clip=None):
+    import mujoco
+
+    if clip is not None:
+      self.clip = clip
+    self.state = self.episode.sample(1, clip=self.clip, random_start=False)
+    position, rotation, joints, linear, angular, velocities = self.episode.reference(
+      self.state, torch.zeros(1)
+    )
+    mujoco.mj_resetData(self.model, self.data)
+    self.data.qpos[:7] = torch.cat((position, rotation), -1)[0, 0].numpy()
+    self.data.qpos[self.joint_qadr] = np.clip(
+      joints[0, 0].numpy(), *self.joint_limits.T
+    )
+    self.data.qvel[:3] = linear[0, 0].numpy()
+    self.data.qvel[3:6] = quat_apply_inverse(rotation, angular)[0, 0].numpy()
+    self.data.qvel[self.joint_vadr] = velocities[0, 0].numpy()
+    mujoco.mj_forward(self.model, self.data)
+    lengths = torch.from_numpy(self.data.ten_length).float()[None, self.io.tendons]
+    self.applied = self.io.normalize_lengths(lengths).clamp(-1, 1)
+    self.data.ctrl[:] = self.io.lengths(self.applied)[0].numpy()
+    mujoco.mj_forward(self.model, self.data)
+    self.frame = torch.zeros(1, self.io.frame_dim)
+    return self.observe(reset=True)
+
+  def step(self, action):
+    import mujoco
+
+    self.applied = self.io.applied(action, self.applied)
+    self.data.ctrl[:] = self.io.lengths(self.applied)[0].numpy()
+    mujoco.mj_step(self.model, self.data, nstep=self.substeps)
+    mujoco.mj_forward(self.model, self.data)
+    pose = self.root_pose()
+    self.state = self.episode.progress(self.state, pose[:, :2])
+    done = (
+      unhealthy_state(
+        pose,
+        torch.from_numpy(self.data.qpos)[None],
+        torch.from_numpy(self.data.qvel)[None],
+      )
+      | self.episode.stalled(self.state).bool()
+    )
+    done |= self.episode.age(self.state) + 1 >= self.robot.episode_steps
+    if self.tracking:
+      done |= self.episode.clip_finished(self.state)
+    if bool(done[0]):
+      return self.reset(), done
+    self.state = self.episode.advance(self.state)
+    return self.observe(), done
+
+
 @torch.no_grad()
-def keyboard(robot, policy, motions, device, speed=0.0, turn=0.0, max_steps=None):
+def keyboard(robot, policy, motions, clip=None, max_steps=None):
   import glfw
   import mujoco
 
-  cfg = environment_config(robot, motions, play=True, external_control=True)
-  cfg.scene.num_envs = 1
-  env = LytEnv(cfg, device)
-  command = KeyboardCommand(robot)
-  command.target = [speed, 0.0, turn]
-  obs, _ = env.reset()
+  driving = clip is None
+  if driving:
+    clip = [Path(path).stem for path in motions].index(BwalkDrive.start)
+  simulation = KeyboardSimulation(robot, motions, clip, tracking=not driving)
+  obs = simulation.reset()
   history = obs["actor"][:, None].repeat(1, robot.history, 1)
-  velocity = torch.zeros(1, 3, device=device)
-  goal = torch.zeros_like(velocity)
-  target_host = torch.zeros((1, 3), pin_memory=True)
-  target_array = target_host.numpy()
-  motion = env.command_manager.get_term("motion")
-  episode = motion.episode
+  motion, episode = simulation.motion, simulation.episode
+  drive = BwalkDrive(simulation) if driving else None
+  if drive is not None:
+    progress = episode.progress
 
-  def prepare_goal(velocity, target, state, root_pose, age):
-    velocity = episode.command(state)
-    state = episode.set_velocity(state, velocity, target)
-    _, motion_goal = episode.goal(state, root_pose)
-    return velocity, state, motion_goal
+    def drive_progress(state, xy):
+      return progress(state, drive.local_xy(xy))
 
-  if isinstance(policy, OnnxPolicy):
-    prepare_goal = torch.cuda.make_graphed_callables(
-      prepare_goal,
-      (velocity, goal, motion.state, obs["full_state"], env.episode_length_buf),
-    )
-
-  def infer_action(history, velocity, target, state, root_pose, age):
-    velocity, state, motion_goal = prepare_goal(velocity, target, state, root_pose, age)
-    return velocity, state, policy(history, motion_goal, velocity)
-
-  if isinstance(policy, SinglePolicy):
-    infer_action = torch.cuda.make_graphed_callables(
-      infer_action,
-      (
-        history,
-        velocity,
-        goal,
-        motion.state,
-        obs["full_state"],
-        env.episode_length_buf,
-      ),
-    )
-  episode.advance = torch.cuda.make_graphed_callables(episode.advance, (motion.state,))
-  episode.progress = torch.cuda.make_graphed_callables(
-    episode.progress, (motion.state, obs["full_state"][:, :2])
-  )
-  infer_action(
-    history, velocity, goal, motion.state, obs["full_state"], env.episode_length_buf
-  )
-  torch.cuda.current_stream().synchronize()
-  model = env.sim.mj_model
-  data = mujoco.MjData(model)
-  camera_root = model.body("robot/pelvis").id
-  print(
-    "拖动底部滑杆设定速度和转向，松手保持；↑/↓ 速度，←/→ 转向；Enter 直行；空格停车",
-    flush=True,
-  )
+    episode.progress = drive_progress
+  model, data = simulation.model, simulation.data
+  camera_root = simulation.root_id
+  print(f"播放 Bwalk 动作 {clip}: {motion.motion_names[clip]}", flush=True)
   tick = 0
   trace = []
   if not glfw.init():
-    env.close()
     raise RuntimeError("Could not initialize the keyboard viewer")
   screen_x, screen_y, screen_width, screen_height = glfw.get_monitor_workarea(
     glfw.get_primary_monitor()
@@ -498,7 +641,6 @@ def keyboard(robot, policy, motions, device, speed=0.0, turn=0.0, max_steps=None
   window = glfw.create_window(width, height, "LYT SuperMimic", None, None)
   if window is None:
     glfw.terminate()
-    env.close()
     raise RuntimeError("Could not create the keyboard viewer window")
   glfw.make_context_current(window)
   glfw.set_window_size_limits(window, 960, 540, glfw.DONT_CARE, glfw.DONT_CARE)
@@ -517,26 +659,11 @@ def keyboard(robot, policy, motions, device, speed=0.0, turn=0.0, max_steps=None
   camera.distance, camera.elevation, camera.azimuth = 2.5, -15, 135
   camera_offset = np.zeros(3)
   cursor = glfw.get_cursor_pos(window)
-  panel = VelocityPanel(command)
-
-  def update_panel_layout():
-    panel.resize(*glfw.get_window_size(window))
-
-  update_panel_layout()
-
-  def on_mouse_button(window, button, action, modifiers):
-    if button == glfw.MOUSE_BUTTON_LEFT:
-      update_panel_layout()
-      x, y = glfw.get_cursor_pos(window)
-      panel.mouse_button(x, y, action == glfw.PRESS)
 
   def on_cursor(window, x, y):
     nonlocal cursor
     dx, dy = x - cursor[0], y - cursor[1]
     cursor = x, y
-    update_panel_layout()
-    if panel.move(x, y):
-      return
     shift = any(
       glfw.get_key(window, key) == glfw.PRESS
       for key in (glfw.KEY_LEFT_SHIFT, glfw.KEY_RIGHT_SHIFT)
@@ -559,115 +686,88 @@ def keyboard(robot, policy, motions, device, speed=0.0, turn=0.0, max_steps=None
     camera_offset[:] += camera.lookat - lookat
 
   def on_scroll(window, xoffset, yoffset):
-    update_panel_layout()
-    if panel.captured or panel.contains(*glfw.get_cursor_pos(window)):
-      return
     mujoco.mjv_moveCamera(
       model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0.0, 0.05 * yoffset, camera
     )
 
   def on_key(window, key, scancode, action, modifiers):
-    if action == glfw.REPEAT:
+    nonlocal clip, obs, history
+    if action != glfw.PRESS:
       return
     if key == glfw.KEY_ESCAPE:
-      if action == glfw.PRESS:
-        glfw.set_window_should_close(window, True)
-    else:
-      if action == glfw.PRESS and key in (
-        glfw.KEY_UP,
-        glfw.KEY_DOWN,
-        glfw.KEY_LEFT,
-        glfw.KEY_RIGHT,
-        glfw.KEY_ENTER,
-        glfw.KEY_SPACE,
-      ):
-        panel.active = None
-      command.key(key, pressed=action != glfw.RELEASE)
-
-  def on_focus(window, focused):
-    if not focused:
-      panel.cancel()
-      command.key(glfw.KEY_SPACE)
+      glfw.set_window_should_close(window, True)
+    elif not driving and key in (glfw.KEY_LEFT, glfw.KEY_RIGHT, glfw.KEY_UP):
+      delta = (key == glfw.KEY_RIGHT) - (key == glfw.KEY_LEFT)
+      clip = (clip + delta) % len(motions)
+      obs = simulation.reset(clip)
+      history = obs["actor"][:, None].repeat(1, robot.history, 1)
 
   glfw.set_key_callback(window, on_key)
-  glfw.set_window_focus_callback(window, on_focus)
   glfw.set_cursor_pos_callback(window, on_cursor)
-  glfw.set_mouse_button_callback(window, on_mouse_button)
   glfw.set_scroll_callback(window, on_scroll)
+
+  def held(key):
+    return glfw.get_key(window, key) == glfw.PRESS
+
   next_render = 0.0
-  playback_start = next_step = time.monotonic()
+  playback_start = time.monotonic()
   try:
     while not glfw.window_should_close(window) and (
       max_steps is None or tick < max_steps
     ):
       started = time.monotonic()
       glfw.poll_events()
-      command.update()
+      root = obs["full_state"]
+      if drive is not None:
+        turn = held(glfw.KEY_LEFT) - held(glfw.KEY_RIGHT)
+        desired = drive.walk if held(glfw.KEY_UP) else None
+        if turn:
+          angle = 90 if held(glfw.KEY_LEFT_SHIFT) or held(glfw.KEY_RIGHT_SHIFT) else 45
+          desired = drive.turns[turn, angle]
+        if held(glfw.KEY_DOWN) or held(glfw.KEY_SPACE):
+          desired = None
+        drive.update(desired, root, simulation)
+        clip = drive.clips[drive.name][0]
+        root = drive.local_root(root)
+      velocity = episode.command(simulation.state)
       if started >= next_render:
-        linear, angular = body_velocity(env)
-        render_state = (
-          torch.cat(
-            (
-              env.sim.data.qpos[0],
-              env.sim.data.qvel[0],
-              env.sim.data.ctrl[0],
-              velocity[0, [0, 2]],
-              linear[0, :1],
-              angular[0, 2:3],
-            )
-          )
-          .cpu()
-          .numpy()
-        )
-        qpos, qvel, ctrl, readings = np.split(
-          render_state, (model.nq, model.nq + model.nv, model.nq + model.nv + model.nu)
-        )
-        data.qpos[:], data.qvel[:], data.ctrl[:] = qpos, qvel, ctrl
-        speed, turn, actual_speed, actual_turn = readings
-        mujoco.mj_forward(model, data)
         camera.lookat[:] = data.xpos[camera_root] + camera_offset
         viewport = mujoco.MjrRect(0, 0, *glfw.get_framebuffer_size(window))
         mujoco.mjv_updateScene(
           model, data, options, None, camera, mujoco.mjtCatBit.mjCAT_ALL, scene
         )
-        panel_height = round(244 * viewport.height / glfw.get_window_size(window)[1])
-        scene_viewport = mujoco.MjrRect(
-          0, panel_height, viewport.width, max(1, viewport.height - panel_height)
-        )
-        mujoco.mjr_render(scene_viewport, scene, context)
-        mujoco.mjr_rectangle(
-          mujoco.MjrRect(0, 0, viewport.width, panel_height), 0.025, 0.035, 0.055, 1
-        )
-        update_panel_layout()
-        panel.draw(viewport, context, (speed, turn), (actual_speed, actual_turn))
+        mujoco.mjr_render(viewport, scene, context)
         mujoco.mjr_overlay(
           mujoco.mjtFont.mjFONT_NORMAL,
           mujoco.mjtGridPos.mjGRID_TOPLEFT,
           viewport,
-          "LYT / SUPER MIMIC\n"
+          f"Bwalk {clip + 1}/{len(motion.motion_names)}: "
+          f"{motion.motion_names[clip]}\n"
+          f"Ground speed: {np.linalg.norm(data.qvel[:2]):.2f} m/s  |  "
+          f"Reference: {velocity[0, :2].norm().item():.2f} m/s\n"
           f"Playback  {tick * robot.dt / max(started - playback_start, robot.dt):.2f}x",
-          "Arrows: hold to drive / release to stop\nMouse: rotate / pan / zoom",
+          "Up: walk | Left / Right: turn | Shift: 90 degrees\nRelease: stop | Esc: close"
+          if driving
+          else "Left / Right: select clip | Up: restart\nEsc: close",
           context,
         )
         glfw.swap_buffers(window)
         next_render = started + 1 / 60
-      target_array[0] = command.target
-      goal.copy_(target_host, non_blocking=True)
-      velocity, motion.state, action = infer_action(
-        history, velocity, goal, motion.state, obs["full_state"], env.episode_length_buf
-      )
-      obs, _, terminated, truncated, _ = env.step(action)
-      done = terminated | truncated
+      _, motion_goal = episode.goal(simulation.state, root)
+      action = policy(history, motion_goal, velocity)
+      obs, done = simulation.step(action)
+      if drive is not None and bool(done[0]):
+        drive.reset()
       history = advance_history(history, obs["actor"], done)
       if max_steps is not None:
         trace.append(velocity[0].clone())
-      velocity = torch.where(done[:, None], 0.0, velocity)
-      next_step += robot.dt
-      time.sleep(max(0, next_step - time.monotonic()))
       tick += 1
+      next_step = playback_start + tick * robot.dt
+      remaining = next_step - time.monotonic()
+      if remaining > 0:
+        time.sleep(remaining)
   finally:
     context.free()
     glfw.destroy_window(window)
     glfw.terminate()
-    env.close()
   return torch.stack(trace).cpu().tolist() if trace else []

@@ -9,9 +9,8 @@ def format_metrics(metrics, num_envs, total_iterations):
   if "eval/motion_completion" in metrics:
     return (
       f"[评估] 第 {iteration:,} 轮 | 动作完成 {metrics['eval/motion_completion']:.1%}"
-      f" | 速度存活 {metrics['eval/velocity_survival']:.1%}"
-      f" | 速度误差 {metrics['eval/velocity_error_mps']:.3f} m/s"
-      f" | 转向误差 {metrics['eval/yaw_error_rad_s']:.3f} rad/s"
+      f" | 跟踪回报 {metrics['eval/motion_return']:.2f}"
+      f" | 支撑脚滑速 {metrics['eval/motion_foot_slip_mps']:.3f} m/s"
     )
   progress = iteration / total_iterations
   summary = (

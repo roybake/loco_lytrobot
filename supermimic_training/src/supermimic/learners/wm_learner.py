@@ -74,6 +74,7 @@ class WorldModelLearner:
     self._captured_update = CapturedUpdate(
       self._update_from,
       lambda: graph_state([dynamics, representation], self.optimizers),
+      owner=dynamics,
     )
 
   def update_normalization(self, states: torch.Tensor, actions: torch.Tensor) -> None:
@@ -94,7 +95,9 @@ class WorldModelLearner:
       n.train()
 
     self.dynamics.state_normalizer.update(rep_states_flat)
-    self.dynamics.action_normalizer.update(self.dynamics.process_action(rep_states_flat, actions_flat))
+    self.dynamics.action_normalizer.update(
+      self.dynamics.process_action(rep_states_flat, actions_flat)
+    )
 
     for n in normalizers:
       n.eval()

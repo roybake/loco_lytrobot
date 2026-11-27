@@ -3,7 +3,7 @@ import math
 import mujoco
 import numpy as np
 import torch
-from mjlab.utils.lab_api.math import quat_inv, quat_mul, yaw_quat
+from mjlab.utils.lab_api.math import quat_apply_inverse, quat_inv, quat_mul
 
 from supermimic.representations import NUM_GOAL_FRAMES, _assemble_goal
 
@@ -19,6 +19,31 @@ SCHEDULE = 17
 def yaw_rotation(angle):
   zero = torch.zeros_like(angle)
   return torch.stack(((angle / 2).cos(), zero, zero, (angle / 2).sin()), -1)
+
+
+def cubic_interpolation(before, current, following, after, fraction):
+  squared, cubed = fraction.square(), fraction.pow(3)
+  return (
+    (2 * cubed - 3 * squared + 1) * current
+    + (cubed - 2 * squared + fraction) * (following - before) / 2
+    + (-2 * cubed + 3 * squared) * following
+    + (cubed - squared) * (after - current) / 2
+  )
+
+
+def sample_cycle(table, phase):
+  period = table.shape[0]
+  index = phase.floor().long().remainder(period)
+  fraction = phase - phase.floor()
+  for _ in range(table.ndim - 1):
+    fraction = fraction[..., None]
+  return cubic_interpolation(
+    table[(index - 1) % period],
+    table[index],
+    table[(index + 1) % period],
+    table[(index + 2) % period],
+    fraction,
+  )
 
 
 def sin_over_x(angle):
@@ -164,12 +189,22 @@ class WalkingEpisode(ReferenceEpisode):
     # The looping source repeats its first pose at the final frame.
     self.cycle_joints = motion.joint_pos[:-1]
     rotation = motion.root_quat_w[:-1]
-    self.cycle_quat = quat_mul(quat_inv(yaw_quat(rotation)), rotation)
+    translation = motion.root_pos_w[-1] - motion.root_pos_w[0]
+    initial_heading = yaw_rotation(
+      torch.atan2(translation[1], translation[0]).reshape(1)
+    )
+    self.cycle_quat = quat_mul(quat_inv(initial_heading).expand_as(rotation), rotation)
     self.cycle_quat = torch.where(
       self.cycle_quat[:, :1] < 0, -self.cycle_quat, self.cycle_quat
     )
     self.period = len(self.cycle_joints)
-    self.reference_speed = float(motion.root_lin_vel_w[:-1, :2].norm(dim=-1).mean())
+    root = quat_apply_inverse(
+      initial_heading.expand(len(motion.root_pos_w), -1),
+      motion.root_pos_w - motion.root_pos_w[:1],
+    )
+    self.reference_speed = float(root[-1, 0] / (self.period * cfg.dt))
+    fraction = torch.arange(self.period, device=self.device) / self.period
+    self.root_offsets = root[:-1, :2] - fraction[:, None] * root[-1:, :2]
     if not math.isfinite(self.reference_speed) or self.reference_speed <= 0:
       raise ValueError("Walking reference requires positive mean horizontal speed")
     route = cfg.walking_speed[1] * cfg.episode_steps * cfg.dt
@@ -451,33 +486,41 @@ class WalkingEpisode(ReferenceEpisode):
       (state[:, :PREVIOUS_X], position, progress, state[:, SCHEDULE:]), -1
     )
 
-  def sample_table(self, table, amplitude, phase):
+  def sample_table(self, table, amplitude, phase, smooth=True):
     row = amplitude * (table.shape[0] - 1)
-    lower, frame = row.long(), phase.long()
+    lower, frame = row.long(), phase.long().remainder(self.period)
     upper, following = (
       (lower + 1).clamp(max=table.shape[0] - 1),
       (frame + 1) % self.period,
     )
-    row_fraction, phase_fraction = row - lower, phase - frame
+    row_fraction, phase_fraction = row - lower, phase - phase.floor()
     for _ in range(table.ndim - 2):
       row_fraction, phase_fraction = row_fraction[..., None], phase_fraction[..., None]
-    low = torch.lerp(table[lower, frame], table[lower, following], phase_fraction)
-    high = torch.lerp(table[upper, frame], table[upper, following], phase_fraction)
+
+    def sample(row):
+      if not smooth:
+        return torch.lerp(table[row, frame], table[row, following], phase_fraction)
+      return cubic_interpolation(
+        table[row, (frame - 1) % self.period],
+        table[row, frame],
+        table[row, following],
+        table[row, (frame + 2) % self.period],
+        phase_fraction,
+      )
+
+    low, high = sample(lower), sample(upper)
     return torch.lerp(low, high, row_fraction)
 
   def gait_pose(self, phase, amplitude):
-    low, high = phase.long(), (phase.long() + 1) % self.period
-    fraction = (phase - low)[..., None]
-    joints = torch.lerp(self.cycle_joints[low], self.cycle_joints[high], fraction)
+    joints = sample_cycle(self.cycle_joints, phase)
     joints = torch.lerp(self.standing[7:], joints, amplitude[..., None])
-    rotation = torch.lerp(self.cycle_quat[low], self.cycle_quat[high], fraction)
+    rotation = sample_cycle(self.cycle_quat, phase)
     base = self.standing[3:7].expand_as(rotation)
     base = torch.where((base * rotation).sum(-1, keepdim=True) < 0, -base, base)
     rotation = torch.nn.functional.normalize(
       torch.lerp(base, rotation, amplitude[..., None]), dim=-1
     )
-    tilt = quat_mul(quat_inv(yaw_quat(rotation)), rotation)
-    return joints, tilt, self.sample_table(self.heights, amplitude, phase)
+    return joints, rotation, self.sample_table(self.heights, amplitude, phase)
 
   def reference_lengths(self, state):
     gait = (
@@ -511,27 +554,43 @@ class WalkingEpisode(ReferenceEpisode):
       ),
       -1,
     )
+    offset = sample_cycle(self.root_offsets, phase) * amplitude[..., None]
+    heading = state[:, HEADING, None] + angle
+    position = position + torch.stack(
+      (
+        heading.cos() * offset[..., 0] - heading.sin() * offset[..., 1],
+        heading.sin() * offset[..., 0] + heading.cos() * offset[..., 1],
+        torch.zeros_like(heading),
+      ),
+      -1,
+    )
     rotation = quat_mul(yaw_rotation(state[:, HEADING, None] + angle), tilt)
     return position, rotation, joints
 
   def reward_targets(self, state):
-    speed, turn, blend = state[:, SPEED], state[:, TURN], state[:, BLEND]
+    following = self.advance(state)
+    speed, turn, blend = following[:, SPEED], following[:, TURN], following[:, BLEND]
     gait = (speed.square() + (turn * self.turn_radius).square()).sqrt()
     amplitude = (gait / 0.6).clamp(0, 1) * blend
-    following = self.advance(state)
-    joints, tilt, height = self.gait_pose(following[:, PHASE], amplitude)
+    position, rotation, joints, linear, angular, joint_vel = (
+      value[:, 0]
+      for value in self.reference(following, torch.zeros(1, device=self.device))
+    )
     heading = following[:, HEADING]
-    rotation = quat_mul(yaw_rotation(heading), tilt)
+    direction = torch.stack((heading.cos(), heading.sin()), -1)
     return (
       joints,
       rotation,
-      height,
+      position[:, 2],
       self.sample_table(self.feet, amplitude, following[:, PHASE]),
-      self.sample_table(self.contacts, amplitude, following[:, PHASE]),
-      speed * blend,
+      self.sample_table(self.contacts, amplitude, following[:, PHASE], smooth=False),
+      (linear[:, :2] * direction).sum(-1),
       heading,
       turn,
       speed,
+      joint_vel,
+      linear,
+      angular,
     )
 
   def reference(self, state, ticks):

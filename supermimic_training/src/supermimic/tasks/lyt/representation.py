@@ -37,6 +37,7 @@ class LytRepresentation(GenCoordRepresentation):
     **GenCoordRepresentation.LOSS_WEIGHT_CONFIG,
     "measurement": "nominal_error_sensor",
     "reward_measurement": "nominal_error_sensor",
+    "contact_speed": "nominal_error_sensor",
   }
 
   def __init__(self, default_joint_pos, full_state_dim):
@@ -45,7 +46,7 @@ class LytRepresentation(GenCoordRepresentation):
     self.physical_rep_dim = self.rep_state_dim
     self.physical_prediction_dim = self.prediction_dim
     self.measurement_dim, self.frame_dim, self.actuators = 56, 84, 14
-    self.reward_measurement_dim = self.num_joints + 6
+    self.reward_measurement_dim = self.num_joints + 10
     self.full_state_dim += self.frame_dim + self.reward_measurement_dim
     self.rep_state_dim += self.frame_dim + self.reward_measurement_dim
     self.prediction_dim += self.measurement_dim + self.reward_measurement_dim
@@ -175,7 +176,8 @@ class LytRepresentation(GenCoordRepresentation):
       "measurement": rep_state[
         ..., self.sensor_offset : self.sensor_offset + self.measurement_dim
       ],
-      "reward_measurement": rep_state[..., self.reward_offset : self.sensor_offset],
+      "reward_measurement": rep_state[..., self.reward_offset : self.sensor_offset - 4],
+      "contact_speed": rep_state[..., self.sensor_offset - 4 : self.sensor_offset],
     }
 
 
@@ -259,18 +261,17 @@ class LytWorldModelEnv(WorldModelEnv):
     positions, rotations, *_ = representation.world_frame_bodies(
       self.aux_state, self.rep_state
     )
-    local, world = self.reward.points(self.aux_state, positions, rotations)
+    local = self.reward.points(self.aux_state, positions, rotations)
     measurements = self.rep_state[
       ..., representation.reward_offset : representation.sensor_offset
     ]
-    value, self.reward_state = self.reward(
+    value, self.reward_state, _ = self.reward(
       self.aux_state,
       joints,
       joint_velocities,
       quat_apply(self.aux_state[..., 3:7], velocity),
       quat_apply(self.aux_state[..., 3:7], angular),
       local,
-      world,
       measurements,
       self.reward_state,
       actions,

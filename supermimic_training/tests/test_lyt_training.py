@@ -73,9 +73,11 @@ def test_official_learners_capture_checkpoint_resume_and_onnx(tmp_path):
     with torch.no_grad():
       output_layer.bias.fill_(3.0)
     bounded = SinglePolicy(actor)(inputs, motion_goals, goals)
-    assert (bounded.abs() < 1).all()
+    assert (bounded.abs() <= 1).all()
     gradient = torch.autograd.grad(bounded.sum(), output_layer.bias)[0]
-    assert (gradient > 0).all()
+    assert gradient.isfinite().all() and (gradient > 0).any()
+    saturated = (bounded.abs() == 1).all(0)
+    assert not gradient[saturated].count_nonzero()
     with torch.no_grad():
       output_layer.bias.copy_(bias)
     with torch.no_grad():

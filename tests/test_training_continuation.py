@@ -27,6 +27,7 @@ class ToyCarry:
 class ToyState:
     ticks: object
     additional_carry: object
+    final_observation: object
 
 
 class CounterEnvironment:
@@ -44,7 +45,7 @@ class CounterEnvironment:
         self.reset_calls += 1
         zero = jnp.zeros(self.num_envs)
         carry = ToyCarry(TrajState(zero.astype(int), zero.astype(int), zero.astype(int)))
-        state = LogEnvState(ToyState(zero.astype(int), carry),
+        state = LogEnvState(ToyState(zero.astype(int), carry, jnp.zeros((self.num_envs, 4))),
                             Metrics(zero, zero.astype(int), zero, zero, zero.astype(int), zero.astype(bool)))
         return jnp.zeros((self.num_envs, 4)), state
 
@@ -55,6 +56,7 @@ class CounterEnvironment:
         metrics = Metrics(state.metrics.episode_returns+reward, tick, zero, zero, tick, zero.astype(bool))
         next_state = LogEnvState(state.env_state.replace(ticks=tick), metrics)
         observation = jnp.broadcast_to(tick[:, None], (self.num_envs, 4)).astype(float)/10
+        next_state = next_state.replace(env_state=next_state.env_state.replace(final_observation=observation))
         return observation, reward, zero.astype(bool), zero.astype(bool), {}, next_state
 
 
@@ -128,7 +130,7 @@ def test_checkpoint_loop_bounds_compiled_memory(algorithm, profile, anneal, tmp_
     env.reference_audit = {"clips": []}
     env.dt = 0.01
     demo = jnp.zeros((8, 4))
-    env.create_dataset = lambda: TrajectoryTransitions(demo, demo, jnp.zeros(8), jnp.zeros(8))
+    env.create_dataset = lambda rng_key: TrajectoryTransitions(demo, demo, jnp.zeros(8), jnp.zeros(8))
     monkeypatch.setattr(training, "MjxLYTRobot", lambda **kwargs: env)
     monkeypatch.setattr(training, "save_audit", lambda *args: None)
     monkeypatch.setattr(training, "observation_contract", lambda unused: {
@@ -190,7 +192,7 @@ def test_resume_with_more_environments_preserves_exact_steps(algorithm, profile,
     env.reference_audit = {"clips": []}
     env.dt = 0.01
     demo = jnp.zeros((8, 4))
-    env.create_dataset = lambda: TrajectoryTransitions(demo, demo, jnp.zeros(8), jnp.zeros(8))
+    env.create_dataset = lambda rng_key: TrajectoryTransitions(demo, demo, jnp.zeros(8), jnp.zeros(8))
     for name in ("MjxLYTRobot", "LYTRobot"):
         monkeypatch.setattr(training, name, lambda **kwargs: env)
     monkeypatch.setattr(training, "save_audit", lambda *args: None)

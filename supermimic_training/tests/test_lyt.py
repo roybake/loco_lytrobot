@@ -7,6 +7,7 @@ from mjlab.utils.lab_api.math import matrix_from_quat
 from supermimic.runners.supermimic_runner import build_world_model
 from supermimic.tasks.lyt.config import RobotConfig, TrainingConfig, runner_config
 from supermimic.tasks.lyt.environment import LytEnv, environment_config, sensor_frame
+from supermimic.tasks.lyt.episode import BLEND, PHASE, SPEED, STAND
 from supermimic.tasks.lyt.evaluation import KeyboardCommand, slew_command
 from supermimic.tasks.lyt.reference import prepare_motions
 from supermimic.tasks.lyt.robot import build_model
@@ -26,15 +27,9 @@ def robot_env(motions):
   env.close()
 
 
-def test_prepared_motion_library_covers_standing_walking_and_turns(motions):
-  assert len(motions) == 21
-  assert "stand_walk9_stand_40hz" in motions[0]
-  assert sum("smooth_noise" in path for path in motions) == 9
-  assert any("turn_left" in path for path in motions)
-  assert any("turn_right" in path for path in motions)
-  assert not any("0p0" in path for path in motions)
-  for speed in range(6, 15):
-    assert any(f"walk_{speed // 10}p{speed % 10}mps_" in path for path in motions)
+def test_prepared_motion_library_contains_one_looping_reference(motions):
+  assert len(motions) == 1
+  assert motions[0].endswith("walking_cycle.npz")
   for path in motions:
     with np.load(path) as data:
       assert float(data["fps"]) == 100
@@ -44,8 +39,8 @@ def test_prepared_motion_library_covers_standing_walking_and_turns(motions):
         np.linalg.norm(data["root_quat_w"], axis=-1), 1, atol=1e-6
       )
   with np.load(motions[0]) as data:
-    assert not np.any(data["joint_vel"][:100])
-    assert not np.any(data["root_lin_vel_w"][:100])
+    np.testing.assert_allclose(data["joint_pos"][0], data["joint_pos"][-1], atol=1e-6)
+    assert data["root_pos_w"][-1, 0] > data["root_pos_w"][0, 0] + 1
 
 
 def test_keyboard_limits_and_slew():
@@ -73,7 +68,7 @@ def test_keyboard_limits_and_slew():
     velocity = slew_command(velocity, target, torch.tensor([tick]), cfg)
     assert not velocity.count_nonzero()
   following = slew_command(velocity, target, torch.tensor([100]), cfg)
-  torch.testing.assert_close(following, torch.tensor([[0.002, 0.0, -0.0015]]))
+  torch.testing.assert_close(following, torch.tensor([[0.6, 0.0, -0.012]]))
 
 
 def test_robot_actuators_match_original_xml(robot_env):
@@ -168,28 +163,41 @@ def test_world_state_sensor_and_control_match_real_robot(robot_env):
   torch.testing.assert_close(
     angular, command.robot_body_ang_vel_w, rtol=1e-4, atol=1e-5
   )
-  reference = command.motion.body_state(command.time_steps)
-  model_reward = rep.compute_wm_reward_from_reference(
-    represented,
+  model_reward, _, _ = command.reward(
     aux,
-    rep.joint_state(represented),
+    env.scene["robot"].data.joint_pos,
+    env.scene["robot"].data.joint_vel,
+    env.scene["robot"].data.root_link_lin_vel_w,
+    env.scene["robot"].data.root_link_ang_vel_w,
+    command.reward.points(aux, pos, rot),
+    represented[:, rep.reward_offset : rep.sensor_offset],
+    command.reward_state.clone(),
     env.action_manager.action,
     env.action_manager.prev_action,
-    *reference,
+    command.episode.reward_targets(command.state),
+    command.episode.stalled(command.state),
   )
   real_reward = env.reward_manager.compute(dt=env.step_dt)
-  torch.testing.assert_close(model_reward, real_reward, rtol=1e-4, atol=1e-5)
+  torch.testing.assert_close(
+    model_reward * env.step_dt, real_reward, rtol=1e-4, atol=1e-5
+  )
 
 
 def test_keyboard_mode_does_not_reset_at_motion_end(motions):
-  cfg = environment_config(RobotConfig(), motions[:1], play=True)
+  cfg = environment_config(RobotConfig(), motions, play=True, external_control=True)
   cfg.scene.num_envs = 2
   env = LytEnv(cfg, "cuda:0")
   try:
     env.reset()
     command = env.command_manager.get_term("motion")
-    end = command.motion.time_step_total - 1
-    command.set_time_steps(slice(None), torch.full((2,), end - 1, device=env.device))
+    command.state[:, PHASE] = command.episode.period - 0.25
+    command.state[:, STAND], command.state[:, BLEND], command.state[:, SPEED] = (
+      0,
+      1,
+      0.6,
+    )
+    velocity = torch.tensor([[0.6, 0.0, 0.0]], device=env.device).repeat(2, 1)
+    command.set_velocity(velocity, velocity)
     position = env.scene["robot"].data.root_link_pos_w.clone()
     position[:, 0] += 1
     pose = env.scene["robot"].data.root_link_pose_w.clone()
@@ -197,11 +205,12 @@ def test_keyboard_mode_does_not_reset_at_motion_end(motions):
     env.scene["robot"].write_root_link_pose_to_sim(pose)
     env.sim.forward()
     for _ in range(4):
-      _, _, terminated, truncated, _ = env.step(torch.zeros(2, 14, device=env.device))
+      action = command.episode.control_baseline(command.state).clamp(-1, 1)
+      _, _, terminated, truncated, _ = env.step(action)
       assert not (terminated | truncated).any()
-    assert (command.time_steps == end).all()
+    assert (command.state[:, PHASE] < 5).all()
     torch.testing.assert_close(
-      env.scene["robot"].data.root_link_pos_w[:, 0], position[:, 0], atol=0.01, rtol=0
+      env.scene["robot"].data.root_link_pos_w[:, 0], position[:, 0], atol=0.1, rtol=0
     )
   finally:
     env.close()

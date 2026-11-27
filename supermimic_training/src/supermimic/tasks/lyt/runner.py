@@ -22,15 +22,14 @@ from supermimic.tasks.lyt.config import (
   TrainingConfig,
   runner_config,
 )
-from supermimic.tasks.lyt.deployment import WalkingReference, export_controller
 from supermimic.tasks.lyt.environment import LytEnv, environment_config
-from supermimic.tasks.lyt.evaluation import SinglePolicy
+from supermimic.tasks.lyt.evaluation import Evaluation, SinglePolicy, evaluation_score
 from supermimic.tasks.lyt.policy import WalkingPolicy
 from supermimic.tasks.lyt.progress import duration, format_metrics
 from supermimic.tasks.lyt.reference import prepare_motions
 from supermimic.tasks.task_spec import build_actor_obs_td
 
-FORMAT = "supermimic_lyt_v13"
+FORMAT = "supermimic_lyt_v16_bwalk_tracking"
 
 
 def run_directory(parent):
@@ -88,12 +87,11 @@ def export_policy(directory, actor, robot):
     model,
     {
       "format": FORMAT,
-      "control_mode": "reference_length_residual",
+      "control_mode": "bwalk_motion_tracking",
       "output": "normalized_absolute_tendon_target",
     },
   )
   onnx.save(model, path)
-  export_controller(directory, actor, robot)
 
 
 class LytRunner(SuperMimicRunner):
@@ -104,24 +102,32 @@ class LytRunner(SuperMimicRunner):
     print(f"[初始化日志] {self.output / 'initialization.log'}", flush=True)
     with (self.output / "initialization.log").open("w") as log, redirect_stdout(log):
       self.motions = prepare_motions(robot, self.output / "motions")
-      cfg = environment_config(robot, self.motions)
+      cfg = environment_config(robot, self.motions, tracking=True)
       cfg.scene.num_envs, cfg.seed = training.num_envs, training.seed
       env = RslRlVecEnvWrapper(LytEnv(cfg, device))
       super().__init__(env, runner_config(robot, training), TASK_ID, device=device)
-    WalkingReference.save(
-      self.motion_cmd.episode, self.output / "control_reference.npz"
-    )
     print(
-      f"[参考步态] {robot.reference_path} | 独立速度 {robot.walking_speed[0]:g}–"
-      f"{robot.walking_speed[1]:g} m/s、停车与转向 | 每回合 {robot.episode_steps * robot.dt:g} 秒",
+      f"[动作跟踪] {robot.reference_path} | {len(self.motions)} 个动作片段 | "
+      "均匀抽取动作与起始帧",
       flush=True,
     )
-    self.iteration = self.updates = 0
+    self.iteration = self.updates = self.model_updates = 0
     self.credit = 0.0
     self.best_policy_score = None
+    self.evaluation = None
     self.policy_totals = {
       name: torch.zeros((), device=self.device)
-      for name in ("completed", "survived", "speed_error", "speed_samples")
+      for name in (
+        "completed",
+        "survived",
+        "speed_error",
+        "speed_samples",
+        "foot_slip",
+        "joint_acceleration",
+        "foot_lateral",
+        "foot_heading",
+        "gait_samples",
+      )
     }
 
   def _buffer_schema(self):
@@ -151,6 +157,13 @@ class LytRunner(SuperMimicRunner):
     )
 
   def _step_and_store(self, actions, curr_states, actor_td, extra_fields):
+    if self.model_updates < self.training.model_warmup_updates:
+      # Excite controls around the zero-residual reference during model warmup.
+      # The parent stores these same perturbed actions in the replay buffer.
+      actions = (
+        actions
+        + torch.randn_like(actions) * self.training.model_warmup_action_noise_std
+      ).clamp(-1, 1)
     result = super()._step_and_store(
       actions,
       curr_states,
@@ -161,22 +174,72 @@ class LytRunner(SuperMimicRunner):
         "reward_state": self.motion_cmd.reward_state.clone(),
       },
     )
-    for name, value in result[3]["policy_metrics"].items():
-      self.policy_totals[name].add_(value)
+    for name, value in result[3].get("policy_metrics", {}).items():
+      if name in self.policy_totals:
+        self.policy_totals[name].add_(value)
     return result
 
   def policy_metrics(self):
-    completed, survived, error, samples = torch.stack(
-      list(self.policy_totals.values())
-    ).tolist()
+    totals = dict(
+      zip(
+        self.policy_totals,
+        torch.stack(list(self.policy_totals.values())).tolist(),
+        strict=True,
+      )
+    )
     for value in self.policy_totals.values():
       value.zero_()
     metrics = {}
-    if completed:
-      metrics["train/survival_rate"] = survived / completed
-    if samples:
-      metrics["train/mean_speed_error"] = error / samples
+    if totals["completed"]:
+      metrics["train/survival_rate"] = totals["survived"] / totals["completed"]
+    if totals["speed_samples"]:
+      metrics["train/mean_speed_error"] = (
+        totals["speed_error"] / totals["speed_samples"]
+      )
+    if totals["gait_samples"]:
+      for name, metric in (
+        ("foot_slip", "foot_slip_mps"),
+        ("joint_acceleration", "joint_acceleration_rad_s2"),
+        ("foot_lateral", "foot_lateral_error_m"),
+        ("foot_heading", "foot_heading_error_rad"),
+      ):
+        metrics[f"train/{metric}"] = totals[name] / totals["gait_samples"]
     return metrics
+
+  def evaluate(self):
+    actor = self.policy_learner.actor
+    training = actor.training
+    started = time.monotonic()
+    print(
+      f"[评估] 第 {self.iteration:,} 轮：24 条独立轨迹，每条最多 {self.robot.episode_steps * self.robot.dt:g} 秒仿真。"
+      f"首次评估需要编译；详细日志：{self.output / 'evaluation.log'}",
+      flush=True,
+    )
+    try:
+      actor.eval()
+      # Fixed nominal trials make checkpoint scores comparable across the DR
+      # curriculum. Evaluation must not change the training RNG stream.
+      with (
+        torch.random.fork_rng(devices=[torch.device(self.device)]),
+        (self.output / "evaluation.log").open("a") as log,
+        redirect_stdout(log),
+      ):
+        if self.evaluation is None:
+          self.evaluation = Evaluation(
+            self.robot, actor, self.motions, self.device, episodes=3
+          )
+        torch.manual_seed(self.training.seed)
+        metrics, _ = self.evaluation.run()
+      print(
+        f"[评估完成] 用时 {duration(time.monotonic() - started)}"
+        f" | 动作完成率 {metrics['motion_completion']:.1%}"
+        f" | 跟踪回报 {metrics['motion_return']:.3f}"
+        f" | 接触点滑速 {metrics['motion_foot_slip_mps']:.3f} m/s；继续训练。",
+        flush=True,
+      )
+      return {f"eval/{name}": value for name, value in metrics.items()}
+    finally:
+      actor.train(training)
 
   def update_randomization(self):
     randomization = self.env.unwrapped.action_manager.get_term("tendons").randomization
@@ -209,6 +272,7 @@ class LytRunner(SuperMimicRunner):
       "runner_cfg": asdict(self.cfg),
       "iteration": self.iteration,
       "updates": self.updates,
+      "model_updates": self.model_updates,
       "credit": self.credit,
       "best_policy_score": self.best_policy_score,
       "actor": self.policy_learner.actor.state_dict(),
@@ -241,6 +305,7 @@ class LytRunner(SuperMimicRunner):
           if torch.is_tensor(parameters["lr"]):
             parameters["lr"] = parameters["lr"].to(self.device)
     self.iteration, self.updates = checkpoint["iteration"], checkpoint["updates"]
+    self.model_updates = checkpoint["model_updates"]
     self.credit = checkpoint["credit"]
     score = checkpoint.get("best_policy_score")
     self.best_policy_score = tuple(score) if score is not None else None
@@ -324,17 +389,19 @@ class LytRunner(SuperMimicRunner):
               for _ in range(cfg.wm.num_batches)
             )
           )
-          losses.update(
-            self.policy_learner.update(
-              sample_start(
-                self.replay_buffer,
-                cfg.history_length,
-                self.policy_learner.start_batch_size,
+          self.model_updates += 1
+          if self.model_updates > self.training.model_warmup_updates:
+            losses.update(
+              self.policy_learner.update(
+                sample_start(
+                  self.replay_buffer,
+                  cfg.history_length,
+                  self.policy_learner.start_batch_size,
+                )
+                for _ in range(cfg.policy.num_batches)
               )
-              for _ in range(cfg.policy.num_batches)
             )
-          )
-          self.updates += cfg.policy.num_batches
+            self.updates += cfg.policy.num_batches
         steps = self.iteration * self.env.num_envs
         final = self.iteration == cfg.max_iterations
         save_due = final or self.iteration % self.training.checkpoint_interval == 0
@@ -360,20 +427,25 @@ class LytRunner(SuperMimicRunner):
             **(self.policy_metrics() if save_due else {}),
           }
           self.logger.ep_extras.clear()
-          if not all(math.isfinite(value) for value in metrics.values()):
+          if save_due and self.updates:
+            metrics.update(self.evaluate())
+          if not all(
+            math.isfinite(value) for value in metrics.values() if value is not None
+          ):
             raise FloatingPointError(metrics)
           self.write_metrics(metrics)
           started, previous = time.monotonic(), self.iteration
         if save_due:
-          score_keys = (
-            "train/survival_rate",
-            "train/mean_speed_error",
-            "train/episode_return_smoothed",
-          )
           score = None
-          if all(key in metrics for key in score_keys):
-            survival, speed_error, episode_return = (metrics[key] for key in score_keys)
-            score = (survival, -speed_error, episode_return)
+          if self.updates:
+            score = evaluation_score(
+              {
+                key.removeprefix("eval/"): value
+                for key, value in metrics.items()
+                if key.startswith("eval/")
+              },
+              self.robot,
+            )
           is_best = score is not None and (
             self.best_policy_score is None or score > self.best_policy_score
           )
@@ -385,8 +457,9 @@ class LytRunner(SuperMimicRunner):
             self.save("best")
             export_policy(self.output, self.policy_learner.actor, self.robot)
             print(
-              f"[最佳模型] 存活率 {score[0]:.1%} | 速度误差 {-score[1]:.3f} m/s"
-              f" | 回报 {score[2]:.3f} | best.pt、best.onnx、controller.onnx",
+              f"[最佳模型] 最低动作完成率 {score[0]:.1%}"
+              f" | 跟踪回报 {metrics['eval/motion_return']:.3f}"
+              " | best.pt、best.onnx",
               flush=True,
             )
           started = time.monotonic()
@@ -396,6 +469,8 @@ class LytRunner(SuperMimicRunner):
         flush=True,
       )
     finally:
+      if self.evaluation is not None:
+        self.evaluation.close()
       self.env.close()
       wandb.finish()
 

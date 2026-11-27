@@ -1,7 +1,15 @@
+import gc
+
+import pytest
 import torch
 import torch.nn as nn
+from tensordict import TensorDict
 
-from supermimic.learners.learner_utils import _optimize_step, build_optimizers
+from supermimic.learners.learner_utils import (
+  CapturedUpdate,
+  _optimize_step,
+  build_optimizers,
+)
 from supermimic.models import build_mlp
 
 
@@ -23,3 +31,28 @@ def test_muon_steps_the_hidden_matrices_and_adam_the_rest():
   _optimize_step([adam, muon], mlp(torch.randn(4, 5)).square().mean())
   for param, old in zip(mlp.parameters(), before, strict=True):
     assert not torch.equal(param, old)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph lifetime")
+def test_capture_pool_lifetime_follows_training_session():
+  @torch.no_grad()
+  def session():
+    model = nn.Linear(2, 1, device="cuda:0")
+    update = CapturedUpdate(
+      lambda inputs: {"value": model(inputs["x"])},
+      lambda: list(model.parameters()),
+      warmup=1,
+      owner=model,
+    )
+    batch = TensorDict({"x": torch.ones(2, 2, device="cuda:0")}, batch_size=[2])
+    expected = model(batch["x"])
+    update(batch)
+    result = update(batch)["value"]
+    torch.testing.assert_close(result, expected)
+    return result
+
+  retained_outputs = []
+  for _ in range(3):
+    retained_outputs.append(session())
+    gc.collect()
+  assert all(value.isfinite().all() for value in retained_outputs)

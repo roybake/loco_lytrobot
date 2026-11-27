@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import functools
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 
 import torch
@@ -78,9 +78,14 @@ def _identity(state: list[torch.Tensor]) -> list[int]:
   return [x.data_ptr() for x in state]
 
 
-@functools.cache
-def _capture_stream_and_pool(device: torch.device):
-  return torch.cuda.Stream(device), torch.cuda.graph_pool_handle()
+_capture_contexts = weakref.WeakKeyDictionary()
+
+
+def _capture_stream_and_pool(device: torch.device, owner):
+  contexts = _capture_contexts.setdefault(owner, {})
+  if device not in contexts:
+    contexts[device] = torch.cuda.Stream(device), torch.cuda.graph_pool_handle()
+  return contexts[device]
 
 
 class CapturedUpdate:
@@ -88,18 +93,21 @@ class CapturedUpdate:
   a CUDA graph and replays it on the device of ``state()``. ``fn`` must be
   capture-safe: no host syncs, fixed shapes, and every tensor it reads besides
   its inputs updated in place. Python values it reads are fixed at capture, and
-  each replay overwrites the outputs it returns. All CapturedUpdates on a device
-  record on one stream into one memory pool and must replay in the order they
-  were recorded. A replay raises if a tensor in ``state()`` moved; a learning rate
-  that changes is a device tensor, changed in place with ``group["lr"].fill_(lr)``."""
+  each replay overwrites the outputs it returns. Updates sharing an owner record
+  into one pool and replay in capture order. A finished owner's pool is never
+  reused by a new training session. A replay raises if a tensor in ``state()``
+  moved; a learning rate that changes is a device tensor, changed in place with
+  ``group["lr"].fill_(lr)``."""
 
   def __init__(
     self,
     fn: Callable[[TensorDict], dict[str, torch.Tensor]],
     state: Callable[[], list[torch.Tensor]],
     warmup: int = 3,
+    owner: nn.Module | None = None,
   ):
     self._fn = fn
+    self._owner = owner
     self._state = state
     self._warmup = warmup
     self._inputs: TensorDict | None = None
@@ -112,7 +120,9 @@ class CapturedUpdate:
     if not state[0].is_cuda:
       return self._fn(inputs)
     with torch.cuda.device(state[0].device):
-      stream, pool = _capture_stream_and_pool(state[0].device)
+      stream, pool = _capture_stream_and_pool(
+        state[0].device, self._owner if self._owner is not None else self
+      )
       if self._inputs is None:
         self._inputs = inputs.clone()
       else:
