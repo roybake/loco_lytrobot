@@ -1,4 +1,5 @@
 import argparse
+import math
 import os
 import shutil
 from dataclasses import replace
@@ -39,7 +40,7 @@ def main():
     training = replace(training, total_steps=args.total_steps)
   if args.wandb_project:
     training = replace(training, wandb_project=args.wandb_project)
-  if training.total_steps // training.num_envs <= (
+  if math.ceil(training.total_steps / training.num_envs) <= (
     checkpoint["iteration"] if checkpoint else 0
   ):
     parser.error("Total steps must allow at least one further collection iteration")
@@ -53,13 +54,14 @@ def main():
     previous_best = previous_output / "best.pt"
     if previous_best.is_file():
       best = read_checkpoint(previous_best)
-      score = best.get("best_policy_score")
+      score = best.get("best_walk_speed_score")
       runner.best_policy_score = tuple(score) if score is not None else None
       del best
-      for name in ("best.pt", "best.onnx"):
-        source = previous_output / name
-        if source.is_file():
-          shutil.copy2(source, output / name)
+      if score is not None:
+        for name in ("best.pt", "best.onnx"):
+          source = previous_output / name
+          if source.is_file():
+            shutil.copy2(source, output / name)
   runner.run()
 
 

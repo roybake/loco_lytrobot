@@ -220,8 +220,13 @@ def encode(data, path):
             f"Time: {elapsed:.2f} s | {status}"
           )
           if tracking_only or control:
+            # Use consecutive source frames from this clip, including at its end.
+            left = max(start, min(first, end - 2))
+            right = min(left + 1, end - 1)
+            speed = np.linalg.norm(trajectory[right, :2] - trajectory[left, :2]) * fps
+            ref_speed = np.linalg.norm(reference[right, :2] - reference[left, :2]) * fps
             text += (
-              "\n"
+              f"\nGround speed: {speed:.2f} m/s | Reference: {ref_speed:.2f} m/s\n"
               "Solid: policy | Cyan: reference\n"
               "Reference XY/yaw aligned for pose comparison"
             )

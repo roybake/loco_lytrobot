@@ -7,8 +7,11 @@ import numpy as np
 class VelocityPanel:
   """Mouse controls in window coordinates; drawing uses framebuffer coordinates."""
 
-  def __init__(self, command):
-    self.command = command
+  def __init__(self, drive, speed_range):
+    self.drive = drive
+    self.speed_range = speed_range
+    self.angle = 0
+    self.running = False
     self.active = None
     self.captured = False
 
@@ -53,14 +56,15 @@ class VelocityPanel:
       left, _, width = self.track(self.active)
       fraction = float(np.clip((x - left) / width, 0, 1))
       if self.active == 0:
-        self.command.set_target(0, fraction * self.command.cfg.walking_speed[1])
+        low, high = self.speed_range
+        self.drive.walk_speed = round(low + fraction * (high - low), 2)
+        self.angle = 0
       else:
-        # Put left turns on the left; make the straight-ahead detent easy to hit.
-        value = 0 if abs(fraction - 0.5) < 0.025 else 1 - 2 * fraction
-        self.command.set_target(2, value * self.command.cfg.yaw_rate)
+        self.angle = 90 - 45 * round(4 * fraction)
+      self.running = True
     return self.captured
 
-  def draw(self, viewport, context, commanded, actual):
+  def draw(self, viewport, context, command_speed, ground_speed):
     sx, sy = viewport.width / self.width, viewport.height / self.height
     ink = (0.89, 0.93, 0.98)
     muted = (0.53, 0.61, 0.72)
@@ -105,7 +109,7 @@ class VelocityPanel:
     text(
       x + self.panel_width - 20,
       y + 174,
-      "SPACE  stop   /   ENTER  straight",
+      "Drag to drive   /   SPACE to stop",
       muted,
       align="right",
     )
@@ -113,18 +117,14 @@ class VelocityPanel:
     for index, (title, unit, color) in enumerate(
       (
         ("FORWARD SPEED", "m/s", (0.22, 0.83, 0.70)),
-        ("TURN RATE", "rad/s", (0.98, 0.72, 0.34)),
+        ("TURN ANGLE", "deg", (0.98, 0.72, 0.34)),
       )
     ):
       left = x + 20 + index * (self.card_width + 12)
       rounded(left, y + 20, self.card_width, 138, 10, card)
       text(left + 16, y + 130, title, muted, card)
-      axis = 0 if index == 0 else 2
-      value = self.command.target[axis]
-      bound = (
-        self.command.cfg.walking_speed[1] if index == 0 else self.command.cfg.yaw_rate
-      )
-      value_text = f"{value:.2f}" if index == 0 else f"{value:+.2f}"
+      low, high = self.speed_range
+      value_text = f"{self.drive.walk_speed:.2f}" if index == 0 else f"{self.angle:+d}"
       text(
         left + self.card_width - 16,
         y + 130,
@@ -135,7 +135,10 @@ class VelocityPanel:
       )
 
       track_x, track_y, width = self.track(index)
-      fraction = value / bound if index == 0 else (1 - value / bound) / 2
+      if index == 0:
+        fraction = (self.drive.walk_speed - low) / (high - low) if high > low else 0
+      else:
+        fraction = (90 - self.angle) / 180
       knob = track_x + fraction * width
       rect(track_x, track_y - 3, width, 6, track_color)
       origin = track_x if index == 0 else track_x + width / 2
@@ -148,17 +151,17 @@ class VelocityPanel:
       rounded(knob - 3, track_y - 3, 6, 6, 3, background)
 
       if index == 0:
-        text(track_x, y + 102, "STOP", muted, card)
-        text(track_x + width, y + 102, f"{bound:.2f} m/s", muted, card, align="right")
+        text(track_x, y + 102, f"{low:.2f}", muted, card)
+        text(track_x + width, y + 102, f"{high:.2f} m/s", muted, card, align="right")
       else:
-        text(track_x, y + 102, f"LEFT +{bound:.2f}", muted, card)
-        text(
-          track_x + width, y + 102, f"RIGHT -{bound:.2f}", muted, card, align="right"
-        )
+        text(track_x, y + 102, "LEFT 90", muted, card)
+        text(track_x + width, y + 102, "RIGHT 90", muted, card, align="right")
       text(
         left + 16,
         y + 39,
-        f"Command {commanded[index]:+.2f}   /   Actual {actual[index]:+.2f}",
+        f"Target {command_speed:.2f}   /   Ground {ground_speed:.2f} m/s"
+        if index == 0
+        else "L90   /   L45   /   Straight   /   R45   /   R90",
         muted,
         card,
       )

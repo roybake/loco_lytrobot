@@ -13,6 +13,7 @@ import wandb
 from mjlab.rl import RslRlVecEnvWrapper
 
 from supermimic.envs.world_model_env import sample_start
+from supermimic.learners.learner_utils import _optimize_step
 from supermimic.replay_buffer import FieldSpec
 from supermimic.runners.supermimic_runner import SuperMimicRunner
 from supermimic.tasks.lyt.config import (
@@ -23,13 +24,15 @@ from supermimic.tasks.lyt.config import (
   runner_config,
 )
 from supermimic.tasks.lyt.environment import LytEnv, environment_config
-from supermimic.tasks.lyt.evaluation import Evaluation, SinglePolicy, evaluation_score
-from supermimic.tasks.lyt.policy import WalkingPolicy
+from supermimic.tasks.lyt.evaluation import (
+  SinglePolicy,
+  evaluate_commands,
+  evaluation_score,
+)
+from supermimic.tasks.lyt.policy import FORMAT, WalkingPolicy
 from supermimic.tasks.lyt.progress import duration, format_metrics
 from supermimic.tasks.lyt.reference import prepare_motions
 from supermimic.tasks.task_spec import build_actor_obs_td
-
-FORMAT = "supermimic_lyt_v16_bwalk_tracking"
 
 
 def run_directory(parent):
@@ -52,7 +55,7 @@ def read_checkpoint(path):
   checkpoint = torch.load(path, map_location="cpu", weights_only=True)
   if checkpoint["format"] != FORMAT:
     raise ValueError(
-      f"Residual tendon control requires a new {FORMAT} checkpoint: {path}"
+      f"This checkpoint is not a command-only policy. Start a new training run: {path}"
     )
   training_fields = {field.name for field in fields(TrainingConfig)}
   checkpoint["training"] = {
@@ -67,13 +70,12 @@ def export_policy(directory, actor, robot):
   import onnx
 
   history = torch.zeros(1, robot.history, actor.obs_dim)
-  motion_goal = torch.zeros(1, actor.motion_goal_dim)
-  velocity_goal = torch.zeros(1, 3)
-  input_names = ["sensor_history", "motion_goal", "velocity_goal"]
+  command = torch.zeros(1, 3)
+  input_names = ["sensor_history", "command"]
   policy = copy.deepcopy(SinglePolicy(actor)).cpu().eval()
   torch.onnx.export(
     policy,
-    (history, motion_goal, velocity_goal),
+    (history, command),
     str(Path(directory) / "best.onnx"),
     input_names=input_names,
     output_names=["action"],
@@ -87,7 +89,7 @@ def export_policy(directory, actor, robot):
     model,
     {
       "format": FORMAT,
-      "control_mode": "bwalk_motion_tracking",
+      "command": "straight_speed_mps, turn_mode, heading_error_rad",
       "output": "normalized_absolute_tendon_target",
     },
   )
@@ -107,14 +109,14 @@ class LytRunner(SuperMimicRunner):
       env = RslRlVecEnvWrapper(LytEnv(cfg, device))
       super().__init__(env, runner_config(robot, training), TASK_ID, device=device)
     print(
-      f"[动作跟踪] {robot.reference_path} | {len(self.motions)} 个动作片段 | "
-      "均匀抽取动作与起始帧",
+      f"[指令行走训练] {robot.reference_path} | {len(self.motions)} 个动作片段 | "
+      f"片尾切换指令，每回合最长 {robot.episode_steps * robot.dt:g} 秒",
       flush=True,
     )
     self.iteration = self.updates = self.model_updates = 0
     self.credit = 0.0
     self.best_policy_score = None
-    self.evaluation = None
+    self.nominal_ready_step = None
     self.policy_totals = {
       name: torch.zeros((), device=self.device)
       for name in (
@@ -147,21 +149,25 @@ class LytRunner(SuperMimicRunner):
       sim_actor_obs=sim_actor_obs,
       noisy=True,
     )
-    _, motion_goal = self.motion_cmd.episode.goal(self.motion_cmd.state, aux_state)
     return build_actor_obs_td(
       {
-        "motion": motion_goal,
-        "velocity": self.motion_cmd.episode.command(self.motion_cmd.state),
+        "command": self.motion_cmd.episode.operator_command(
+          self.motion_cmd.state, aux_state[:, 3:7]
+        ),
       },
       self._collection_history(sensor),
     )
 
   def _step_and_store(self, actions, curr_states, actor_td, extra_fields):
     if self.model_updates < self.training.model_warmup_updates:
-      # Excite controls around the zero-residual reference during model warmup.
-      # The parent stores these same perturbed actions in the replay buffer.
+      # Supervise only during dynamics warmup; progressively hand collection to the actor.
+      target = self.motion_cmd.episode.control_baseline(self.motion_cmd.state).clamp(
+        -1, 1
+      )
+      actor_td.set("warmup_target", target)
+      guide = 1 - self.model_updates / self.training.model_warmup_updates
       actions = (
-        actions
+        actions.lerp(target, guide)
         + torch.randn_like(actions) * self.training.model_warmup_action_noise_std
       ).clamp(-1, 1)
     result = super()._step_and_store(
@@ -178,6 +184,19 @@ class LytRunner(SuperMimicRunner):
       if name in self.policy_totals:
         self.policy_totals[name].add_(value)
     return result
+
+  def _update_actor_normalization(self, actor_inputs):
+    super()._update_actor_normalization(actor_inputs)
+    learner = self.policy_learner
+    for batch in actor_inputs:
+      if "warmup_target" not in batch.keys():
+        continue
+      # Clone outside inference_mode: these inputs participate in backpropagation.
+      history, command = batch["history"].clone(), batch["goal_command"].clone()
+      action = learner.actor.act(history, command)
+      error = (action - batch["warmup_target"].clone()) / learner.actor.pull_range
+      loss = torch.nn.functional.smooth_l1_loss(error, torch.zeros_like(error))
+      _optimize_step(learner.actor_optimizers, loss, learner.actor_params, max_norm=1.0)
 
   def policy_metrics(self):
     totals = dict(
@@ -207,44 +226,31 @@ class LytRunner(SuperMimicRunner):
     return metrics
 
   def evaluate(self):
-    actor = self.policy_learner.actor
-    training = actor.training
-    started = time.monotonic()
+    actor = copy.deepcopy(self.policy_learner.actor).cpu().eval()
+    threads = torch.get_num_threads()
     print(
-      f"[评估] 第 {self.iteration:,} 轮：24 条独立轨迹，每条最多 {self.robot.episode_steps * self.robot.dt:g} 秒仿真。"
-      f"首次评估需要编译；详细日志：{self.output / 'evaluation.log'}",
+      f"[评估] 第 {self.iteration:,} 轮：从静止站姿测试站立、直行、起步与转弯。",
       flush=True,
     )
     try:
-      actor.eval()
-      # Fixed nominal trials make checkpoint scores comparable across the DR
-      # curriculum. Evaluation must not change the training RNG stream.
-      with (
-        torch.random.fork_rng(devices=[torch.device(self.device)]),
-        (self.output / "evaluation.log").open("a") as log,
-        redirect_stdout(log),
-      ):
-        if self.evaluation is None:
-          self.evaluation = Evaluation(
-            self.robot, actor, self.motions, self.device, episodes=3
-          )
-        torch.manual_seed(self.training.seed)
-        metrics, _ = self.evaluation.run()
-      print(
-        f"[评估完成] 用时 {duration(time.monotonic() - started)}"
-        f" | 动作完成率 {metrics['motion_completion']:.1%}"
-        f" | 跟踪回报 {metrics['motion_return']:.3f}"
-        f" | 接触点滑速 {metrics['motion_foot_slip_mps']:.3f} m/s；继续训练。",
-        flush=True,
-      )
-      return {f"eval/{name}": value for name, value in metrics.items()}
+      torch.set_num_threads(1)
+      metrics = evaluate_commands(self.robot, actor.act)
     finally:
-      actor.train(training)
+      torch.set_num_threads(threads)
+    if self.nominal_ready_step is None and all(
+      metrics[f"{case}/success"] for case in ("stand", "slow", "medium", "fast")
+    ):
+      self.nominal_ready_step = self.iteration * self.env.num_envs
+    return {f"eval/{key}": value for key, value in metrics.items()}
 
   def update_randomization(self):
     randomization = self.env.unwrapped.action_manager.get_term("tendons").randomization
-    randomization.intensity = self.robot.randomization.intensity(
-      self.iteration * self.env.num_envs
+    cfg = self.robot.randomization
+    # Keep nominal physics until the robot can stand and walk the commanded range.
+    step = self.iteration * self.env.num_envs
+    start = self.nominal_ready_step
+    randomization.intensity = (
+      0.0 if start is None else cfg.intensity(step - max(0, start - cfg.start_steps))
     )
     self._representation._proprio_noise_bounds[
       : self._representation.measurement_dim
@@ -274,7 +280,8 @@ class LytRunner(SuperMimicRunner):
       "updates": self.updates,
       "model_updates": self.model_updates,
       "credit": self.credit,
-      "best_policy_score": self.best_policy_score,
+      "best_walk_speed_score": self.best_policy_score,
+      "nominal_ready_step": self.nominal_ready_step,
       "actor": self.policy_learner.actor.state_dict(),
       "world_model": self._wm.bundle(),
       "critic": self.policy_learner.critic.state_dict(),
@@ -307,7 +314,8 @@ class LytRunner(SuperMimicRunner):
     self.iteration, self.updates = checkpoint["iteration"], checkpoint["updates"]
     self.model_updates = checkpoint["model_updates"]
     self.credit = checkpoint["credit"]
-    score = checkpoint.get("best_policy_score")
+    self.nominal_ready_step = checkpoint["nominal_ready_step"]
+    score = checkpoint.get("best_walk_speed_score")
     self.best_policy_score = tuple(score) if score is not None else None
     torch.set_rng_state(checkpoint["torch_rng"])
     torch.cuda.set_rng_state(checkpoint["cuda_rng"], self.device)
@@ -444,7 +452,6 @@ class LytRunner(SuperMimicRunner):
                 for key, value in metrics.items()
                 if key.startswith("eval/")
               },
-              self.robot,
             )
           is_best = score is not None and (
             self.best_policy_score is None or score > self.best_policy_score
@@ -457,8 +464,8 @@ class LytRunner(SuperMimicRunner):
             self.save("best")
             export_policy(self.output, self.policy_learner.actor, self.robot)
             print(
-              f"[最佳模型] 最低动作完成率 {score[0]:.1%}"
-              f" | 跟踪回报 {metrics['eval/motion_return']:.3f}"
+              f"[最佳模型] 指令达标率 {score[0]:.1%}"
+              f" | 最弱指令得分 {score[1]:.3f}"
               " | best.pt、best.onnx",
               flush=True,
             )
@@ -469,8 +476,6 @@ class LytRunner(SuperMimicRunner):
         flush=True,
       )
     finally:
-      if self.evaluation is not None:
-        self.evaluation.close()
       self.env.close()
       wandb.finish()
 
@@ -484,20 +489,13 @@ def build_evaluation_policy(checkpoint, device):
   output_layer = 3 * len(training.actor_layers)
   actor = WalkingPolicy(
     obs_dim=state["obs_normalizer._mean"].numel(),
-    motion_goal_dim=state["goal_normalizer._mean"].numel() - 3,
     action_dim=state[f"mlp.{output_layer}.bias"].numel(),
     history_length=robot.history,
     hidden_dims=tuple(training.actor_layers),
-    residual_gain=state["residual_gain"],
+    rest_length=state["rest_length"],
+    pull_range=state["pull_range"],
+    damping_offset=state["damping_offset"],
   ).to(device)
   actor.load_state_dict(state)
   actor.eval().requires_grad_(False)
   return robot, actor
-
-
-def load_actor(path, device):
-  checkpoint = read_checkpoint(path)
-  root = Path(path) if Path(path).is_dir() else Path(path).parent
-  motions = sorted(str(file.resolve()) for file in (root / "motions").glob("*.npz"))
-  robot, actor = build_evaluation_policy(checkpoint, device)
-  return robot, actor, motions

@@ -24,7 +24,6 @@ from supermimic.models import Dynamics, MultiEncoderAE, build_mlp
 from supermimic.replay_buffer import FieldSpec, ReplayBuffer
 from supermimic.representations import (
   StateRepresentation,
-  actor_goal_dim,
   create_representation,
 )
 from supermimic.runners.exporter import export_actor_as_onnx
@@ -195,11 +194,12 @@ def build_actor(
 
     return WalkingPolicy(
       obs_dim=obs_dim,
-      motion_goal_dim=actor_goal_dim(wm.num_goals - representation.episode.state_dim),
       action_dim=wm.num_actions,
       history_length=cfg.history_length,
+      rest_length=representation.io.rest_length,
+      pull_range=representation.io.pull_range,
+      damping_offset=representation.io.damping_offset,
       hidden_dims=cfg.actor_hidden_dims,
-      residual_gain=representation.io.residual_scale / representation.io.half_range,
     ).to(device)
   actor = MultiEncoderAE(
     obs_dim=obs_dim,
@@ -455,7 +455,7 @@ class SuperMimicRunner:
       self._active_task_specs = []
       print(
         f"[INFO] Single walking policy: {self.env.num_envs} environments, "
-        f"motion_goal={actor.motion_goal_dim}, velocity_goal=3"
+        "sensor history + walking command"
       )
     else:
       self._active_task_specs = [

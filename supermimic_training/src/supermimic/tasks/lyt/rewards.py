@@ -180,12 +180,13 @@ class WalkingReward(nn.Module):
     stability = torch.exp(
       -0.5 * (angle.square() / 0.35**2 + (aux[..., 2] - ref_height).square() / 0.09**2)
     )
-    ref_joint_vel, ref_linear, ref_angular = targets[9:]
+    ref_joint_vel, ref_linear, ref_angular = targets[9:12]
     horizontal_error = linear_velocity[..., :2] - ref_linear[..., :2]
     linear_error = linear_velocity - ref_linear
     angular_error = angular_velocity - ref_angular
     if self.tracking:
-      direction = ref_linear[..., :2] / speed[:, None].clamp_min(1e-6)
+      direction = torch.stack((heading.cos(), heading.sin()), -1)
+      horizontal_error = linear_velocity[..., :2] - speed[:, None] * direction
       desired_turn = ref_angular[..., 2]
     else:
       direction = torch.stack((heading.cos(), heading.sin()), -1)
@@ -298,6 +299,15 @@ class WalkingReward(nn.Module):
     )
     impact = (measurements[..., -6:-4].clamp_min(0) - 1.5).clamp_min(0).square().sum(-1)
     yaw_error = angular_velocity[..., 2] - desired_turn
+    forward_reward = (
+      cfg.forward_velocity_reward_coef * speed_score * stability
+      + cfg.forward_progress_reward_coef * stable_progress
+      - cfg.forward_velocity_deficit_penalty_coef * deficit
+      - cfg.forward_velocity_excess_penalty_coef * excess
+    )
+    if self.tracking:
+      # Turns follow recorded joint, root and foot motion without a forward-speed objective.
+      forward_reward = torch.where(targets[12], 0.0, forward_reward)
     reward = (
       0.05
       + cfg.reference_joint_position_reward_coef * pose
@@ -305,10 +315,7 @@ class WalkingReward(nn.Module):
       + 0.75 * height
       + 0.9 * orientation
       + cfg.reference_root_velocity_reward_coef * root_velocity
-      + cfg.forward_velocity_reward_coef * speed_score * stability
-      + cfg.forward_progress_reward_coef * stable_progress
-      - cfg.forward_velocity_deficit_penalty_coef * deficit
-      - cfg.forward_velocity_excess_penalty_coef * excess
+      + forward_reward
       + cfg.reference_foot_position_reward_coef * foot
       + cfg.foot_vel_reward_coef * swing
       + cfg.stance_foot_reward_coef * stance

@@ -241,12 +241,11 @@ class LytWorldModelEnv(WorldModelEnv):
   def _update_goal(self):
     self._ref_body_state = self.episode.body_state(self.command_state)
     self.reward_targets = self.episode.reward_targets(self.command_state)
-    self._wm_goal_obs, actor_goal = self.episode.goal(
-      self.command_state, self.aux_state
-    )
+    self._wm_goal_obs, _ = self.episode.goal(self.command_state, self.aux_state)
     self._task_goal_obs = {
-      "motion": actor_goal,
-      "velocity": self.episode.command(self.command_state),
+      "command": self.episode.operator_command(
+        self.command_state, self.aux_state[:, 3:7]
+      ),
     }
 
   def get_observations(self):

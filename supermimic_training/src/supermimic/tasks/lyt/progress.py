@@ -6,11 +6,11 @@ def duration(seconds):
 
 def format_metrics(metrics, num_envs, total_iterations):
   iteration = metrics["steps"] // num_envs
-  if "eval/motion_completion" in metrics:
+  if "eval/command_success" in metrics:
     return (
-      f"[评估] 第 {iteration:,} 轮 | 动作完成 {metrics['eval/motion_completion']:.1%}"
-      f" | 跟踪回报 {metrics['eval/motion_return']:.2f}"
-      f" | 支撑脚滑速 {metrics['eval/motion_foot_slip_mps']:.3f} m/s"
+      f"[评估] 第 {iteration:,} 轮 | 指令达标 {metrics['eval/command_success']:.1%}"
+      f" | 静止站立 {metrics['eval/stand/seconds']:.2f} s"
+      f" | 高速档 {metrics['eval/fast/forward_mps']:.2f} m/s、{metrics['eval/fast/seconds']:.2f} s"
     )
   progress = iteration / total_iterations
   summary = (

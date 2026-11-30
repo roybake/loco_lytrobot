@@ -13,7 +13,7 @@ class TendonController:
   def __init__(self, directory, providers=None):
     directory = Path(directory)
     self.manifest = json.loads((directory / "controller.json").read_text())
-    if self.manifest["format"] != "supermimic_tendon_controller_v1":
+    if self.manifest["format"] != "supermimic_tendon_controller_v2":
       raise ValueError("Unsupported tendon controller format")
     options = ort.SessionOptions()
     options.intra_op_num_threads = options.inter_op_num_threads = 1
@@ -31,37 +31,41 @@ class TendonController:
     self.state = np.zeros((1, self.manifest["state_width"]), dtype=np.float32)
     self.initializing = True
 
-  def step(self, imu, tendon_lengths_m, root_quaternion_wxyz, speed=0.0, turn=0.0):
+  def step(
+    self, imu, tendon_lengths_m, speed=0.0, turning=False, heading_error_rad=0.0
+  ):
+    """Remaining yaw is target heading minus measured pelvis heading (left positive)."""
     imu = np.asarray(imu, dtype=np.float32)
     lengths = np.asarray(tendon_lengths_m, dtype=np.float32)
-    quat = np.asarray(root_quaternion_wxyz, dtype=np.float32)
-    if (
-      imu.shape != (len(self.imu_names), 6)
-      or lengths.shape != (len(self.actuator_names),)
-      or quat.shape != (4,)
+    if imu.shape != (len(self.imu_names), 6) or lengths.shape != (
+      len(self.actuator_names),
     ):
-      raise ValueError(
-        "Expected IMU [7,6], tendon lengths [14], and pelvis quaternion [4]"
-      )
+      raise ValueError("Expected IMU [7,6] and tendon lengths [14]")
     if not all(
-      np.isfinite(value).all() for value in (imu, lengths, quat, [speed, turn])
+      np.isfinite(value).all() for value in (imu, lengths, [speed, heading_error_rad])
     ):
       raise ValueError("Sensor samples and commands must be finite")
-    norm = float(np.linalg.norm(quat))
-    if norm < 1e-6:
-      raise ValueError("Pelvis quaternion must have nonzero norm")
     if (
-      not 0 <= speed <= self.manifest["walking_speed_max"]
-      or abs(turn) > self.manifest["yaw_rate_max"]
+      speed != 0
+      and not self.manifest["walking_speed_min"]
+      <= speed
+      <= self.manifest["walking_speed_max"]
     ):
-      raise ValueError("Command exceeds the trained speed or yaw-rate range")
+      raise ValueError("Straight speed is outside the trained range")
+    error = (
+      np.arctan2(np.sin(heading_error_rad), np.cos(heading_error_rad))
+      if speed or turning
+      else 0
+    )
+    command = np.asarray(
+      [[0.0 if turning else speed, float(turning), error]], dtype=np.float32
+    )
     target, state = self.session.run(
       None,
       {
         "imu": imu[None],
         "tendon_lengths_m": lengths[None],
-        "root_quaternion_wxyz": (quat / norm)[None],
-        "target_velocity": np.asarray([[speed, 0.0, turn]], dtype=np.float32),
+        "command": command,
         "reset": np.asarray([self.initializing], dtype=bool),
         "state_in": self.state,
       },

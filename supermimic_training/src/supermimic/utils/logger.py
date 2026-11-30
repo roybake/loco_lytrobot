@@ -79,9 +79,10 @@ class Logger:
     self.completed_totals.add_(completed)
     self.cur_reward_sum.masked_fill_(flush_mask, 0.0)
     self.cur_episode_length.masked_fill_(flush_mask, 0.0)
-    self.episode_window.append(completed)
 
   def episode_metrics(self) -> dict[str, float]:
+    # Smooth across logging windows, weighted by completed episodes in each.
+    self.episode_window.append(self.completed_totals.clone())
     window = torch.stack(tuple(self.episode_window)).sum(0)
     returns, lengths, count, recent_return, recent_length, recent_count, reward = (
       torch.cat((self.completed_totals, window, self.step_reward_sum[None])).tolist()

@@ -28,6 +28,7 @@ from supermimic.tasks.lyt.episode import (
   standing_configuration,
 )
 from supermimic.tasks.lyt.motion_episode import MotionEpisode
+from supermimic.tasks.lyt.motion_sequence import MotionSequence
 from supermimic.tasks.lyt.randomization import LytRandomization, reset_randomization
 from supermimic.tasks.lyt.rewards import WalkingReward, walking_reward
 from supermimic.tasks.lyt.robot import TRACKED, TendonSensors, build_model, robot_spec
@@ -202,6 +203,7 @@ class LytMotionCommandCfg(MotionCommandCfg):
   external_control: bool = False
   tracking: bool = False
   motion_clip: int | None = None
+  sequence: bool = False
 
   def build(self, env):
     return LytMotionCommand(self, env)
@@ -211,6 +213,8 @@ class LytMotionCommand(MotionCommand):
   def __init__(self, cfg, env):
     super().__init__(cfg, env)
     episode = MotionEpisode if cfg.tracking else WalkingEpisode
+    if cfg.sequence:
+      episode = MotionSequence
     self.episode = episode(cfg.robot, self.motion)
     self.reward = WalkingReward(
       cfg.robot, env, self.motion.fk.joint_names, tracking=cfg.tracking
@@ -219,6 +223,7 @@ class LytMotionCommand(MotionCommand):
       (env.num_envs, self.reward.state_dim), device=self.device
     )
     self.quality = torch.zeros((env.num_envs, 4), device=self.device)
+    self.walk_speeds = None
     self.state = self.episode.sample(env.num_envs)
     self._refresh_reference()
 
@@ -249,20 +254,32 @@ class LytMotionCommand(MotionCommand):
       self.state[env_ids] = self.episode.sample(
         len(env_ids),
         clip=self.cfg.motion_clip,
+        walk_speed=None if self.walk_speeds is None else self.walk_speeds[env_ids],
         random_start=self.cfg.sampling_mode == "uniform",
       )
     else:
       self.state[env_ids] = self.episode.sample(len(env_ids))
     self._refresh_reference()
-    self._write_reference_state_to_sim(
-      env_ids,
-      self.body_pos_w[env_ids, 0],
-      self.body_quat_w[env_ids, 0],
-      self.body_lin_vel_w[env_ids, 0],
-      self.body_ang_vel_w[env_ids, 0],
-      self.joint_pos[env_ids],
-      self.joint_vel[env_ids],
-    )
+    pos = self.body_pos_w[env_ids, 0]
+    quat = self.body_quat_w[env_ids, 0]
+    lin = self.body_lin_vel_w[env_ids, 0]
+    ang = self.body_ang_vel_w[env_ids, 0]
+    joints, velocities = self.joint_pos[env_ids], self.joint_vel[env_ids]
+    if self.cfg.sequence:
+      # Exactly the model standing pose and zero velocity used by CommandSimulation.
+      launch = (
+        self.episode.frames(self.state[env_ids])
+        == self.episode.starts[self.episode.start_clip]
+      )[:, None]
+      default = self.robot.data.default_root_state[env_ids]
+      pos = torch.where(
+        launch, default[:, :3] + self._env.scene.env_origins[env_ids], pos
+      )
+      quat = torch.where(launch, default[:, 3:7], quat)
+      lin, ang = torch.where(launch, 0.0, lin), torch.where(launch, 0.0, ang)
+      joints = torch.where(launch, self.robot.data.default_joint_pos[env_ids], joints)
+      velocities = torch.where(launch, 0.0, velocities)
+    self._write_reference_state_to_sim(env_ids, pos, quat, lin, ang, joints, velocities)
 
   def _update_command(self, env_ids=None):
     ids = (
@@ -396,6 +413,23 @@ class LytEnv(ManagerBasedRlEnv):
     self.sim.forward()
 
 
+def solver_options(robot_cfg, options):
+  # Resolve integer-millisecond control delays without rounding to control steps.
+  physics_dt = gcd(round(robot_cfg.timestep * 1_000_000), 1000) / 1_000_000
+  options.timestep = physics_dt
+  options.integrator = "implicitfast"
+  options.iterations = 100
+  options.ls_iterations = 50
+  return round(robot_cfg.dt / physics_dt)
+
+
+def configure_physics(robot_cfg, model):
+  options = gencoord_env_cfg(play=True).sim.mujoco
+  substeps = solver_options(robot_cfg, options)
+  options.apply(model)
+  return substeps
+
+
 def environment_config(
   robot_cfg, motions, play=False, tracking=False, external_control=False
 ):
@@ -468,6 +502,7 @@ def environment_config(
       robot=robot_cfg,
       external_control=external_control,
       tracking=tracking,
+      sequence=tracking and not play,
     )
   }
   cfg.events = {
@@ -484,18 +519,12 @@ def environment_config(
     "health": TerminationTermCfg(func=unhealthy),
     "forward_progress": TerminationTermCfg(func=forward_progress_failed),
   }
-  if tracking:
+  if tracking and play:
     cfg.terminations["motion_end"] = TerminationTermCfg(
       func=motion_finished, time_out=True
     )
-  # Resolve integer-millisecond control delays without rounding to control steps.
-  physics_dt = gcd(round(robot_cfg.timestep * 1_000_000), 1000) / 1_000_000
-  cfg.sim.mujoco.timestep = physics_dt
-  cfg.sim.mujoco.integrator = "implicitfast"
-  cfg.sim.mujoco.iterations = 100
-  cfg.sim.mujoco.ls_iterations = 50
+  cfg.decimation = solver_options(robot_cfg, cfg.sim.mujoco)
   cfg.sim.nconmax, cfg.sim.njmax = 32, 128
-  cfg.decimation = round(robot_cfg.dt / physics_dt)
   cfg.episode_length_s = robot_cfg.dt * robot_cfg.episode_steps
   cfg.viewer.entity_name, cfg.viewer.body_name = "robot", "pelvis"
   return cfg

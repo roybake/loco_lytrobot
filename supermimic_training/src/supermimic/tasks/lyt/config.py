@@ -227,7 +227,7 @@ def runner_config(robot, training):
     dynamics_hidden_dims=tuple(training.model_layers),
     actor_hidden_dims=tuple(training.actor_layers),
     critic_hidden_dims=tuple(training.critic_layers),
-    max_iterations=training.total_steps // training.num_envs,
+    max_iterations=math.ceil(training.total_steps / training.num_envs),
     buffer_size=training.replay_steps,
     replay_ratio=training.replay_ratio,
     latent_bc_weight=0.0,

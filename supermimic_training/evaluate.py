@@ -2,72 +2,111 @@ import argparse
 import json
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 if "--keyboard" in sys.argv:
   os.environ["MUJOCO_GL"] = "glfw"
   os.environ["LIBGL_ALWAYS_SOFTWARE"] = "0"
+elif "--video" in sys.argv:
+  os.environ.setdefault("MUJOCO_GL", "egl")
 
+import numpy as np
 import torch
 
-from supermimic.scripts.train_utils import setup_device
 from supermimic.tasks.lyt.config import RobotConfig
 from supermimic.tasks.lyt.evaluation import (
-  Evaluation,
+  CommandSimulation,
+  DriveCommand,
   OnnxPolicy,
-  SinglePolicy,
+  advance_history,
   keyboard,
 )
-from supermimic.tasks.lyt.runner import load_actor
-from supermimic.tasks.lyt.video import render_video
+from supermimic.tasks.lyt.runner import build_evaluation_policy, read_checkpoint
+
+
+@torch.no_grad()
+def rollout(robot, policy, speeds, video):
+  sim = CommandSimulation(robot)
+  results = []
+  with ExitStack() as stack:
+    if video is not None:
+      import imageio.v2 as imageio
+      import mujoco
+
+      video.parent.mkdir(parents=True, exist_ok=True)
+      renderer = stack.enter_context(mujoco.Renderer(sim.model, height=480, width=640))
+      stride = max(1, round(1 / (25 * robot.dt)))
+      writer = stack.enter_context(
+        imageio.get_writer(str(video), fps=1 / (stride * robot.dt))
+      )
+      camera = mujoco.MjvCamera()
+      camera.distance, camera.azimuth, camera.elevation = 2.5, 135, -15
+    for speed in speeds:
+      obs = sim.reset()
+      history = obs["actor"][:, None].repeat(1, robot.history, 1)
+      drive = DriveCommand(float(speed))
+      start = sim.data.qpos[:2].copy()
+      for step in range(1, robot.episode_steps + 1):
+        command = drive.update(True, 0, obs["full_state"][:, 3:7])
+        obs, done = sim.step(policy(history, command))
+        if video is not None and (step - 1) % stride == 0:
+          camera.lookat[:] = sim.data.xpos[sim.root_id]
+          renderer.update_scene(sim.data, camera=camera)
+          writer.append_data(renderer.render())
+        if done.item():
+          break
+        history = advance_history(history, obs["actor"], done)
+      seconds = step * robot.dt
+      direction = np.array([np.cos(drive.target_heading), np.sin(drive.target_heading)])
+      results.append(
+        dict(
+          target_mps=float(speed),
+          mean_forward_mps=float((sim.data.qpos[:2] - start) @ direction / seconds),
+          seconds=seconds,
+          completed=not bool(done.item()),
+        )
+      )
+  return results
 
 
 def main():
   parser = argparse.ArgumentParser(
-    description="Evaluate the LYT SuperMimic sensor policy."
+    description="Run the autonomous LYT policy from standing, without motion files."
   )
   parser.add_argument("checkpoint", type=Path)
-  parser.add_argument("--device", default="cuda:0")
   parser.add_argument("--episodes", type=int, default=5)
-  parser.add_argument("--clip", type=int)
+  parser.add_argument(
+    "--walk-speed", type=float, help="Target straight walking speed (m/s)"
+  )
   display = parser.add_mutually_exclusive_group()
   display.add_argument("--keyboard", action="store_true")
   display.add_argument("--video", type=Path)
   args = parser.parse_args()
-  onnx = args.checkpoint.suffix == ".onnx"
-  if not args.keyboard and (
-    not torch.cuda.is_available() or torch.device(args.device).type != "cuda"
-  ):
-    parser.error("Evaluation requires a CUDA GPU")
-  device = setup_device("cpu" if args.keyboard else args.device)
+  torch.set_num_threads(1)
+  path = args.checkpoint.expanduser()
+  if path.suffix == ".onnx":
+    policy = OnnxPolicy(path)
+    robot = RobotConfig(
+      **json.loads((path.parent / "config.json").read_text())["robot"]
+    )
+  else:
+    robot, actor = build_evaluation_policy(read_checkpoint(path), "cpu")
+    policy = actor.act
+  low, high = robot.walking_speed
+  if args.walk_speed is not None and not low <= args.walk_speed <= high:
+    parser.error(f"--walk-speed must be in [{low}, {high}] m/s")
+  if args.episodes < 1:
+    parser.error("--episodes must be positive")
   if args.keyboard:
-    torch.set_num_threads(1)
-    torch.compiler.set_stance("force_eager")
+    keyboard(robot, policy, walk_speed=args.walk_speed)
   else:
-    torch.cuda.set_device(device)
-  if onnx:
-    actor = OnnxPolicy(args.checkpoint.expanduser())
-    root = args.checkpoint.expanduser().resolve().parent
-    robot = RobotConfig(**json.loads((root / "config.json").read_text())["robot"])
-    motions = sorted(str(path) for path in (root / "motions").glob("*.npz"))
-  else:
-    robot, actor, motions = load_actor(args.checkpoint, device)
-  if args.episodes < 1 or (
-    args.clip is not None and not 0 <= args.clip < len(motions)
-  ):
-    parser.error("Invalid episode count or motion clip index")
-  if args.keyboard:
-    policy = actor if onnx else SinglePolicy(actor)
-    keyboard(robot, policy, motions, args.clip)
-  else:
-    evaluator = Evaluation(robot, actor, motions, device, args.episodes, args.clip)
-    try:
-      result, frames = evaluator.run(record_video=args.video is not None)
-      if frames is not None:
-        render_video(args.video, **frames)
-      print(json.dumps(result, indent=2))
-    finally:
-      evaluator.close()
+    speeds = (
+      np.linspace(low, high, args.episodes)
+      if args.walk_speed is None
+      else [args.walk_speed] * args.episodes
+    )
+    print(json.dumps(rollout(robot, policy, speeds, args.video), indent=2))
 
 
 if __name__ == "__main__":

@@ -169,7 +169,9 @@ class ReferenceEpisode:
     )
     baseline = self.control_baseline(state)
     return (
-      torch.cat((wm_goal, baseline, state / self.state_scale), -1),
+      torch.cat(
+        (wm_goal, baseline, state[:, : self.state_scale.numel()] / self.state_scale), -1
+      ),
       torch.cat((actor_goal, baseline), -1),
     )
 

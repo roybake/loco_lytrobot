@@ -92,13 +92,22 @@ class TendonSensors(nn.Module):
       ("tendons", model.actuator_trnid[:, 0].copy()),
     ):
       self.register_buffer(name, torch.as_tensor(value, dtype=torch.long))
+    from .episode import standing_configuration
+
+    rest = mujoco.MjData(model)
+    rest.qpos[:] = standing_configuration(model)
+    mujoco.mj_forward(model, rest)
+    half = (high - low) / 2
+    kp = model.actuator_gainprm[:, 0]
     for name, value in (
       ("mid", (low + high) / 2),
-      ("half_range", (high - low) / 2),
+      ("half_range", half),
       (
-        "residual_scale",
-        -model.actuator_forcerange[:, 0] / model.actuator_gainprm[:, 0],
+        "rest_length",
+        (rest.ten_length[model.actuator_trnid[:, 0]] - (low + high) / 2) / half,
       ),
+      ("pull_range", -model.actuator_forcerange[:, 0] / (kp * half)),
+      ("damping_offset", -model.actuator_biasprm[:, 2] / (kp * half)),
       ("imu_scale", np.tile((9.81, 9.81, 9.81, 10, 10, 10), len(IMUS))),
     ):
       self.register_buffer(name, torch.as_tensor(value.copy(), dtype=torch.float32))
@@ -110,7 +119,7 @@ class TendonSensors(nn.Module):
     return self.mid + self.half_range * normalized
 
   def applied(self, action, previous, tendon_scale=1.0):
-    # The actor has already combined the reference and its learned residual.
+    # Bound the requested tendon lengths and the rate at which they can change.
     requested = (action.clamp(-1, 1) * tendon_scale).clamp(-1, 1)
     delta = self.cfg.length_rate * self.cfg.dt / self.half_range
     return (

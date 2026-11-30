@@ -9,7 +9,7 @@ from supermimic.learners.policy_learner import ActorCriticPolicyLearner
 from supermimic.learners.wm_learner import WorldModelLearner
 from supermimic.runners.supermimic_runner import build_actor
 from supermimic.tasks.lyt.config import RobotConfig, TrainingConfig
-from supermimic.tasks.lyt.evaluation import Evaluation, SinglePolicy
+from supermimic.tasks.lyt.evaluation import SinglePolicy, evaluate_commands
 from supermimic.tasks.lyt.policy import WalkingPolicy
 from supermimic.tasks.lyt.runner import LytRunner, export_policy, read_checkpoint
 
@@ -61,33 +61,28 @@ def test_official_learners_capture_checkpoint_resume_and_onnx(tmp_path):
       1, robot.history, 1
     )
     goals = torch.tensor([[0.7, 0, 0.2], [0.4, 0, -0.3]], device="cuda:0")
-    motion = runner.motion_cmd
-    _, motion_goals = motion.episode.goal(
-      motion.state, runner.env.get_observations()["full_state"][:, :7]
-    )
-    motion_goals = motion_goals[:2]
     output_layer = [layer for layer in actor.mlp if isinstance(layer, torch.nn.Linear)][
       -1
     ]
     bias = output_layer.bias.detach().clone()
     with torch.no_grad():
       output_layer.bias.fill_(3.0)
-    bounded = SinglePolicy(actor)(inputs, motion_goals, goals)
+    bounded = SinglePolicy(actor)(inputs, goals)
     assert (bounded.abs() <= 1).all()
     gradient = torch.autograd.grad(bounded.sum(), output_layer.bias)[0]
-    assert gradient.isfinite().all() and (gradient > 0).any()
+    assert gradient.isfinite().all() and (gradient < 0).any()
     saturated = (bounded.abs() == 1).all(0)
     assert not gradient[saturated].count_nonzero()
     with torch.no_grad():
       output_layer.bias.copy_(bias)
     with torch.no_grad():
-      expected = SinglePolicy(actor)(inputs, motion_goals, goals)
+      expected = SinglePolicy(actor)(inputs, goals)
     runner.save("latest")
     checkpoint = read_checkpoint(tmp_path / "latest.pt")
     restored = LytRunner(robot, training, tmp_path / "resume", "cuda:0")
     restored.restore(checkpoint)
     with torch.no_grad():
-      actual = SinglePolicy(restored.policy_learner.actor)(inputs, motion_goals, goals)
+      actual = SinglePolicy(restored.policy_learner.actor)(inputs, goals)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     restored.cfg.policy.horizon = 4
     restored.cfg.wm.horizon = 5
@@ -110,8 +105,7 @@ def test_official_learners_capture_checkpoint_resume_and_onnx(tmp_path):
       None,
       {
         "sensor_history": inputs.cpu().numpy(),
-        "motion_goal": motion_goals.cpu().numpy(),
-        "velocity_goal": goals.cpu().numpy(),
+        "command": goals.cpu().numpy(),
       },
     )[0]
     np.testing.assert_allclose(exported, expected.cpu().numpy(), rtol=1e-4, atol=1e-5)
@@ -130,21 +124,11 @@ def test_official_learners_capture_checkpoint_resume_and_onnx(tmp_path):
       yaw_acceleration=50.0,
       episode_steps=50,
     )
-    evaluator = Evaluation(
-      evaluation_robot,
-      stationary,
-      runner.motions,
-      "cuda:0",
-      episodes=1,
-    )
-    try:
-      metrics, _ = evaluator.run()
-      for case in range(8):
-        assert f"velocity_case_{case}/target_vx_mps" in metrics
-        assert metrics[f"velocity_case_{case}/steady_seconds"] > 0
-        assert metrics[f"velocity_case_{case}/steady_velocity_error_mps"] is not None
-    finally:
-      evaluator.close()
+    metrics = evaluate_commands(evaluation_robot, stationary.cpu().act)
+    assert 0 <= metrics["command_success"] <= 1
+    assert 0 <= metrics["worst_command_score"] <= metrics["mean_command_score"] <= 1
+    assert metrics["fast/seconds"] <= evaluation_robot.episode_steps * robot.dt
+    assert "left45/yaw_error_deg" in metrics and "right90/yaw_error_deg" in metrics
   finally:
     runner.env.close()
     if restored is not None:
