@@ -651,7 +651,7 @@ class SuperMimicRunner:
           sample_start(
             self.replay_buffer,
             self.cfg.history_length,
-            self.policy_learner.start_batch_size,
+            self.cfg.policy.batch_size,
           )
           for _ in range(self.cfg.policy.num_batches)
         )

@@ -6,7 +6,6 @@ from mjlab.managers.event_manager import requires_model_fields
 
 from supermimic.sim_context import SimContextSpec
 
-
 MODEL_FIELDS = (
   "body_mass",
   "body_inertia",
@@ -30,6 +29,18 @@ class LytRandomization:
     self.baseline = {name: env.sim.get_default_field(name) for name in MODEL_FIELDS}
     self.root = model.body("robot/pelvis").id
     self.floor = model.geom("robot/floor").id
+    self.ground = None
+    if env.cfg.commands["motion"].robot.terrain is not None:
+      self.ground = torch.tensor(
+        [
+          i
+          for i in range(model.ngeom)
+          if model.geom_bodyid[i] == 0
+          and (model.geom_contype[i] or model.geom_conaffinity[i])
+        ],
+        device=env.device,
+        dtype=torch.long,
+      )
     self.push_bodies = torch.tensor(
       [i for i in range(1, model.nbody) if model.body_mass[i] > 0],
       device=env.device,
@@ -117,7 +128,12 @@ class LytRandomization:
     model.geom_friction[env_ids] = (
       self.baseline["geom_friction"] * self.friction[env_ids, :, None]
     )
-    model.geom_friction[env_ids, self.floor, 0] = self.ground_friction[env_ids, 0]
+    if self.ground is None:
+      model.geom_friction[env_ids, self.floor, 0] = self.ground_friction[env_ids, 0]
+    else:
+      model.geom_friction[env_ids[:, None], self.ground[None], 0] = (
+        self.ground_friction[env_ids]
+      )
     for name in ("actuator_gainprm", "actuator_biasprm"):
       getattr(model, name)[env_ids] = (
         self.baseline[name] * self.strength[env_ids, :, None]

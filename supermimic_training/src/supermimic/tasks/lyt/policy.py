@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from supermimic.models import _CudaGraphNormalization, build_mlp
 
@@ -42,7 +43,12 @@ class WalkingPolicy(nn.Module):
 
   def act(self, sensor_history, command):
     history = self.obs_normalizer(sensor_history).flatten(1)
-    logits = self.mlp(torch.cat((history, command), -1))
+    inputs = torch.cat((history, command), -1)
+    logits = (
+      checkpoint(self.mlp, inputs, use_reentrant=False)
+      if torch.is_grad_enabled()
+      else self.mlp(inputs)
+    )
     n = self.action_dim
     length = sensor_history[:, -1, -3 * n : -2 * n]
     velocity = sensor_history[:, -1, -2 * n : -n]

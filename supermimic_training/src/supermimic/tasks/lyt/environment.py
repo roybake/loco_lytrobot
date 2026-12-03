@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from functools import partial
 from math import gcd
 
 import torch
@@ -169,9 +170,26 @@ def unhealthy_state(pose, qpos, qvel):
 
 
 def unhealthy(env):
-  pose = env.scene["robot"].data.root_link_pose_w
+  pose = env.scene["robot"].data.root_link_pose_w.clone()
   pose[:, :3] -= env.scene.env_origins
+  command = env.command_manager.get_term("motion")
+  if command.cfg.robot.terrain is not None:
+    pose[:, 2] -= command.episode.terrain.height(pose[:, :2])
   return unhealthy_state(pose, env.sim.data.qpos, env.sim.data.qvel)
+
+
+def terrain_outside(env):
+  command = env.command_manager.get_term("motion")
+  position = (
+    env.scene["robot"].data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2]
+  )
+  return command.episode.terrain.outside(position)
+
+
+def terrain_route_complete(env):
+  command = env.command_manager.get_term("motion")
+  xy = env.scene["robot"].data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2]
+  return command.episode.route_complete(command.state, xy)
 
 
 def forward_progress_failed(env):
@@ -215,14 +233,23 @@ class LytMotionCommand(MotionCommand):
     episode = MotionEpisode if cfg.tracking else WalkingEpisode
     if cfg.sequence:
       episode = MotionSequence
+    if cfg.robot.terrain is not None:
+      from supermimic.tasks.lyt.terrain_episode import TerrainEpisode
+
+      episode = TerrainEpisode
     self.episode = episode(cfg.robot, self.motion)
     self.reward = WalkingReward(
-      cfg.robot, env, self.motion.fk.joint_names, tracking=cfg.tracking
+      cfg.robot,
+      env,
+      self.motion.fk.joint_names,
+      tracking=cfg.tracking,
+      terrain=self.episode.terrain if cfg.robot.terrain is not None else None,
     )
     self.reward_state = torch.zeros(
       (env.num_envs, self.reward.state_dim), device=self.device
     )
     self.quality = torch.zeros((env.num_envs, 4), device=self.device)
+    self.previous_contact = None
     self.walk_speeds = None
     self.state = self.episode.sample(env.num_envs)
     self._refresh_reference()
@@ -289,6 +316,16 @@ class LytMotionCommand(MotionCommand):
     self.state[ids] = torch.where(
       advance[:, None], self.episode.advance(self.state[ids]), self.state[ids]
     )
+    if self.cfg.robot.terrain is not None:
+      data = self.robot.data
+      aux = torch.cat(
+        (data.root_link_pos_w - self._env.scene.env_origins, data.root_link_quat_w), -1
+      )
+      self.state[ids] = torch.where(
+        advance[:, None],
+        self.episode.synchronize(self.state[ids], aux[ids]),
+        self.state[ids],
+      )
     if not self.cfg.external_control:
       self._refresh_reference()
       self.update_relative_body_poses()
@@ -320,7 +357,22 @@ class LytTerminationManager(TerminationManager):
     dones = super().compute()
     env = self._env
     motion = env.command_manager.get_term("motion")
-    if not motion.cfg.tracking:
+    if motion.cfg.robot.terrain is not None:
+      xy = env.scene["robot"].data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2]
+      goals = motion.episode.goals_reached(motion.state, xy)
+      valid = ~(
+        self._term_dones["health"]
+        | self._term_dones["terrain_boundary"]
+        | self._term_dones["forward_progress"]
+      )
+      # Only valid arrivals on the terminal step count toward route success.
+      goals = torch.where(valid, goals, motion.state[:, motion.episode.target_index])
+      env.extras["policy_metrics"] = {
+        "routes": dones.sum(),
+        "all_goals": (dones & (goals == motion.episode.terrain.goal_count)).sum(),
+        "goals_reached": torch.where(dones, goals, 0).sum(),
+      }
+    elif not motion.cfg.tracking:
       # Collect terminal-state statistics before automatic episode resets.
       state = motion.state
       heading = state[:, HEADING] + state[:, TURN] * env.step_dt
@@ -367,6 +419,10 @@ class LytEnv(ManagerBasedRlEnv):
 
   def step(self, action):
     motion = self.command_manager.get_term("motion")
+    if motion.cfg.tracking:
+      motion.previous_contact = (
+        motion.reward.geom_contacts(self).reshape(-1, 2, 2).amax(-1)
+      )
     if not motion.cfg.external_control:
       return super().step(action)
 
@@ -440,7 +496,11 @@ def environment_config(
   cfg.scene.sensors = ()
   cfg.scene.entities = {
     "robot": EntityCfg(
-      spec_fn=robot_spec,
+      spec_fn=(
+        robot_spec
+        if robot_cfg.terrain is None
+        else partial(robot_spec, terrain=robot_cfg.terrain)
+      ),
       articulation=EntityArticulationInfoCfg(
         actuators=(
           XmlActuatorCfg(
@@ -502,7 +562,7 @@ def environment_config(
       robot=robot_cfg,
       external_control=external_control,
       tracking=tracking,
-      sequence=tracking and not play,
+      sequence=tracking and not play and robot_cfg.terrain is None,
     )
   }
   cfg.events = {
@@ -519,12 +579,16 @@ def environment_config(
     "health": TerminationTermCfg(func=unhealthy),
     "forward_progress": TerminationTermCfg(func=forward_progress_failed),
   }
-  if tracking and play:
+  if tracking and play and robot_cfg.terrain is None:
     cfg.terminations["motion_end"] = TerminationTermCfg(
       func=motion_finished, time_out=True
     )
   cfg.decimation = solver_options(robot_cfg, cfg.sim.mujoco)
   cfg.sim.nconmax, cfg.sim.njmax = 32, 128
-  cfg.episode_length_s = robot_cfg.dt * robot_cfg.episode_steps
+  if robot_cfg.terrain is not None:
+    cfg.terminations["route_complete"] = TerminationTermCfg(func=terrain_route_complete)
+    cfg.terminations["terrain_boundary"] = TerminationTermCfg(func=terrain_outside)
+    cfg.sim.nconmax, cfg.sim.njmax = 128, 512
+  cfg.episode_length_s = robot_cfg.dt * robot_cfg.max_episode_steps
   cfg.viewer.entity_name, cfg.viewer.body_name = "robot", "pelvis"
   return cfg

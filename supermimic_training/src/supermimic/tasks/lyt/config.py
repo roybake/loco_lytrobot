@@ -4,6 +4,34 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
+REFERENCE_DATA = ROOT / "robot/reference_data"
+WALKING_CYCLE = REFERENCE_DATA / "prepared/walking_cycle.npz"
+FAST_WALK_REFERENCE = REFERENCE_DATA / "prepared/walk_1p0_straight.npz"
+STRIDE_SPEEDS = tuple(round(0.6 + 0.1 * i, 1) for i in range(9))
+STRIDE_DIRECTORY = REFERENCE_DATA / "stride_scaled"
+
+
+def stride_reference(speed):
+  tenths = round(speed * 10)
+  return STRIDE_DIRECTORY / f"walk_stride_{tenths // 10}p{tenths % 10}.npz"
+
+
+def step_length(speed):
+  """Preferred distance between successive footfalls at a walking speed (float or tensor).
+
+  Capped at 0.67 m: longer steps need the pelvis lowered far enough that the stance
+  knee stays visibly bent."""
+  low, high = STRIDE_SPEEDS[0], STRIDE_SPEEDS[-1]
+  speed = (
+    speed.clamp(low, high) if hasattr(speed, "clamp") else min(max(speed, low), high)
+  )
+  return (
+    (0.45 + 0.29 * (speed - low)).clip(max=0.67)
+    if hasattr(speed, "clip")
+    else min(0.45 + 0.29 * (speed - low), 0.67)
+  )
+
+
 UPSTREAM_COMMIT = "5fb92297ab4fe3d86629d9f0c635334791bb0d5f"
 TASK_ID = "SuperMimic-LYT"
 
@@ -76,6 +104,10 @@ class RewardConfig:
   forward_progress_termination_penalty: float = 2.0
   stance_foot_reward_coef: float = 1.0
   stance_foot_vel_sigma: float = 0.15
+  short_step_penalty_coef: float = 1.0
+  min_landing_fraction: float = 0.7  # of step_length(commanded speed)
+  # Legacy and unused; keeps older checkpoints loadable.
+  min_landing_separation: float = 0.40
   gait_alignment_penalty_coef: float = 0.4
   foot_lateral_tracking_sigma: float = 0.04
   foot_heading_tracking_sigma: float = 0.15
@@ -108,6 +140,23 @@ class RewardConfig:
 
 
 @dataclass(frozen=True)
+class TerrainConfig:
+  scene_path: str = "robot/terrains/scene_terrain.xml"
+  spawn_inset: float = 0.6
+  goal_radius: float = 0.5
+  route_seconds: float = 240.0
+
+  def __post_init__(self):
+    if not all(
+      math.isfinite(x) and x > 0
+      for x in (self.spawn_inset, self.goal_radius, self.route_seconds)
+    ):
+      raise ValueError(
+        "Terrain spawn inset, goal radius and route duration must be positive"
+      )
+
+
+@dataclass(frozen=True)
 class RobotConfig:
   reference_path: str = "robot/reference_data/Bwalk"
   timestep: float = 0.002
@@ -131,8 +180,11 @@ class RobotConfig:
   length_rate: float = 1.0
   randomization: RandomizationConfig = field(default_factory=RandomizationConfig)
   reward: RewardConfig = field(default_factory=RewardConfig)
+  terrain: TerrainConfig | None = None
 
   def __post_init__(self):
+    if isinstance(self.terrain, dict):
+      object.__setattr__(self, "terrain", TerrainConfig(**self.terrain))
     if isinstance(self.randomization, dict):
       object.__setattr__(
         self, "randomization", RandomizationConfig(**self.randomization)
@@ -150,8 +202,10 @@ class RobotConfig:
       raise ValueError("Filter coefficients must be in (0, 1]")
     if not math.isfinite(self.tendon_estimation_mae) or self.tendon_estimation_mae < 0:
       raise ValueError("Tendon estimation MAE must be finite and nonnegative")
-    if not 0 < self.walking_speed[0] <= self.walking_speed[1] or self.yaw_rate <= 0:
-      raise ValueError("Invalid keyboard command limits")
+    if tuple(self.walking_speed) != type(self).walking_speed:
+      raise ValueError("Walking speeds must span [0.6, 1.4] m/s")
+    if self.yaw_rate <= 0:
+      raise ValueError("Yaw rate must be positive")
     if (
       not 0 < self.command_hold_seconds[0] <= self.command_hold_seconds[1]
       or min(
@@ -169,6 +223,18 @@ class RobotConfig:
       )
 
   @property
+  def max_episode_steps(self):
+    return (
+      math.ceil(self.terrain.route_seconds / self.dt)
+      if self.terrain
+      else self.episode_steps
+    )
+
+  @classmethod
+  def from_saved(cls, settings):
+    return cls(**(settings | {"walking_speed": cls.walking_speed}))
+
+  @property
   def dt(self):
     return self.timestep * self.substeps
 
@@ -177,20 +243,20 @@ class RobotConfig:
 class TrainingConfig:
   seed: int = 1
   num_envs: int = 2048
-  total_steps: int = 300_000_000
+  total_steps: int = 1_000_000_000
   model_layers: tuple = (2048, 2048, 2048)
   actor_layers: tuple = (2048, 1024, 512, 256)
   critic_layers: tuple = (256, 128)
   model_batch_size: int = 2048
   model_batches: int = 10
-  policy_batch_size: int = 256
+  wm_horizon_seconds: float = 0.14
+  policy_horizon_seconds: float = 0.64
+  policy_batch_size: int = 1024
   replay_steps: int = 1000
   replay_ratio: float = 16.0
   lr: float = 2e-4
   log_interval: int = 100
   checkpoint_interval: int = 4000
-  model_warmup_updates: int = 200
-  model_warmup_action_noise_std: float = 0.02
   wandb_project: str = "lytrobot"
 
 
@@ -201,17 +267,11 @@ def load_config(path):
     **data.get("robot", {}),
     randomization=RandomizationConfig(**data.get("randomization", {})),
     reward=RewardConfig(**data.get("reward", {})),
+    terrain=TerrainConfig(**data["terrain"]) if "terrain" in data else None,
   )
   training = TrainingConfig(**data.get("training", {}))
-  if min(training.num_envs, training.policy_batch_size) < 1:
-    raise ValueError("Environment and policy batch sizes must be positive")
-  if training.model_warmup_updates < 0:
-    raise ValueError("World model warmup updates must be nonnegative")
-  if (
-    not math.isfinite(training.model_warmup_action_noise_std)
-    or training.model_warmup_action_noise_std < 0
-  ):
-    raise ValueError("World model warmup action noise must be finite and nonnegative")
+  if training.num_envs < 1:
+    raise ValueError("Environment count must be positive")
   return robot, training
 
 
@@ -240,14 +300,12 @@ def runner_config(robot, training):
       lr=training.lr,
       batch_size=training.model_batch_size,
       num_batches=training.model_batches,
-      horizon=round(0.14 / robot.dt) + 1,
+      horizon=round(training.wm_horizon_seconds / robot.dt) + 1,
     ),
     policy=ActorCriticPolicyLearnerCfg(
       lr=training.lr,
-      critic_lr=training.lr,
-      start_candidates=8,
       batch_size=training.policy_batch_size,
-      horizon=round(1.28 / robot.dt),
+      horizon=round(training.policy_horizon_seconds / robot.dt),
       gamma=0.99 ** (robot.dt / 0.02),
       lam=0.95 ** (robot.dt / 0.02),
     ),

@@ -10,10 +10,15 @@ def material_velocity(spatial, offset):
 
 
 class ContactSlip:
-  def __init__(self, env, geoms):
+  def __init__(self, env, geoms, terrain=False):
     model, data = env.sim.mj_model, env.sim.wp_data
     self.num_envs, self.device = env.num_envs, env.device
     self.floor = model.geom("robot/floor").id
+    self.ground = None
+    if terrain:
+      self.ground = torch.as_tensor(
+        model.geom_bodyid == 0, device=env.device, dtype=torch.bool
+      )
     self.geoms = tuple(
       (int(g), int(model.geom_bodyid[g]), int(model.body_rootid[model.geom_bodyid[g]]))
       for g in geoms
@@ -37,11 +42,14 @@ class ContactSlip:
       & (self.world >= 0)
       & (self.world < self.num_envs)
     )
+    if self.ground is None:
+      floor0, floor1 = (self.geom == self.floor).unbind(-1)
+    else:
+      floor0, floor1 = self.ground[self.geom.clamp(0, len(self.ground) - 1)].unbind(-1)
     speeds = []
     for geom, body, root in self.geoms:
       matched = valid & (
-        ((self.geom[:, 0] == self.floor) & (self.geom[:, 1] == geom))
-        | ((self.geom[:, 1] == self.floor) & (self.geom[:, 0] == geom))
+        (floor0 & (self.geom[:, 1] == geom)) | (floor1 & (self.geom[:, 0] == geom))
       )
       velocity = material_velocity(
         self.spatial[world, body], self.position - self.subtree_com[world, root]

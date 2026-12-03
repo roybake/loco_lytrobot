@@ -1,18 +1,22 @@
 import torch
-from mjlab.utils.lab_api.math import quat_apply_inverse, quat_inv, quat_mul
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul
 from torch import nn
 
+from .config import step_length
 from .contact import CONTACT_SPEED_SCALE, ContactSlip, support_score
 from .robot import FEET, TRACKED
 
 TORQUE_SCALE = 100.0
+FOOT_POSITION_SIGMA = 0.075
+FOOT_WIDE_SIGMA = 0.25
 
 
 class WalkingReward(nn.Module):
-  def __init__(self, cfg, env, joint_names, tracking=False):
+  def __init__(self, cfg, env, joint_names, tracking=False, terrain=None):
     super().__init__()
     self.cfg, self.robot_cfg, self.dt = cfg.reward, cfg, cfg.dt
     self.tracking = tracking
+    self.terrain = terrain
     self.num_joints = len(joint_names)
     self.measurement_dim = self.num_joints + 10
     self.state_dim = self.num_joints + 24
@@ -33,7 +37,7 @@ class WalkingReward(nn.Module):
     foot_names = [name for foot in FEET for name in foot]
     foot_bodies = [model.body(f"robot/{name}").id for name in foot_names]
     points = model.body_geomadr[foot_bodies]
-    self.contact_slip = ContactSlip(env, points)
+    self.contact_slip = ContactSlip(env, points, terrain=terrain is not None)
     contact_addresses, force_addresses = [], []
     for name in foot_names:
       for addresses, kind in (
@@ -101,13 +105,16 @@ class WalkingReward(nn.Module):
     local = quat_apply_inverse(rotation, world - aux[..., None, :3])
     return local
 
-  def measure(self, env):
-    robot = env.scene["robot"]
-    torque = env.sim.data.qfrc_actuator[:, robot.indexing.joint_v_adr] / TORQUE_SCALE
+  def geom_contacts(self, env):
     values = env.sim.data.sensordata[:, self.contact_addresses].reshape(
       env.num_envs, 4, -1, 2
     )
-    contacts = ((values[..., 0] > 0) & (values[..., 1] <= 0)).any(-1).float()
+    return ((values[..., 0] > 0) & (values[..., 1] <= 0)).any(-1).float()
+
+  def measure(self, env):
+    robot = env.scene["robot"]
+    torque = env.sim.data.qfrc_actuator[:, robot.indexing.joint_v_adr] / TORQUE_SCALE
+    contacts = self.geom_contacts(env)
     forces = (
       env.sim.data.sensordata[:, self.force_addresses]
       .reshape(env.num_envs, 2, 2, 3)
@@ -153,6 +160,7 @@ class WalkingReward(nn.Module):
     last_action,
     targets,
     stalled,
+    previous_contact=None,
   ):
     cfg = self.cfg
     (
@@ -249,7 +257,11 @@ class WalkingReward(nn.Module):
     pose = 0.7 * torch.exp(-pose_error / 0.28**2) + 0.3 * torch.exp(
       -pose_error / 0.1**2
     )
-    foot = torch.exp(-(local - ref_feet).square().mean((-1, -2)) / 0.075**2)
+    foot_error = (local - ref_feet).square().mean((-1, -2))
+    # The wide term keeps a gradient toward the recorded stride while steps are short.
+    foot = 0.5 * torch.exp(-foot_error / FOOT_POSITION_SIGMA**2) + 0.5 * torch.exp(
+      -foot_error / FOOT_WIDE_SIGMA**2
+    )
     geom_contact = (
       measurements[..., self.num_joints : self.num_joints + 4]
       .clamp(0, 1)
@@ -337,8 +349,38 @@ class WalkingReward(nn.Module):
       + 1.5 * torch.exp(-yaw_error.square() / 0.35**2) * stability
       - cfg.forward_progress_termination_penalty * stalled
     )
+    if self.tracking:
+      # Score the leading foot at its own touchdown, independent of the clip clock.
+      # Heel/toe rollover on a planted foot is not a new step.
+      touchdown = (contact - previous_contact.detach()).clamp_min(0)
+      foot_delta = quat_apply(aux[..., 3:7], local[:, 0] - local[:, 2])
+      span = (foot_delta[:, :2] * direction).sum(-1)
+      lead = torch.stack((span, -span), -1)
+      # A landing is short relative to the step length the commanded speed calls for.
+      required = (cfg.min_landing_fraction * step_length(target_speed))[:, None]
+      shortfall = (1 - lead / required).clamp(0, 2)
+      # dt integrates the reward rate. Each short landing incurs one event cost.
+      short_steps = (touchdown * shortfall.square()).sum(-1)
+      reward = (
+        reward - targets[13] * cfg.short_step_penalty_coef * short_steps / self.dt
+      )
     upright = 1 - 2 * aux[..., 4:6].square().sum(-1)
-    fallen = (aux[..., 2] < 0.45) | (aux[..., 2] > 1.55) | (upright < 0.45)
+    root_height = aux[..., 2]
+    if self.terrain is not None:
+      root_height = root_height - self.terrain.height(aux[..., :2])
+    fallen = (root_height < 0.45) | (root_height > 1.55) | (upright < 0.45)
+    if self.terrain is not None:
+      target, distance_before, arrival_bonus = targets[14:17]
+      distance = (target - aux[..., :2]).norm(dim=-1)
+      approach = (distance_before - distance) / self.dt
+      reward = reward + approach.clamp(-1, 1)
+      # Rewards are integrated over dt. Pay each arrival once, including the terminal step.
+      arrived = (
+        (distance <= self.terrain.goal_radius)
+        & ~fallen
+        & ~self.terrain.outside(aux[..., :2])
+      )
+      reward = reward + arrived * (1 - stalled) * arrival_bonus / self.dt
     valid = (
       torch.isfinite(aux).all(-1)
       & torch.isfinite(joint_pos).all(-1)
@@ -393,6 +435,7 @@ def walking_reward(env):
     env.action_manager.prev_action,
     motion.episode.reward_targets(motion.state),
     motion.episode.stalled(motion.state),
+    motion.previous_contact,
   )
   if not motion.cfg.tracking:
     active = motion.episode.command(motion.state)[:, 0] > 0

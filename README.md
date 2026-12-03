@@ -28,25 +28,32 @@ JAX_PLATFORMS=cpu .venv/bin/python scripts/evaluate.py runs/amp --num-robots 4 -
 
 ### 训练
 
-```bash
+```bash 平地
 cd /home/yeah/code/loco-mujoco/supermimic_training
 TORCHINDUCTOR_COMPILE_THREADS=4 uv run --locked python train.py
 
 ```
+```bash 复杂地形
+cd /home/yeah/code/loco-mujoco/supermimic_training
+TORCHINDUCTOR_COMPILE_THREADS=4 uv run --locked python train_terrain.py
 
+```
 ### 测试
 
-把 `<运行目录>` 换成训练终端打印的 `runs/` 下的实际目录名。
-
-```bash
+```bash 平地
 cd /home/yeah/code/loco-mujoco/supermimic_training
 # 自动评估并保存视频
 uv run --locked python evaluate.py "supermimic_training/runs/1124-14:08/best.pt" --video "supermimic_training/runs/1124-14:08/best.pt"
 uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
-  "supermimic_training/runs/1127-21:07/best.onnx" --keyboard
+  "supermimic_training/runs/1202-17:38/best.onnx" --keyboard
 
 ```
 
+```bash 复杂地形
+cd /home/yeah/code/loco-mujoco/supermimic_training
+uv run --locked python evaluate.py terrain_runs/训练目录/latest.pt --keyboard
+
+```
 ## 转身、变速与停车站立：0–1.4 m/s
 
 ### 训练

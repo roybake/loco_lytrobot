@@ -21,6 +21,7 @@ from supermimic.tasks.lyt.evaluation import (
   OnnxPolicy,
   advance_history,
   keyboard,
+  terrain_trial,
 )
 from supermimic.tasks.lyt.runner import build_evaluation_policy, read_checkpoint
 
@@ -30,6 +31,7 @@ def rollout(robot, policy, speeds, video):
   sim = CommandSimulation(robot)
   results = []
   with ExitStack() as stack:
+    render = None
     if video is not None:
       import imageio.v2 as imageio
       import mujoco
@@ -42,7 +44,17 @@ def rollout(robot, policy, speeds, video):
       )
       camera = mujoco.MjvCamera()
       camera.distance, camera.azimuth, camera.elevation = 2.5, 135, -15
+
+      def render(step):
+        if step % stride == 0:
+          camera.lookat[:] = sim.data.xpos[sim.root_id]
+          renderer.update_scene(sim.data, camera=camera)
+          writer.append_data(renderer.render())
+
     for speed in speeds:
+      if sim.terrain is not None:
+        results.append(terrain_trial(sim, policy, speed, render))
+        continue
       obs = sim.reset()
       history = obs["actor"][:, None].repeat(1, robot.history, 1)
       drive = DriveCommand(float(speed))
@@ -50,10 +62,8 @@ def rollout(robot, policy, speeds, video):
       for step in range(1, robot.episode_steps + 1):
         command = drive.update(True, 0, obs["full_state"][:, 3:7])
         obs, done = sim.step(policy(history, command))
-        if video is not None and (step - 1) % stride == 0:
-          camera.lookat[:] = sim.data.xpos[sim.root_id]
-          renderer.update_scene(sim.data, camera=camera)
-          writer.append_data(renderer.render())
+        if render is not None:
+          render(step - 1)
         if done.item():
           break
         history = advance_history(history, obs["actor"], done)
@@ -87,9 +97,15 @@ def main():
   path = args.checkpoint.expanduser()
   if path.suffix == ".onnx":
     policy = OnnxPolicy(path)
-    robot = RobotConfig(
-      **json.loads((path.parent / "config.json").read_text())["robot"]
-    )
+    robot_config = json.loads((path.parent / "config.json").read_text())["robot"]
+    reward = robot_config.get("reward", {})
+    for key in (
+      "step_length_tracking_coef",
+      "step_length_symmetry_coef",
+      "step_length_scale_m",
+    ):
+      reward.pop(key, None)
+    robot = RobotConfig.from_saved(robot_config)
   else:
     robot, actor = build_evaluation_policy(read_checkpoint(path), "cpu")
     policy = actor.act

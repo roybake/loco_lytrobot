@@ -1,7 +1,9 @@
 import copy
 import json
 import math
+import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from dataclasses import asdict, fields
 from datetime import datetime
@@ -13,7 +15,6 @@ import wandb
 from mjlab.rl import RslRlVecEnvWrapper
 
 from supermimic.envs.world_model_env import sample_start
-from supermimic.learners.learner_utils import _optimize_step
 from supermimic.replay_buffer import FieldSpec
 from supermimic.runners.supermimic_runner import SuperMimicRunner
 from supermimic.tasks.lyt.config import (
@@ -27,7 +28,8 @@ from supermimic.tasks.lyt.environment import LytEnv, environment_config
 from supermimic.tasks.lyt.evaluation import (
   SinglePolicy,
   evaluate_commands,
-  evaluation_score,
+  gait_metrics,
+  gait_ok,
 )
 from supermimic.tasks.lyt.policy import FORMAT, WalkingPolicy
 from supermimic.tasks.lyt.progress import duration, format_metrics
@@ -108,18 +110,24 @@ class LytRunner(SuperMimicRunner):
       cfg.scene.num_envs, cfg.seed = training.num_envs, training.seed
       env = RslRlVecEnvWrapper(LytEnv(cfg, device))
       super().__init__(env, runner_config(robot, training), TASK_ID, device=device)
-    print(
-      f"[指令行走训练] {robot.reference_path} | {len(self.motions)} 个动作片段 | "
-      f"片尾切换指令，每回合最长 {robot.episode_steps * robot.dt:g} 秒",
-      flush=True,
+    task = (
+      f"[地形训练] {robot.terrain.scene_path} | 场内随机起点，依次前往六个目标"
+      if robot.terrain is not None
+      else f"[指令行走训练] {robot.reference_path} | {len(self.motions)} 个动作片段 | 片尾切换指令"
     )
-    self.iteration = self.updates = self.model_updates = 0
+    print(f"{task}，每回合最长 {robot.max_episode_steps * robot.dt:g} 秒", flush=True)
+    self.iteration = self.updates = 0
     self.credit = 0.0
-    self.best_policy_score = None
-    self.nominal_ready_step = None
+    self.best_score = None
+    self.gait_qualified = False
+    self.gait_job = None
+    self.gait_pool = ThreadPoolExecutor(max_workers=1)
     self.policy_totals = {
       name: torch.zeros((), device=self.device)
       for name in (
+        "routes",
+        "all_goals",
+        "goals_reached",
         "completed",
         "survived",
         "speed_error",
@@ -159,17 +167,6 @@ class LytRunner(SuperMimicRunner):
     )
 
   def _step_and_store(self, actions, curr_states, actor_td, extra_fields):
-    if self.model_updates < self.training.model_warmup_updates:
-      # Supervise only during dynamics warmup; progressively hand collection to the actor.
-      target = self.motion_cmd.episode.control_baseline(self.motion_cmd.state).clamp(
-        -1, 1
-      )
-      actor_td.set("warmup_target", target)
-      guide = 1 - self.model_updates / self.training.model_warmup_updates
-      actions = (
-        actions.lerp(target, guide)
-        + torch.randn_like(actions) * self.training.model_warmup_action_noise_std
-      ).clamp(-1, 1)
     result = super()._step_and_store(
       actions,
       curr_states,
@@ -185,19 +182,6 @@ class LytRunner(SuperMimicRunner):
         self.policy_totals[name].add_(value)
     return result
 
-  def _update_actor_normalization(self, actor_inputs):
-    super()._update_actor_normalization(actor_inputs)
-    learner = self.policy_learner
-    for batch in actor_inputs:
-      if "warmup_target" not in batch.keys():
-        continue
-      # Clone outside inference_mode: these inputs participate in backpropagation.
-      history, command = batch["history"].clone(), batch["goal_command"].clone()
-      action = learner.actor.act(history, command)
-      error = (action - batch["warmup_target"].clone()) / learner.actor.pull_range
-      loss = torch.nn.functional.smooth_l1_loss(error, torch.zeros_like(error))
-      _optimize_step(learner.actor_optimizers, loss, learner.actor_params, max_norm=1.0)
-
   def policy_metrics(self):
     totals = dict(
       zip(
@@ -209,6 +193,9 @@ class LytRunner(SuperMimicRunner):
     for value in self.policy_totals.values():
       value.zero_()
     metrics = {}
+    if totals["routes"]:
+      metrics["train/route_success_rate"] = totals["all_goals"] / totals["routes"]
+      metrics["train/mean_goals_reached"] = totals["goals_reached"] / totals["routes"]
     if totals["completed"]:
       metrics["train/survival_rate"] = totals["survived"] / totals["completed"]
     if totals["speed_samples"]:
@@ -225,33 +212,73 @@ class LytRunner(SuperMimicRunner):
         metrics[f"train/{metric}"] = totals[name] / totals["gait_samples"]
     return metrics
 
-  def evaluate(self):
-    actor = copy.deepcopy(self.policy_learner.actor).cpu().eval()
+  def evaluate_best(self):
+    checkpoint = read_checkpoint(self.output / "best.pt")
+    robot, actor = build_evaluation_policy(checkpoint, "cpu")
+    iteration = checkpoint["iteration"]
+    print(f"[评估] 加载 best.pt（第 {iteration:,} 轮）", flush=True)
     threads = torch.get_num_threads()
-    print(
-      f"[评估] 第 {self.iteration:,} 轮：从静止站姿测试站立、直行、起步与转弯。",
-      flush=True,
-    )
     try:
       torch.set_num_threads(1)
-      metrics = evaluate_commands(self.robot, actor.act)
+      metrics = evaluate_commands(robot, actor.act)
+      if not all(
+        math.isfinite(value) for value in metrics.values() if value is not None
+      ):
+        raise FloatingPointError(metrics)
     finally:
       torch.set_num_threads(threads)
-    if self.nominal_ready_step is None and all(
-      metrics[f"{case}/success"] for case in ("stand", "slow", "medium", "fast")
+    export_policy(self.output, actor, robot)
+    return {"eval/iteration": iteration, **{f"eval/{k}": v for k, v in metrics.items()}}
+
+  def gait_check(self, path):
+    """Measure step length of a saved checkpoint on the CPU, off the training thread."""
+    robot, actor = build_evaluation_policy(read_checkpoint(path), "cpu")
+    return gait_metrics(robot, actor.act)
+
+  def promote(self, source, name):
+    temporary = self.output / f"{name}.tmp"
+    shutil.copy2(source, temporary)
+    temporary.replace(self.output / f"{name}.pt")
+
+  def poll_gait(self, wait=False):
+    """Promote the candidate to best.pt once its gait check has finished."""
+    job = self.gait_job
+    if job is None or not (wait or job["future"].done()):
+      return {}
+    self.gait_job = None
+    try:
+      gait = job["future"].result()
+    except Exception as error:
+      print(f"[步态检查失败] {error!r} | 按回报直接入选", flush=True)
+      gait = {}
+    score = job["score"]
+    ok = gait_ok(gait)
+    if ok and not self.gait_qualified:
+      # A gait-qualified checkpoint supersedes any best.pt chosen by return alone.
+      self.gait_qualified = True
+      self.best_score = None
+    if not ok:
+      print(
+        f"[步态不合格] 第 {job['iteration']:,} 轮 | 评分 {score}"
+        f" | 落脚过短比例 {gait['gait/max_short_fraction']:.0%}"
+        f" | 最小步幅 {gait['gait/min_stride_m']:.2f} m"
+        f" | 最高步频 {gait['gait/max_steps_per_s']:.1f} 步/s",
+        flush=True,
+      )
+    # Until one qualifies, best.pt tracks the highest return so it always exists.
+    if (ok or not self.gait_qualified) and (
+      self.best_score is None or score > self.best_score
     ):
-      self.nominal_ready_step = self.iteration * self.env.num_envs
-    return {f"eval/{key}": value for key, value in metrics.items()}
+      self.promote(job["path"], "best")
+      self.best_score = score
+      label = "最佳模型" if ok else "最佳模型（步态未达标，暂按回报）"
+      print(f"[{label}] 第 {job['iteration']:,} 轮 | 本轮评分 {score}", flush=True)
+    return gait
 
   def update_randomization(self):
     randomization = self.env.unwrapped.action_manager.get_term("tendons").randomization
-    cfg = self.robot.randomization
-    # Keep nominal physics until the robot can stand and walk the commanded range.
     step = self.iteration * self.env.num_envs
-    start = self.nominal_ready_step
-    randomization.intensity = (
-      0.0 if start is None else cfg.intensity(step - max(0, start - cfg.start_steps))
-    )
+    randomization.intensity = self.robot.randomization.intensity(step)
     self._representation._proprio_noise_bounds[
       : self._representation.measurement_dim
     ].fill_(self.robot.normalized_noise_std * randomization.intensity)
@@ -269,7 +296,7 @@ class LytRunner(SuperMimicRunner):
       self.policy_learner.critic_optimizers,
     ]
 
-  def save(self, name):
+  def save(self, name, episode_return=None, route_score=None):
     checkpoint = {
       "format": FORMAT,
       "upstream": UPSTREAM_COMMIT,
@@ -278,14 +305,12 @@ class LytRunner(SuperMimicRunner):
       "runner_cfg": asdict(self.cfg),
       "iteration": self.iteration,
       "updates": self.updates,
-      "model_updates": self.model_updates,
       "credit": self.credit,
-      "best_walk_speed_score": self.best_policy_score,
-      "nominal_ready_step": self.nominal_ready_step,
+      "episode_return_smoothed": episode_return,
+      "route_score": route_score,
       "actor": self.policy_learner.actor.state_dict(),
       "world_model": self._wm.bundle(),
       "critic": self.policy_learner.critic.state_dict(),
-      "start_sampler": self.policy_learner.start_sampler.state_dict(),
       "optimizers": [
         [op.state_dict() for op in group] for group in self.optimizer_groups()
       ],
@@ -302,7 +327,6 @@ class LytRunner(SuperMimicRunner):
     self.policy_learner.actor.load_state_dict(checkpoint["actor"])
     self._wm.load_bundle(checkpoint["world_model"])
     self.policy_learner.critic.load_state_dict(checkpoint["critic"])
-    self.policy_learner.start_sampler.load_state_dict(checkpoint["start_sampler"])
     for group, states in zip(
       self.optimizer_groups(), checkpoint["optimizers"], strict=True
     ):
@@ -312,11 +336,7 @@ class LytRunner(SuperMimicRunner):
           if torch.is_tensor(parameters["lr"]):
             parameters["lr"] = parameters["lr"].to(self.device)
     self.iteration, self.updates = checkpoint["iteration"], checkpoint["updates"]
-    self.model_updates = checkpoint["model_updates"]
     self.credit = checkpoint["credit"]
-    self.nominal_ready_step = checkpoint["nominal_ready_step"]
-    score = checkpoint.get("best_walk_speed_score")
-    self.best_policy_score = tuple(score) if score is not None else None
     torch.set_rng_state(checkpoint["torch_rng"])
     torch.cuda.set_rng_state(checkpoint["cuda_rng"], self.device)
 
@@ -397,19 +417,17 @@ class LytRunner(SuperMimicRunner):
               for _ in range(cfg.wm.num_batches)
             )
           )
-          self.model_updates += 1
-          if self.model_updates > self.training.model_warmup_updates:
-            losses.update(
-              self.policy_learner.update(
-                sample_start(
-                  self.replay_buffer,
-                  cfg.history_length,
-                  self.policy_learner.start_batch_size,
-                )
-                for _ in range(cfg.policy.num_batches)
+          losses.update(
+            self.policy_learner.update(
+              sample_start(
+                self.replay_buffer,
+                cfg.history_length,
+                cfg.policy.batch_size,
               )
+              for _ in range(cfg.policy.num_batches)
             )
-            self.updates += cfg.policy.num_batches
+          )
+          self.updates += cfg.policy.num_batches
         steps = self.iteration * self.env.num_envs
         final = self.iteration == cfg.max_iterations
         save_due = final or self.iteration % self.training.checkpoint_interval == 0
@@ -435,41 +453,61 @@ class LytRunner(SuperMimicRunner):
             **(self.policy_metrics() if save_due else {}),
           }
           self.logger.ep_extras.clear()
-          if save_due and self.updates:
-            metrics.update(self.evaluate())
           if not all(
             math.isfinite(value) for value in metrics.values() if value is not None
           ):
             raise FloatingPointError(metrics)
+          if save_due:
+            episode_return = metrics.get("train/episode_return_smoothed")
+            route_score = None
+            if "train/route_success_rate" in metrics:
+              route_score = (
+                metrics["train/route_success_rate"],
+                metrics["train/mean_goals_reached"],
+              )
+            score = route_score if self.robot.terrain else episode_return
+            self.save("latest", episode_return, route_score)
+            metrics.update(self.poll_gait())
+            improved = score is not None and (
+              self.best_score is None or score > self.best_score
+            )
+            if improved and self.robot.terrain is not None:
+              self.save("best", episode_return, route_score)
+              self.best_score = score
+              print(
+                f"[最佳模型] 第 {self.iteration:,} 轮 | 本轮评分 {score}",
+                flush=True,
+              )
+            elif (
+              score is not None
+              and (not self.gait_qualified or improved)
+              and self.gait_job is None
+            ):
+              # Measured in a background thread so training keeps running.
+              candidate = self.output / "candidate.pt"
+              shutil.copy2(self.output / "latest.pt", candidate)
+              self.gait_job = dict(
+                future=self.gait_pool.submit(self.gait_check, candidate),
+                path=candidate,
+                score=score,
+                iteration=self.iteration,
+              )
+          if final:
+            metrics.update(self.poll_gait(wait=True))
+            if (
+              self.robot.terrain is None
+              and self.best_score is not None
+              and not self.gait_qualified
+            ):
+              print(
+                "[警告] 没有步态合格的检查点，best.pt 是回报最高的版本。", flush=True
+              )
+            if self.best_score is None:
+              print("[评估] 没有已完成训练回合的回报，未选出 best.pt。", flush=True)
+            else:
+              metrics.update(self.evaluate_best())
           self.write_metrics(metrics)
           started, previous = time.monotonic(), self.iteration
-        if save_due:
-          score = None
-          if self.updates:
-            score = evaluation_score(
-              {
-                key.removeprefix("eval/"): value
-                for key, value in metrics.items()
-                if key.startswith("eval/")
-              },
-            )
-          is_best = score is not None and (
-            self.best_policy_score is None or score > self.best_policy_score
-          )
-          if is_best:
-            self.best_policy_score = score
-          self.save("latest")
-          print(f"[保存] latest.pt（第 {self.iteration:,} 轮）", flush=True)
-          if is_best:
-            self.save("best")
-            export_policy(self.output, self.policy_learner.actor, self.robot)
-            print(
-              f"[最佳模型] 指令达标率 {score[0]:.1%}"
-              f" | 最弱指令得分 {score[1]:.3f}"
-              " | best.pt、best.onnx",
-              flush=True,
-            )
-          started = time.monotonic()
       print(
         f"[完成] {self.iteration * self.env.num_envs:,} 步"
         f" | 用时 {duration(time.monotonic() - run_started)} | {self.output}",
@@ -482,7 +520,7 @@ class LytRunner(SuperMimicRunner):
 
 def build_evaluation_policy(checkpoint, device):
   robot, training = (
-    RobotConfig(**checkpoint["robot"]),
+    RobotConfig.from_saved(checkpoint["robot"]),
     TrainingConfig(**checkpoint["training"]),
   )
   state = checkpoint["actor"]

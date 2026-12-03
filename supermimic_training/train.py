@@ -10,11 +10,17 @@ os.environ.setdefault("MJLAB_WARP_QUIET", "1")
 import torch
 
 from supermimic.scripts.train_utils import setup_device
-from supermimic.tasks.lyt.config import ROOT, RobotConfig, TrainingConfig, load_config
+from supermimic.tasks.lyt.config import (
+  ROOT,
+  RobotConfig,
+  TerrainConfig,
+  TrainingConfig,
+  load_config,
+)
 from supermimic.tasks.lyt.runner import LytRunner, read_checkpoint, run_directory
 
 
-def main():
+def main(*, terrain=False):
   parser = argparse.ArgumentParser(
     description="Train official SuperMimic on the LYT tendon robot."
   )
@@ -22,7 +28,9 @@ def main():
   source.add_argument("--config", type=Path)
   source.add_argument("--resume", type=Path)
   parser.add_argument("--total-steps", type=int)
-  parser.add_argument("--output", type=Path, default=ROOT / "runs")
+  parser.add_argument(
+    "--output", type=Path, default=ROOT / ("terrain_runs" if terrain else "runs")
+  )
   parser.add_argument("--device", default="cuda:0")
   parser.add_argument("--wandb-project")
   args = parser.parse_args()
@@ -31,11 +39,26 @@ def main():
   device = setup_device(args.device)
   torch.cuda.set_device(device)
   checkpoint = read_checkpoint(args.resume) if args.resume else None
+  if checkpoint and "episode_return_smoothed" not in checkpoint:
+    parser.error(
+      "This checkpoint predates the aligned training recipe; start a new run."
+    )
   robot, training = (
-    (RobotConfig(**checkpoint["robot"]), TrainingConfig(**checkpoint["training"]))
+    (
+      RobotConfig.from_saved(checkpoint["robot"]),
+      TrainingConfig(**checkpoint["training"]),
+    )
     if checkpoint
     else load_config(args.config or ROOT / "config.toml")
   )
+  if checkpoint and (robot.terrain is not None) != terrain:
+    parser.error(
+      "Resume terrain runs with train_terrain.py and flat runs with train.py"
+    )
+  if terrain:
+    robot = replace(robot, terrain=robot.terrain or TerrainConfig())
+  if not terrain and robot.terrain is not None:
+    parser.error("Terrain configuration requires train_terrain.py")
   if args.total_steps is not None:
     training = replace(training, total_steps=args.total_steps)
   if args.wandb_project:
@@ -50,18 +73,24 @@ def main():
   runner = LytRunner(robot, training, output, device)
   if checkpoint:
     runner.restore(checkpoint)
-    previous_output = args.resume if args.resume.is_dir() else args.resume.parent
-    previous_best = previous_output / "best.pt"
-    if previous_best.is_file():
+    source = args.resume / "latest.pt" if args.resume.is_dir() else args.resume
+    previous_best = source.parent / "best.pt"
+    score_key = "route_score" if terrain else "episode_return_smoothed"
+    best_score = checkpoint.get(score_key)
+    if previous_best.is_file() and previous_best != source:
       best = read_checkpoint(previous_best)
-      score = best.get("best_walk_speed_score")
-      runner.best_policy_score = tuple(score) if score is not None else None
+      score = best.get(score_key)
+      if (
+        score is not None
+        and best["iteration"] <= runner.iteration
+        and (best_score is None or score >= best_score)
+      ):
+        source, best_score = previous_best, score
       del best
-      if score is not None:
-        for name in ("best.pt", "best.onnx"):
-          source = previous_output / name
-          if source.is_file():
-            shutil.copy2(source, output / name)
+    if best_score is not None:
+      shutil.copy2(source, output / "best.pt")
+      runner.best_score = best_score
+    del checkpoint
   runner.run()
 
 

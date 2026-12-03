@@ -1,5 +1,6 @@
 import torch
 from mjlab.utils.lab_api.math import quat_apply
+from torch.utils.checkpoint import checkpoint
 
 from supermimic.envs.world_model_env import WorldModelEnv
 from supermimic.models import Dynamics
@@ -182,8 +183,13 @@ class LytRepresentation(GenCoordRepresentation):
 
 
 class LytDynamics(Dynamics):
-  def __init__(self, representation, *args, **kwargs):
-    super().__init__(representation, *args, **kwargs)
+  def __init__(self, representation, num_actions, sim_ctx_dim, *args, **kwargs):
+    terrain = getattr(representation.episode, "terrain", None)
+    scan_dim = len(terrain.scan_offsets) if terrain is not None else 0
+    super().__init__(
+      representation, num_actions, sim_ctx_dim + scan_dim, *args, **kwargs
+    )
+    self.terrain = terrain
     self.io = representation.io
     self.sim_context = representation.sim_context
     self.tendon_columns = representation.tendon_columns
@@ -203,8 +209,14 @@ class LytDynamics(Dynamics):
     inputs = torch.cat(
       (self.state_normalizer(rep_state), self.action_normalizer(controls), sim_ctx), -1
     )
+    if self.terrain is not None:
+      inputs = torch.cat((inputs, self.terrain.scan(aux_state)), -1)
     with torch.autocast("cuda", torch.bfloat16, enabled=inputs.is_cuda):
-      prediction = self.mlp(inputs).float()
+      prediction = (
+        checkpoint(self.mlp, inputs, use_reentrant=False)
+        if torch.is_grad_enabled()
+        else self.mlp(inputs)
+      ).float()
     next_aux, next_rep = self._apply_prediction(
       aux_state, rep_state, prediction, self.dt
     )
@@ -241,6 +253,10 @@ class LytWorldModelEnv(WorldModelEnv):
   def _update_goal(self):
     self._ref_body_state = self.episode.body_state(self.command_state)
     self.reward_targets = self.episode.reward_targets(self.command_state)
+    start = self.representation.reward_offset + self.reward.num_joints
+    self.previous_contact = (
+      self.rep_state[:, start : start + 4].clamp(0, 1).reshape(-1, 2, 2).amax(-1)
+    )
     self._wm_goal_obs, _ = self.episode.goal(self.command_state, self.aux_state)
     self._task_goal_obs = {
       "command": self.episode.operator_command(
@@ -277,11 +293,14 @@ class LytWorldModelEnv(WorldModelEnv):
       self.last_actions,
       self.reward_targets,
       self.episode.stalled(self.command_state),
+      self.previous_contact,
     )
     return representation.dt * value
 
   def _compute_commands(self):
     self.command_state = self.episode.advance(self.command_state)
+    if self.episode.cfg.terrain is not None:
+      self.command_state = self.episode.synchronize(self.command_state, self.aux_state)
     self._update_goal()
 
   def _compute_term_prob(self, aux_state, ref_body_pos_w, ref_body_quat_w):
@@ -289,6 +308,8 @@ class LytWorldModelEnv(WorldModelEnv):
       self.command_state, aux_state[:, :2], soft=True
     )
     height = aux_state[..., 2]
+    if self.episode.cfg.terrain is not None:
+      height = height - self.episode.terrain.height(aux_state[..., :2])
     upright = 1 - 2 * aux_state[..., 4:6].square().sum(-1)
     error = torch.maximum(0.45 / height.clamp_min(1e-6), 1.45 - upright)
     error = torch.maximum(error, height / 1.55)
@@ -299,6 +320,13 @@ class LytWorldModelEnv(WorldModelEnv):
     health = -torch.expm1(log_survival * (self.representation.dt / 0.02))
     failure = 1 - (1 - health) * (1 - self.episode.stalled(self.command_state))
     timeout = self.episode.finished(self.command_state)
+    if self.episode.cfg.terrain is not None:
+      xy = aux_state[..., :2]
+      timeout = (
+        timeout
+        | self.episode.terrain.outside(xy)
+        | self.episode.route_complete(self.command_state, xy)
+      )
     finite = torch.isfinite(aux_state).all(-1) & torch.isfinite(
       self.rep_state[..., : self.representation.physical_rep_dim]
     ).all(-1)

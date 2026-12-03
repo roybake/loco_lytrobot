@@ -3,6 +3,7 @@ import numpy as np
 import torch
 from mjlab.utils.lab_api.math import quat_apply, quat_mul
 
+from .config import FAST_WALK_REFERENCE, STRIDE_SPEEDS, stride_reference
 from .episode import ReferenceEpisode, ground_height, yaw_rotation
 from .policy import heading, walking_command
 from .robot import FEET, build_model
@@ -36,15 +37,34 @@ class MotionEpisode(ReferenceEpisode):
       [name in TURN_ANGLES for name in motion.motion_names], device=self.device
     ).repeat_interleave(self.ends - self.starts)
     self.walk_clip = motion.motion_names.index(STRAIGHT_WALK)
-    first, last = int(self.starts[self.walk_clip]), int(self.ends[self.walk_clip]) - 1
-    travel = motion.root_pos_w[last, :2] - motion.root_pos_w[first, :2]
-    self.walk_direction = travel / travel.norm()
-    self.walk_speed = float(travel.norm()) / ((last - first) * cfg.dt)
+    self.start_clip = motion.motion_names.index(START_WALK)
+    # Speed-indexed straight walks: each carries its own step length and cadence.
+    stride_names = [stride_reference(speed).stem for speed in STRIDE_SPEEDS]
+    self.stride_clips = torch.tensor(
+      [motion.motion_names.index(name) for name in stride_names], device=self.device
+    )
+    self.stride_speeds = torch.tensor(STRIDE_SPEEDS, device=self.device)
+    self.straight_clips = torch.tensor(
+      [
+        name in (STRAIGHT_WALK, FAST_WALK_REFERENCE.stem, *stride_names)
+        for name in motion.motion_names
+      ],
+      device=self.device,
+    )
+    travel = motion.root_pos_w[self.ends - 1, :2] - motion.root_pos_w[self.starts, :2]
+    duration = (self.ends - self.starts - 1) * cfg.dt
+    self.clip_speed = torch.where(
+      self.straight_clips, travel.norm(dim=-1) / duration, 0.0
+    )
+    self.walk_speed = float(self.clip_speed[self.walk_clip])
+    self.fast_clip = motion.motion_names.index(FAST_WALK_REFERENCE.stem)
+    self.fast_speed = float(self.clip_speed[self.fast_clip])
+    self.fast_threshold = (self.walk_speed + self.fast_speed) / 2
+    self.clip_speed[self.start_clip] = self.walk_speed
     # One operator command per recording, never the instantaneous reference velocity.
     angles = [TURN_ANGLES.get(name, 0) for name in motion.motion_names]
     self.turn_angles = self.starts.new_tensor(angles).float().deg2rad()
     self.entry_heading = heading(motion.root_quat_w[self.starts])
-    self.start_clip = motion.motion_names.index(START_WALK)
     self.state_dim = 11
     route = max(1.0, float(motion.root_pos_w[:, :2].abs().max()))
     self.state_scale = torch.tensor(
@@ -122,7 +142,9 @@ class MotionEpisode(ReferenceEpisode):
       walk_speed = self.sample_walk_speed(count) if random_start else self.walk_speed
     state[:, FRAME] = frames
     state[:, RATE] = torch.where(
-      clips == self.walk_clip, walk_speed / self.walk_speed, 1.0
+      self.straight_clips[clips],
+      walk_speed / self.clip_speed[clips].clamp_min(1e-6),
+      1.0,
     )
     state[:, ORIGIN_X : ORIGIN_Y + 1] = self.motion.root_pos_w[frames, :2]
     return state
@@ -176,11 +198,7 @@ class MotionEpisode(ReferenceEpisode):
     target = self.entry_heading[clip] + turn
     if yaw is not None:
       target = target + yaw[:, 0]
-    speed = torch.where(
-      (clip == self.walk_clip) | (clip == self.start_clip),
-      rate[:, 0] * self.walk_speed,
-      0.0,
-    )
+    speed = rate[:, 0] * self.clip_speed[clip]
     return walking_command(speed, turn != 0, target, heading(root_quat))
 
   def lengths_at(self, frame):
@@ -202,12 +220,16 @@ class MotionEpisode(ReferenceEpisode):
   def finished(self, state):
     return self.clip_finished(state) | super().finished(state)
 
-  def progress(self, state, position, soft=False):
+  def progress_velocity(self, state):
     next_tick = state.new_ones(1)
     velocity = self.reference(state, next_tick)[3][:, 0, :2]
-    speed = velocity.norm(dim=-1)
     frame = self.cursor(state, next_tick)[0][:, 0].long()
-    active = (speed >= self.cfg.min_forward_progress_speed) & ~self.turn_frames[frame]
+    return velocity, self.turn_frames[frame]
+
+  def progress(self, state, position, soft=False):
+    velocity, turning = self.progress_velocity(state)
+    speed = velocity.norm(dim=-1)
+    active = (speed >= self.cfg.min_forward_progress_speed) & ~turning
     direction = velocity / speed[:, None].clamp_min(1e-6)
     previous = state[:, PREVIOUS_X : PREVIOUS_Y + 1]
     distance = torch.where(
@@ -239,16 +261,16 @@ class MotionEpisode(ReferenceEpisode):
     feet = torch.lerp(self.feet[left], self.feet[right], fraction[..., None])[:, 0]
     contacts = self.contacts[torch.where(fraction[..., 0] < 0.5, left, right)[:, 0]]
     clip = torch.searchsorted(self.ends, left[:, 0].contiguous(), right=True)
-    straight = clip == self.walk_clip
+    straight = self.straight_clips[clip]
     route_heading = self.entry_heading[clip]
     if yaw is not None:
       route_heading = route_heading + yaw[:, 0]
     heading = torch.where(
       straight, route_heading, torch.atan2(linear[:, 1], linear[:, 0])
     )
-    # Track the operator's speed on B3, while keeping recorded root/foot motion for imitation.
+    # Track the operator's speed on straight clips, while keeping recorded root/foot motion for imitation.
     speed = torch.where(
-      straight, rate[:, 0] * self.walk_speed, linear[:, :2].norm(dim=-1)
+      straight, rate[:, 0] * self.clip_speed[clip], linear[:, :2].norm(dim=-1)
     )
     return (
       joints,
@@ -264,4 +286,5 @@ class MotionEpisode(ReferenceEpisode):
       linear,
       angular,
       self.turn_frames[left[:, 0]],
+      straight,
     )

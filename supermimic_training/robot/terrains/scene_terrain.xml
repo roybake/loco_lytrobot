@@ -1,0 +1,29 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujoco model="mixed_terrain_20m">
+  <visual>
+    <headlight diffuse="0.45 0.45 0.45" ambient="0.25 0.25 0.25" specular="0.1 0.1 0.1" />
+    <global azimuth="135" elevation="-55" offwidth="1600" offheight="1000" />
+    <map znear="0.001" zfar="20" />
+  </visual>
+  <asset>
+    <texture name="terrain_sky" type="skybox" builtin="gradient" rgb1="0.78 0.86 0.94" rgb2="0.96 0.97 0.98" width="256" height="1536" />
+    <texture name="terrain_checker" type="2d" builtin="checker" rgb1="0.50 0.57 0.51" rgb2="0.59 0.65 0.58" width="512" height="512" />
+    <material name="terrain_ground_mat" texture="terrain_checker" texuniform="true" texrepeat="1 1" reflectance="0" specular="0.1" shininess="0.1" />
+    <texture name="terrain_infinite_checker" type="2d" builtin="checker" rgb1="0.70 0.70 0.70" rgb2="0.90 0.90 0.90" width="512" height="512" />
+    <material name="terrain_infinite_ground_mat" texture="terrain_infinite_checker" texuniform="true" texrepeat="1 1" reflectance="0" specular="0.1" shininess="0.1" />
+    <hfield name="mixed_ground_height" file="rough_ground.bin" size="10 10 0.05 0.1" />
+    <mesh name="terrain_frustum_mesh" vertex="-2 -2 0 2 -2 0 2 2 0 -2 2 0 -1 -1 0.105104235266 1 -1 0.105104235266 1 1 0.105104235266 -1 1 0.105104235266" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7" />
+  </asset>
+  <worldbody>
+    <!-- Infinite ground sits 1 mm below the heightfield to avoid coplanar flicker. -->
+    <geom name="terrain_infinite_ground" type="plane" pos="0 0 -0.05" size="0 0 0.125" material="terrain_infinite_ground_mat" rgba="1 1 1 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <geom name="floor" type="hfield" hfield="mixed_ground_height" pos="0 0 0" material="terrain_ground_mat" rgba="1 1 1 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <geom name="terrain_frustum_1_2" type="mesh" mesh="terrain_frustum_mesh" pos="0 -4 0" rgba="0.32 0.50 0.65 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <geom name="terrain_frustum_1_4" type="mesh" mesh="terrain_frustum_mesh" pos="8 -4 0" rgba="0.32 0.50 0.65 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <geom name="terrain_frustum_3_1" type="mesh" mesh="terrain_frustum_mesh" pos="-4 4 0" rgba="0.32 0.50 0.65 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <geom name="terrain_frustum_3_2" type="mesh" mesh="terrain_frustum_mesh" pos="0 4 0" rgba="0.32 0.50 0.65 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <geom name="terrain_frustum_3_4" type="mesh" mesh="terrain_frustum_mesh" pos="8 4 0" rgba="0.32 0.50 0.65 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <geom name="terrain_frustum_4_0" type="mesh" mesh="terrain_frustum_mesh" pos="-8 8 0" rgba="0.32 0.50 0.65 1" group="2" margin="0" friction="1 0.01 0.001" condim="3" contype="1" conaffinity="1" />
+    <light name="terrain_sun" pos="0 -6 12" dir="0.25 0.4 -1" directional="true" castshadow="true" diffuse="0.5 0.5 0.5" ambient="0.1 0.1 0.1" />
+  </worldbody>
+</mujoco>

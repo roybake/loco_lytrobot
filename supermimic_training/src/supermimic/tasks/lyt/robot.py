@@ -20,7 +20,7 @@ TRACKED = (
 FEET = (("foot_r", "toe_r"), ("foot_l", "toe_l"))
 
 
-def robot_spec():
+def robot_spec(terrain=None):
   spec = mujoco.MjSpec.from_file(str(ROOT / "robot/MJCFmodelfinal.xml"))
   feet = set(sum(FEET, ()))
   for geom in spec.geoms:
@@ -31,6 +31,17 @@ def robot_spec():
     if geom.contype or geom.conaffinity:
       geom.margin = geom.gap = 0
   floor = spec.geom("floor")
+  if terrain is not None:
+    spec.delete(floor)
+    for texture in list(spec.textures):
+      if texture.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX:
+        spec.delete(texture)
+    scene = mujoco.MjSpec.from_file(str(ROOT / terrain.scene_path))
+    spec.attach(scene, prefix="", frame=spec.worldbody.add_frame())
+    floor = spec.geom("floor")
+    for geom in spec.geoms:
+      if geom.parent.name == "world" and (geom.contype or geom.conaffinity):
+        geom.priority = 1
   floor.friction = (1.0, 0.01, 0.001)
   floor.priority = 1
   contact_fields = sum(
@@ -49,9 +60,9 @@ def robot_spec():
         name=f"walking_{kind}_{foot}",
         type=mujoco.mjtSensor.mjSENS_CONTACT,
         objtype=mujoco.mjtObj.mjOBJ_GEOM,
-        objname="floor",
-        reftype=mujoco.mjtObj.mjOBJ_GEOM,
-        refname=foot,
+        objname=foot if terrain else "floor",
+        reftype=(mujoco.mjtObj.mjOBJ_UNKNOWN if terrain else mujoco.mjtObj.mjOBJ_GEOM),
+        refname="" if terrain else foot,
         intprm=parameters,
       )
   return spec

@@ -44,14 +44,20 @@ class MotionSequence(MotionEpisode):
         commands = (START_WALK, *TURN_ANGLES)
       else:
         commands = (STRAIGHT_WALK, *STOP_WALKS, *TURN_ANGLES)
+      command = STRAIGHT_WALK if bool(self.straight_clips[src]) else name
       allowed = [
-        dst for dst, other in enumerate(names) if other in commands and other != name
+        dst for dst, other in enumerate(names) if other in commands and other != command
       ]
       choices.append(allowed)
       if name in STOP_WALKS:
         continue
       end = self.ends[src] - 1
-      for dst in allowed:
+      entries = (
+        [*allowed, self.fast_clip, *self.stride_clips.tolist()]
+        if self.walk_clip in allowed
+        else allowed
+      )
+      for dst in entries:
         first = int(self.starts[dst])
         stop = min(int(self.ends[dst]) - 1, first + round(motion.fps))
         pose_error = motion.joint_pos[first:stop] - motion.joint_pos[end]
@@ -66,11 +72,22 @@ class MotionSequence(MotionEpisode):
     )
     w, x, y, z = motion.root_quat_w.unbind(-1)
     self.heading = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
-    fastest = torch.ones_like(self.ends, dtype=torch.float32)
-    fastest[[self.start_clip, self.walk_clip]] = cfg.walking_speed[1] / self.walk_speed
+    fastest = torch.where(
+      self.straight_clips, cfg.walking_speed[1] / self.clip_speed.clamp_min(1e-6), 1.0
+    )
+    # Playback only enters the speed-indexed strides, which run within half a
+    # speed bin of their recorded rate; the slow and fast pair is never played.
+    fastest[[self.walk_clip, self.fast_clip]] = 1.0
+    fastest[self.stride_clips] = 1.1
     shortest = ((self.ends - 1 - self.entries) / fastest).ceil().amin().item() + 1
     self.segments = 1 + math.ceil(cfg.episode_steps / shortest)
     self.state_dim = PLAN + SEGMENT_WIDTH * self.segments
+
+  def select_stride(self, clip, speed):
+    # Each straight walk carries its own step length and cadence, so the nearest
+    # speed bin sets the stride and the playback rate only trims the remainder.
+    nearest = (speed[..., None] - self.stride_speeds).abs().argmin(-1)
+    return torch.where(self.straight_clips[clip], self.stride_clips[nearest], clip)
 
   def sample(self, count, clip=None, random_start=True, walk_speed=None):
     # Randomize the initial command, but play it from the beginning.
@@ -82,6 +99,12 @@ class MotionSequence(MotionEpisode):
       current = torch.where(
         torch.rand(count, device=self.device) < 0.5, self.start_clip, current
       )
+    speed = (
+      self.sample_walk_speed(count)
+      if walk_speed is None
+      else torch.as_tensor(walk_speed, device=self.device)
+    )
+    current = self.select_stride(current, speed)
     first = self.starts[current]
     state[:, FRAME] = first
     launch = current == self.start_clip
@@ -104,10 +127,16 @@ class MotionSequence(MotionEpisode):
     origin = rotate_xy(self.motion.root_pos_w[first, :2], yaw)
     state[:, ORIGIN_X : ORIGIN_Y + 1] = origin
     slots = state[:, PLAN:].reshape(count, self.segments, SEGMENT_WIDTH)
-    speed = self.sample_walk_speed(count) if walk_speed is None else walk_speed
     for i in range(self.segments):
-      walking = (current == self.walk_clip) | (current == self.start_clip)
-      rate = torch.where(walking, speed / self.walk_speed, 1.0)
+      rate = torch.where(
+        self.straight_clips[current],
+        speed / self.clip_speed[current].clamp_min(1e-6),
+        1.0,
+      )
+      # Launch at most at recorded cadence before entering the requested stride.
+      rate = torch.where(
+        current == self.start_clip, (speed / self.walk_speed).clamp_max(1), rate
+      )
       slots[:, i] = torch.cat((torch.stack((tick, first, rate, yaw), -1), origin), -1)
       if i == 0:
         state[:, RATE] = torch.where(tick > 0, 0.0, rate)
@@ -123,6 +152,7 @@ class MotionSequence(MotionEpisode):
         speed = torch.where(
           current == self.start_clip, speed, self.sample_walk_speed(count)
         )
+      following = self.select_stride(following, speed)
       first = self.entries[current, following]
       # Align the incoming reference's position and heading to the outgoing
       # endpoint. The simulator's physical state is never written here.

@@ -27,9 +27,16 @@ def robot_env(motions):
   env.close()
 
 
-def test_prepared_motion_library_contains_one_looping_reference(motions):
-  assert len(motions) == 1
-  assert motions[0].endswith("walking_cycle.npz")
+def test_prepared_motion_library_contains_bwalk_clips_and_fast_walk(motions):
+  names = {path.rsplit("/", 1)[-1] for path in motions}
+  assert len(motions) == 18
+  assert {
+    "B3_walk.npz",
+    "B1_stand_to_walk.npz",
+    "walk_1p0_straight.npz",
+    "walk_stride_0p6.npz",
+    "walk_stride_1p4.npz",
+  } <= names
   for path in motions:
     with np.load(path) as data:
       assert float(data["fps"]) == 100
@@ -38,9 +45,6 @@ def test_prepared_motion_library_contains_one_looping_reference(motions):
       np.testing.assert_allclose(
         np.linalg.norm(data["root_quat_w"], axis=-1), 1, atol=1e-6
       )
-  with np.load(motions[0]) as data:
-    np.testing.assert_allclose(data["joint_pos"][0], data["joint_pos"][-1], atol=1e-6)
-    assert data["root_pos_w"][-1, 0] > data["root_pos_w"][0, 0] + 1
 
 
 def test_keyboard_limits_and_slew():
@@ -118,7 +122,6 @@ def test_world_state_sensor_and_control_match_real_robot(robot_env):
       model_layers=(32, 32),
       actor_layers=(32, 16),
       critic_layers=(16, 8),
-      policy_batch_size=8,
     ),
   )
   wm = build_world_model(cfg, wrapper, env.device)

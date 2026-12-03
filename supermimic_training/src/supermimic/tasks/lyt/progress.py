@@ -6,9 +6,17 @@ def duration(seconds):
 
 def format_metrics(metrics, num_envs, total_iterations):
   iteration = metrics["steps"] // num_envs
+  if "eval/fast/goals_reached" in metrics:
+    goals = [
+      int(metrics[f"eval/{speed}/goals_reached"])
+      for speed in ("slow", "medium", "fast")
+    ]
+    return (
+      f"[地形评估] 低、中、高速依次到达 {goals[0]}/6、{goals[1]}/6、{goals[2]}/6 个目标"
+    )
   if "eval/command_success" in metrics:
     return (
-      f"[评估] 第 {iteration:,} 轮 | 指令达标 {metrics['eval/command_success']:.1%}"
+      f"[评估] best.pt（第 {metrics['eval/iteration']:,} 轮）| 指令达标 {metrics['eval/command_success']:.1%}"
       f" | 静止站立 {metrics['eval/stand/seconds']:.2f} s"
       f" | 高速档 {metrics['eval/fast/forward_mps']:.2f} m/s、{metrics['eval/fast/seconds']:.2f} s"
     )

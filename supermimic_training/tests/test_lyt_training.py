@@ -23,7 +23,6 @@ def test_official_learners_capture_checkpoint_resume_and_onnx(tmp_path):
     critic_layers=(32, 16),
     model_batches=2,
     model_batch_size=8,
-    policy_batch_size=8,
     replay_steps=32,
   )
   runner = LytRunner(robot, training, tmp_path, "cuda:0")

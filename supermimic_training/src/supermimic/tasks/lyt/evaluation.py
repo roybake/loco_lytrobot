@@ -5,6 +5,7 @@ import torch
 from mjlab.utils.lab_api.math import quat_apply_inverse
 from torch import nn
 
+from supermimic.tasks.lyt.config import step_length
 from supermimic.tasks.lyt.controls import VelocityPanel
 from supermimic.tasks.lyt.environment import (
   configure_physics,
@@ -12,7 +13,7 @@ from supermimic.tasks.lyt.environment import (
 )
 from supermimic.tasks.lyt.episode import slew_velocity, standing_configuration
 from supermimic.tasks.lyt.policy import FORMAT, heading, walking_command
-from supermimic.tasks.lyt.robot import TendonSensors, build_model
+from supermimic.tasks.lyt.robot import TendonSensors, build_model, robot_spec
 
 
 class SinglePolicy(nn.Module):
@@ -138,8 +139,8 @@ def evaluation_score(metrics):
 def control_sequence(robot):
   targets = (
     ("Stand", 0.0, 0.0),
-    ("Slow walk", min(0.2, robot.walking_speed[1]), 0.0),
-    ("Walk", robot.walking_speed[0], 0.0),
+    ("Slow walk", robot.walking_speed[0], 0.0),
+    ("Walk", sum(robot.walking_speed) / 2, 0.0),
     ("Speed up", robot.walking_speed[1], 0.0),
     ("Slow down", robot.walking_speed[0], 0.0),
     ("Turn left", robot.walking_speed[0], robot.yaw_rate),
@@ -165,13 +166,19 @@ class CommandSimulation:
     import mujoco
 
     self.robot = robot
-    self.model = build_model(robot)
+    nominal = build_model(robot)
+    self.standing = standing_configuration(nominal)
+    self.model, self.terrain = nominal, None
+    if robot.terrain is not None:
+      from supermimic.tasks.lyt.terrain import TerrainGeometry
+
+      self.model = robot_spec(robot.terrain).compile()
+      self.terrain = TerrainGeometry(robot.terrain, "cpu")
     # Match training solver settings without constructing a motion command.
     self.substeps = configure_physics(robot, self.model)
     self.data = mujoco.MjData(self.model)
     self.root_id = self.model.body("pelvis").id
-    self.io = TendonSensors(self.model, robot)
-    self.standing = standing_configuration(self.model)
+    self.io = TendonSensors(nominal, robot)
 
   def root_pose(self):
     return torch.from_numpy(
@@ -193,6 +200,12 @@ class CommandSimulation:
 
     mujoco.mj_resetData(self.model, self.data)
     self.data.qpos[:] = self.standing
+    if self.terrain is not None:
+      xy = self.terrain.sample_start(1)
+      self.route = self.terrain.centers[self.terrain.sample_route(1)[0]]
+      self.data.qpos[:] = self.terrain.spawn_pose(
+        torch.from_numpy(self.standing).float(), xy, self.route[:1]
+      )[0].numpy()
     mujoco.mj_forward(self.model, self.data)
     lengths = torch.from_numpy(self.data.ten_length).float()[None, self.io.tendons]
     self.applied = self.io.normalize_lengths(lengths).clamp(-1, 1)
@@ -209,11 +222,15 @@ class CommandSimulation:
     mujoco.mj_step(self.model, self.data, nstep=self.substeps)
     mujoco.mj_forward(self.model, self.data)
     pose = self.root_pose()
+    if self.terrain is not None:
+      pose[:, 2] -= self.terrain.height(pose[:, :2])
     done = unhealthy_state(
       pose,
       torch.from_numpy(self.data.qpos)[None],
       torch.from_numpy(self.data.qvel)[None],
     )
+    if self.terrain is not None:
+      done |= self.terrain.outside(pose[:, :2])
     return self.observe(), done
 
 
@@ -248,11 +265,51 @@ class DriveCommand:
 
 
 @torch.inference_mode()
+def terrain_trial(sim, policy, speed, render=None):
+  robot, terrain = sim.robot, sim.terrain
+  obs = sim.reset()
+  history = obs["actor"][:, None].repeat(1, robot.history, 1)
+  target_speed = torch.tensor([speed], dtype=torch.float32)
+  reached = 0
+  for step in range(robot.max_episode_steps):
+    pose = obs["full_state"]
+    yaw = heading(pose[:, 3:7])
+    moving = torch.tensor([step * robot.dt >= robot.stand_seconds])
+    target = sim.route[reached]
+    bearing, requested, turning, _ = terrain.navigation(
+      pose[:, :2], yaw, target, target_speed, moving
+    )
+    command = walking_command(requested, turning, bearing, yaw)
+    obs, done = sim.step(policy(history, command))
+    if render is not None:
+      render(step)
+    if done.item():
+      break
+    if terrain.reached(obs["full_state"][:, :2], target).item():
+      reached += 1
+      if reached == terrain.goal_count:
+        break
+    history = advance_history(history, obs["actor"], done)
+  return dict(
+    target_mps=float(speed),
+    seconds=(step + 1) * robot.dt,
+    goals_reached=reached,
+    completed=reached == terrain.goal_count,
+  )
+
+
+@torch.inference_mode()
 def evaluate_commands(robot, policy):
   """Fixed deployment trials: start from rest, never load a reference motion."""
   sim = CommandSimulation(robot)
   low, high = robot.walking_speed
   mid = (low + high) / 2
+  if sim.terrain is not None:
+    metrics = {}
+    for name, speed in (("slow", low), ("medium", mid), ("fast", high)):
+      result = terrain_trial(sim, policy, speed)
+      metrics.update({f"{name}/{key}": value for key, value in result.items()})
+    return metrics
   trials = [
     ("stand", 0.0, 0.0, 0),
     ("slow", low, 0.0, 0),
@@ -320,6 +377,91 @@ def evaluate_commands(robot, policy):
     mean_command_score=float(np.mean(scores)),
   )
   return metrics
+
+
+GAIT_SPEEDS = (0.6, 1.0, 1.4)
+GAIT_SECONDS = 14.0
+GAIT_SKIP_SECONDS = 4.0
+MIN_LANDING_FRACTION = 0.7  # of step_length(speed)
+MIN_LEAD_GAIN = 0.05  # landing lead must grow from the slowest to the fastest speed
+GAIT_MAX_SHORT_FRACTION = 0.5
+
+
+@torch.inference_mode()
+def gait_metrics(robot, policy, speeds=GAIT_SPEEDS, seconds=GAIT_SECONDS):
+  """Step length and cadence of a straight walk from rest, measured at touchdown.
+
+  Returns an empty dict on terrain, where a flat straight walk is not defined."""
+  sim = CommandSimulation(robot)
+  if sim.terrain is not None:
+    return {}
+  model, data = sim.model, sim.data
+  geom_foot = {
+    model.geom(name).id: index
+    for index, names in enumerate((("foot_r", "toe_r"), ("foot_l", "toe_l")))
+    for name in names
+  }
+  bodies = (model.body("foot_r").id, model.body("foot_l").id)
+  strides, shorts, cadences, survived, lead_means = [], [], [], [], []
+  for speed in speeds:
+    obs = sim.reset()
+    history = obs["actor"][:, None].repeat(1, robot.history, 1)
+    drive = DriveCommand(float(speed))
+    previous = np.zeros(2, bool)
+    last, leads, spans = [None, None], [], []
+    steps = min(robot.episode_steps, round(seconds / robot.dt))
+    fell = False
+    step = 0
+    for step in range(1, steps + 1):
+      command = drive.update(True, 0, obs["full_state"][:, 3:7])
+      obs, finished = sim.step(policy(history, command))
+      if finished.item():
+        fell = True
+        break
+      history = advance_history(history, obs["actor"], finished)
+      contact = np.zeros(2, bool)
+      for k in range(data.ncon):
+        c = data.contact[k]
+        if c.dist > 0:
+          continue
+        for geom, other in ((c.geom1, c.geom2), (c.geom2, c.geom1)):
+          if geom in geom_foot and model.geom_bodyid[other] == 0:
+            contact[geom_foot[geom]] = True
+      angle = drive.target_heading
+      direction = np.array([np.cos(angle), np.sin(angle)])
+      for foot in range(2):
+        if contact[foot] and not previous[foot]:
+          position = data.xpos[bodies[foot]][:2].copy()
+          if step * robot.dt >= GAIT_SKIP_SECONDS:
+            lead = (position - data.xpos[bodies[1 - foot]][:2]) @ direction
+            leads.append(float(lead))
+            if last[foot] is not None:
+              spans.append(float((position - last[foot]) @ direction))
+          last[foot] = position
+      previous = contact
+    measured = max(step * robot.dt - GAIT_SKIP_SECONDS, 1e-6)
+    strides.append(float(np.mean(spans)) if spans else 0.0)
+    required = MIN_LANDING_FRACTION * step_length(float(speed))
+    shorts.append(float(np.mean(np.asarray(leads) < required)) if leads else 1.0)
+    lead_means.append(float(np.mean(leads)) if leads else 0.0)
+    cadences.append(len(leads) / measured)
+    survived.append(float(not fell))
+  return {
+    "gait/min_stride_m": min(strides),
+    "gait/max_short_fraction": max(shorts),
+    "gait/max_steps_per_s": max(cadences),
+    "gait/survived": min(survived),
+    "gait/lead_gain": lead_means[-1] - lead_means[0],
+  }
+
+
+def gait_ok(metrics):
+  """Terrain runs have no flat gait measure and are judged by their route score."""
+  return not metrics or (
+    metrics["gait/survived"] == 1.0
+    and metrics["gait/max_short_fraction"] <= GAIT_MAX_SHORT_FRACTION
+    and metrics.get("gait/lead_gain", MIN_LEAD_GAIN) >= MIN_LEAD_GAIN
+  )
 
 
 @torch.no_grad()

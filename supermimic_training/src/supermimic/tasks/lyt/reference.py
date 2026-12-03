@@ -7,7 +7,7 @@ from scipy.sparse import csr_matrix, eye, hstack, vstack
 from scipy.sparse.linalg import lsmr
 from scipy.spatial.transform import Rotation, Slerp
 
-from .config import ROOT
+from .config import FAST_WALK_REFERENCE, ROOT, STRIDE_SPEEDS, stride_reference
 from .episode import ground_height
 from .robot import FEET, build_model
 
@@ -173,6 +173,15 @@ def prepare_motions(cfg, output):
   sources = sorted(path.glob("*.npz")) if path.is_dir() else [path]
   if not sources:
     raise ValueError(f"No reference motions found in {path}")
+  if path.is_dir():
+    strides = [stride_reference(speed) for speed in STRIDE_SPEEDS]
+    missing = [str(source) for source in strides if not source.is_file()]
+    if missing:
+      raise FileNotFoundError(
+        f"Missing stride references, run prepare_strides.py first: {missing[0]}"
+      )
+    sources.append(FAST_WALK_REFERENCE)
+    sources.extend(strides)
   targets = []
   joint_names = np.asarray([model.joint(i).name for i in range(1, model.njnt)])
   for source_path in sources:

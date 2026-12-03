@@ -28,9 +28,7 @@ def test_contact_reward_training_checkpoint_and_export(tmp_path, monkeypatch, ca
       critic_layers=(16, 8),
       model_batches=1,
       model_batch_size=2,
-      policy_batch_size=2,
       replay_steps=24,
-      model_warmup_updates=0,
     )
     runner = LytRunner(robot, training, tmp_path, "cuda:0")
     try:
@@ -172,10 +170,8 @@ def test_training_continues_after_checkpoint_evaluation(tmp_path, monkeypatch, c
       critic_layers=(16, 8),
       model_batches=1,
       model_batch_size=2,
-      policy_batch_size=2,
       replay_steps=24,
       replay_ratio=0.2,
-      model_warmup_updates=0,
       log_interval=5,
       checkpoint_interval=20,
     )
