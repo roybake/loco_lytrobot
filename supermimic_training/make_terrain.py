@@ -20,6 +20,7 @@ CELL = EXTENT / (RES - 1)
 TILE = 4.0
 TAPER = 0.5
 AMPLITUDE = 0.05
+BASE_HEIGHT = -0.05
 DEFAULT_SEED = 0
 
 # (feature width in metres, relative weight) for the rough texture.
@@ -96,11 +97,16 @@ def build_heightfield(rng):
   peak = float(field.max())
   if peak <= 0:
     raise ValueError("Generated height field is flat")
-  return field / peak * AMPLITUDE
+  field = field / peak * AMPLITUDE
+  indices = np.arange(RES)
+  distance = np.minimum(indices, RES - 1 - indices) * CELL
+  blend = np.clip(distance / TAPER, 0, 1)
+  blend = blend * blend * (3 - 2 * blend)
+  return BASE_HEIGHT + (field - BASE_HEIGHT) * np.outer(blend, blend)
 
 
 def write_bin(path, field):
-  data = (field / AMPLITUDE).astype("<f4")
+  data = ((field - BASE_HEIGHT) / (AMPLITUDE - BASE_HEIGHT)).astype("<f4")
   path.parent.mkdir(parents=True, exist_ok=True)
   with path.open("wb") as stream:
     stream.write(struct.pack("<ii", RES, RES))

@@ -22,6 +22,7 @@ class Transition(NamedTuple):
     info: jnp.ndarray
     traj_state: TrajState
     metrics: Metrics
+    style_obs: Any = None
 
 
 class MetricHandlerTransition(NamedTuple):

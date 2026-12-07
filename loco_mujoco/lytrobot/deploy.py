@@ -30,6 +30,9 @@ def export_actor(checkpoint, output, numpy_runtime=False):
     if config.environment.get("student_policy", False):
         from .amp import LYTReferenceAMPJax
         algorithm = LYTReferenceAMPJax
+    elif config.environment.reference.get("recorded_commands", False):
+        from .amp import LYTCommandAMPJax
+        algorithm = LYTCommandAMPJax
     elif config.environment.get("walking_commands") is not None:
         from .amp import LYTWalkingAMPJax
         algorithm = LYTWalkingAMPJax
@@ -184,6 +187,7 @@ class SensorPolicy:
         self.walk_blend = 0.0
         self.walk_transition = bool(self.walking.get("walk_transition_enabled", False)) if self.walking else False
         self.target_heading = None
+        self.command_heading = None
         self.speed = self.manifest["default_target_speed"]
         self.yaw_rate = 0.0
         self.goal_speed = self.speed
@@ -208,6 +212,7 @@ class SensorPolicy:
             if root_heading is None or not np.isfinite(root_heading):
                 raise ValueError("Walking reset requires a finite root_heading")
             self.target_heading = float(root_heading)
+            self.command_heading = float(root_heading)
             self.phase = float(phase)
             self.walk_blend = 1.0
             if self.walking["initial_stand_time_s"] > 0:
@@ -282,6 +287,10 @@ class SensorPolicy:
             tick = int(round(clock/self.manifest["dt"]))
             starting = tick < self.walking["initial_stand_steps"]
             maximum = self.walking["max_yaw_rate_rad_s"]
+            if self.walking.get("heading_control") == "continuous_relative_target":
+                error = self.target_heading-self.command_heading
+                yaw_rate = (float(np.clip(2*np.arctan2(np.sin(error), np.cos(error)),
+                                          -maximum, maximum)) if target > 0 else 0.0)
             turn = float(np.clip(yaw_rate, -maximum, maximum))
             goal = (float(np.clip(target, *self.walking["walking_speed_range_m_s"]))
                     if target > 0 or turn != 0 else 0.0)
@@ -362,8 +371,12 @@ class SensorPolicy:
                     self.phase = float(self.walking["walking_start_phase"])
                 self.walk_blend = float(np.clip(self.walk_blend+np.clip(
                     target_blend-self.walk_blend, -delta, delta), 0.0, 1.0))
-            heading = self.target_heading+self.yaw_rate*self.manifest["dt"]
-            self.target_heading = float(np.arctan2(np.sin(heading), np.cos(heading)))
+            if self.walking.get("heading_control") == "continuous_relative_target":
+                heading = self.command_heading+self.yaw_rate*self.manifest["dt"]
+                self.command_heading = float(np.arctan2(np.sin(heading), np.cos(heading)))
+            else:
+                heading = self.target_heading+self.yaw_rate*self.manifest["dt"]
+                self.target_heading = float(np.arctan2(np.sin(heading), np.cos(heading)))
         self.elapsed += self.manifest["dt"]
         return np.clip(self.mid+self.half*self.applied, self.low, self.high)
 

@@ -93,6 +93,11 @@ class LYTPrivileged(StatefulObservation):
         command_dim = ((6+model.nu if env.reference_control else 4)
                        if env.walking_commands is not None else 3)
         self.include_walking_context = env.walking_commands is not None and not env.reference_control
+        if env.reference_config.get("recorded_commands", False):
+            self.walking_context_fields = (*self.walking_context_fields,
+                "path_heading_error_sin", "path_heading_error_cos",
+                "landing_lead_r", "landing_lead_l", "landing_age_r", "landing_age_l",
+                "air_time_r", "air_time_l")
         self.dim = model.nq+model.nv+command_dim+model.nu+((30+26) if env.task == "deepmimic" else 0)
         if self.include_walking_context:
             self.dim += len(self.walking_context_fields)
@@ -117,6 +122,11 @@ class LYTPrivileged(StatefulObservation):
                 state.progress_distance, state.progress_command_distance, state.progress_steps*env.dt,
                 backend.asarray(state.stalled, dtype=float),
             )),)
+            if env.reference_config.get("recorded_commands", False):
+                reward = carry.reward_state
+                path_error = state.heading-yaw(data.qpos[3:7], backend)
+                values += (backend.stack((backend.sin(path_error), backend.cos(path_error))),
+                           reward.landing_lead, reward.landing_age, reward.air_time)
         if env.task == "deepmimic":
             index = carry.traj_state.subtraj_step_no
             ref = env.th.get_current_traj_data(carry, backend)
@@ -269,13 +279,33 @@ class LYTRobot(LocoEnv):
         info = super()._update_info_dictionary(info, obs, data, carry)
         if self.walking_commands is not None:
             info["speed_error"], info["speed_error_active"] = self._walking_speed_error(data, carry, np)
+            if self.reference_config.get("recorded_commands", False):
+                info.update(self._walking_quality(data, carry, np))
         return info
 
     def _mjx_update_info_dictionary(self, info, obs, data, carry):
         info = super()._mjx_update_info_dictionary(info, obs, data, carry)
         if self.walking_commands is not None:
             info["speed_error"], info["speed_error_active"] = self._walking_speed_error(data, carry, jnp)
+            if self.reference_config.get("recorded_commands", False):
+                info.update(self._walking_quality(data, carry, jnp))
         return info
+
+    def _walking_quality(self, data, carry, backend):
+        state, reward = carry.observation_states.sensors, carry.reward_state
+        active = state.stand_remaining <= 0
+        heading_error = backend.abs(wrap_angle(state.reward_heading-yaw(data.qpos[3:7], backend), backend))
+        target = backend.interp(state.reward_speed, backend.asarray(self.step_target_speeds),
+                                backend.asarray(self.step_target_lengths))
+        valid = ((reward.landing_age < 2*target/backend.maximum(state.reward_speed, 0.6))
+                 & (state.reward_speed > 0) & (backend.abs(state.reward_yaw_rate) < 0.1))
+        error = backend.sum(backend.abs(reward.landing_lead-target)*valid)
+        both = backend.all(valid)
+        symmetry = backend.where(both, backend.abs(reward.landing_lead[0]-reward.landing_lead[1]), 0.0)
+        return {"heading_error": backend.where(active, heading_error, 0.0),
+                "heading_active": backend.asarray(active, dtype=float),
+                "step_length_error": error, "step_length_active": backend.sum(valid),
+                "step_symmetry_error": symmetry, "step_symmetry_active": backend.asarray(both, dtype=float)}
 
     def __init__(self, task="amp", reference=None, sensors=None, control=None,
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
@@ -298,6 +328,7 @@ class LYTRobot(LocoEnv):
         self.reference_control = task == "deepmimic" or self.reference_walking_contract is not None
         self.student_policy = student_policy
         self.manual_commands = False
+        self._manual_heading_request = None
         self.walking_commands = None
         if walking_commands is not None:
             if task != "amp" or student_policy or list((terrain or {}).get("types", [])) != ["flat"]:
@@ -317,6 +348,11 @@ class LYTRobot(LocoEnv):
                                      "walking_speed_range": list(speed_range),
                                      **dict(walking_commands)}
             settings = self.walking_commands
+            if "turn_angle_range" in settings:
+                angles = settings["turn_angle_range"]
+                if (len(angles) != 2 or not np.isfinite(angles).all()
+                        or not -180 <= angles[0] < angles[1] <= 180):
+                    raise ValueError("turn_angle_range requires ordered degrees within [-180, 180]")
             duration = settings["resample_time"]
             if (len(duration) != 2 or not np.isfinite(duration).all()
                     or not 0 < duration[0] <= duration[1]
@@ -423,7 +459,7 @@ class LYTRobot(LocoEnv):
             self.model, task, self.dt, reference)
         self.load_trajectory(trajectory)
         if self.walking_commands is not None:
-            if not self.reference_audit["clips"][0]["loop"]:
+            if self.reference_control and not self.reference_audit["clips"][0]["loop"]:
                 raise ValueError("Commanded walking requires a looping gait reference")
             self.reference_speed = float(np.linalg.norm(np.mean(np.asarray(trajectory.data.qvel)[:, :2], axis=0)))
             if not np.isfinite(self.reference_speed) or self.reference_speed <= 0:
@@ -545,16 +581,30 @@ class LYTRobot(LocoEnv):
         carry = self._additional_carry
         state = carry.observation_states.sensors
         maximum = self.walking_commands["max_yaw_rate"]
+        goal_heading = state.goal_heading
+        if "turn_angle_range" in self.walking_commands:
+            angle = float(np.clip(yaw_rate, *self.walking_commands["turn_angle_range"]))
+            request = (speed > 0, angle)
+            if request != self._manual_heading_request:
+                goal_heading = np.asarray(wrap_angle(yaw(self._data.qpos[3:7], np)+np.deg2rad(angle), np))
+            self._manual_heading_request = request
+            yaw_rate = (np.clip(2*wrap_angle(goal_heading-state.heading, np), -maximum, maximum)
+                        if speed > 0 else 0.0)
         goal_turn = np.asarray(np.clip(yaw_rate, -maximum, maximum))
         goal_speed = np.asarray(np.clip(speed, *self.walking_commands["walking_speed_range"])
                                 if speed > 0 or goal_turn != 0 else 0.0)
-        speed, turn, goal_speed = slew_walking_command(
-            state.target_speed, state.yaw_rate, goal_speed, goal_turn,
-            self.walking_commands["max_turn_speed"], maximum, self.walking_commands["acceleration"]*self.dt,
-            self.walking_commands["yaw_acceleration"]*self.dt,
-            start_speed=self.walking_commands["walking_speed_range"][0])
+        if "turn_angle_range" in self.walking_commands:
+            # Manual and sampled goals both advance after physics, once per tick.
+            speed, turn = state.target_speed, state.yaw_rate
+        else:
+            speed, turn, goal_speed = slew_walking_command(
+                state.target_speed, state.yaw_rate, goal_speed, goal_turn,
+                self.walking_commands["max_turn_speed"], maximum, self.walking_commands["acceleration"]*self.dt,
+                self.walking_commands["yaw_acceleration"]*self.dt,
+                start_speed=self.walking_commands["walking_speed_range"][0])
         state = state.replace(target_speed=np.asarray(speed), goal_speed=goal_speed,
                               yaw_rate=np.asarray(turn), goal_yaw_rate=goal_turn,
+                              goal_heading=goal_heading,
                               heading=wrap_angle(state.heading+heading_delta, np),
                               stand_remaining=np.asarray(0, dtype=int))
         carry = carry.replace(observation_states=carry.observation_states.replace(sensors=state))
@@ -589,6 +639,7 @@ class LYTRobot(LocoEnv):
         return data, carry
 
     def _reset_carry(self, model, data, carry):
+        self._manual_heading_request = None
         data, carry = super()._reset_carry(model, data, carry)
         # Control reset changes ctrl after initial-state/randomization forward.
         # IMUs must describe the initialized length commands, not ctrl=0.
@@ -610,6 +661,9 @@ class LYTRobot(LocoEnv):
         return Mjx.mjx_set_sim_state_from_traj_data(data, traj_data, carry)
 
     def create_dataset(self, rng_key=None):
+        if self.reference_config.get("recorded_commands", False):
+            from .command_reference import command_dataset
+            return command_dataset(self, rng_key)
         full_dim = self.info.observation_space.shape[0]
         indices = self.obs_container.get_obs_ind_by_group("discriminator")
         feature = self.obs_container["amp_features"]
@@ -653,7 +707,12 @@ class LYTRobot(LocoEnv):
                     clip_q, clip_v, _ = load_clip(
                         path, self.model, self.dt, self.reference_clip_to_joint_limits,
                         preserve_root_xy_velocity=True, clip_index=clip_index)
-                    clips.append((clip_q, clip_v, False, None, nominal_speed))
+                    straight_speed = None
+                    if (self.reference_config.get("recorded_commands", False)
+                            and path.stem in ("B3_walk", "walk_1p0_straight")):
+                        duration = (len(clip_q)-1)*self.dt
+                        straight_speed = float(np.linalg.norm(clip_q[-1, :2]-clip_q[0, :2]))/duration
+                    clips.append((clip_q, clip_v, False, straight_speed, nominal_speed))
         for q, v, loop, clip_speed, demonstrated_speed in clips:
             frame_count = len(q)
             count = frame_count if loop else frame_count-1
@@ -678,7 +737,8 @@ class LYTRobot(LocoEnv):
             elif recorded_walking:
                 if self.reference_expert_paths:
                     # Prepared clips already have consistent timestamps, poses and velocities.
-                    rates = np.ones((1, len(selected)))
+                    rates = (rng.uniform(*(speed_range/clip_speed), size=(1, len(selected)))
+                             if clip_speed is not None else np.ones((1, len(selected))))
                 else:
                     rates = rng.uniform(*walking_rate_range, size=(1, len(selected)))
                 phase_rates = rates

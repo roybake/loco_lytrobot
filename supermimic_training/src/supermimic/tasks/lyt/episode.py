@@ -60,6 +60,17 @@ def limit_velocity(target, cfg):
   return torch.stack((speed, torch.zeros_like(speed), turn.clamp(-limit, limit)), -1)
 
 
+def slew_speed(speed, target, cfg):
+  delta = cfg.acceleration * cfg.dt
+  ramp = speed + (target - speed).clamp(-delta, delta)
+  ramp = torch.where((target - speed).abs() <= delta, target, ramp)
+  return torch.where(
+    (speed < cfg.walking_speed[0]) & (target > 0),
+    target.clamp(max=cfg.walking_speed[0]),
+    ramp,
+  )
+
+
 def slew_velocity(current, target, cfg):
   target = limit_velocity(target, cfg)
   speed, turn = current[:, 0], current[:, 2]
@@ -67,16 +78,8 @@ def slew_velocity(current, target, cfg):
   speed_target = torch.where(
     turn != 0, goal_speed.clamp(max=cfg.max_turn_speed), goal_speed
   )
-  speed_delta, turn_delta = cfg.acceleration * cfg.dt, cfg.yaw_acceleration * cfg.dt
-  next_speed = speed + (speed_target - speed).clamp(-speed_delta, speed_delta)
-  next_speed = torch.where(
-    (speed_target - speed).abs() <= speed_delta, speed_target, next_speed
-  )
-  next_speed = torch.where(
-    (speed < cfg.walking_speed[0]) & (goal_speed > 0),
-    torch.minimum(goal_speed, torch.full_like(goal_speed, cfg.walking_speed[0])),
-    next_speed,
-  )
+  next_speed = slew_speed(speed, speed_target, cfg)
+  turn_delta = cfg.yaw_acceleration * cfg.dt
   turn_target = torch.where(next_speed <= cfg.max_turn_speed, goal_turn, 0.0)
   next_turn = turn + (turn_target - turn).clamp(-turn_delta, turn_delta)
   next_turn = torch.where(

@@ -38,7 +38,7 @@ def main(*, terrain=False):
     parser.error("Training requires a CUDA GPU")
   device = setup_device(args.device)
   torch.cuda.set_device(device)
-  checkpoint = read_checkpoint(args.resume) if args.resume else None
+  checkpoint = read_checkpoint(args.resume, for_resume=True) if args.resume else None
   if checkpoint and "episode_return_smoothed" not in checkpoint:
     parser.error(
       "This checkpoint predates the aligned training recipe; start a new run."
@@ -49,7 +49,7 @@ def main(*, terrain=False):
       TrainingConfig(**checkpoint["training"]),
     )
     if checkpoint
-    else load_config(args.config or ROOT / "config.toml")
+    else load_config(args.config or ROOT / "config.toml", terrain=terrain)
   )
   if checkpoint and (robot.terrain is not None) != terrain:
     parser.error(
@@ -75,10 +75,10 @@ def main(*, terrain=False):
     runner.restore(checkpoint)
     source = args.resume / "latest.pt" if args.resume.is_dir() else args.resume
     previous_best = source.parent / "best.pt"
-    score_key = "route_score" if terrain else "episode_return_smoothed"
+    score_key = "gait_score" if runner.style else "episode_return_smoothed"
     best_score = checkpoint.get(score_key)
     if previous_best.is_file() and previous_best != source:
-      best = read_checkpoint(previous_best)
+      best = read_checkpoint(previous_best, for_resume=True)
       score = best.get(score_key)
       if (
         score is not None
@@ -90,6 +90,7 @@ def main(*, terrain=False):
     if best_score is not None:
       shutil.copy2(source, output / "best.pt")
       runner.best_score = best_score
+      runner.gait_qualified = runner.style is not None
     del checkpoint
   runner.run()
 

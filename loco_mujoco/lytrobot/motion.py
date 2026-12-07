@@ -228,9 +228,10 @@ def make_trajectory(model, task, dt, reference=None):
                                   offset=(root_x_offset, 0.0, 0.0),
                                   preserve_root_xy_velocity=(task == "amp"),
                                   knee_flexion_slowdown=reference.get("knee_flexion_slowdown"),
-                                  loop=(task == "amp"))
+                                  loop=(task == "amp" and not reference.get("recorded_commands", False)))
         report["root_x_offset_m"] = root_x_offset
-        report["actuators"] = audit_actuators(model, q, v)
+        if not reference.get("recorded_commands", False):
+            report["actuators"] = audit_actuators(model, q, v)
         qs.append(q); vs.append(v); split.append(split[-1] + len(q))
         reports.append({"terrain": kind, **report})
     info = TrajectoryInfo([model.joint(i).name for i in range(model.njnt)],

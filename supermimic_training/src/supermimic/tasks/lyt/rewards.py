@@ -2,8 +2,9 @@ import torch
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul
 from torch import nn
 
-from .config import step_length
 from .contact import CONTACT_SPEED_SCALE, ContactSlip, support_score
+from .episode import yaw_rotation
+from .policy import heading as pelvis_heading
 from .robot import FEET, TRACKED
 
 TORQUE_SCALE = 100.0
@@ -16,10 +17,11 @@ class WalkingReward(nn.Module):
     super().__init__()
     self.cfg, self.robot_cfg, self.dt = cfg.reward, cfg, cfg.dt
     self.tracking = tracking
+    self.command_tracking = tracking and terrain is None
     self.terrain = terrain
     self.num_joints = len(joint_names)
     self.measurement_dim = self.num_joints + 10
-    self.state_dim = self.num_joints + 24
+    self.state_dim = self.num_joints + (14 if tracking else 24)
     model, device = env.sim.mj_model, env.device
     names = [
       f"{joint}_{side}"
@@ -139,7 +141,7 @@ class WalkingReward(nn.Module):
     initial = torch.cat(
       (
         local.flatten(1),
-        local.flatten(1),
+        local.new_zeros((env.num_envs, 2)) if self.tracking else local.flatten(1),
         robot.joint_vel,
       ),
       -1,
@@ -174,14 +176,25 @@ class WalkingReward(nn.Module):
       turn,
       speed,
     ) = targets[:9]
-    old_local, old_ref_feet, old_joint_vel = previous.split(
-      (12, 12, self.num_joints), dim=-1
+    old_local, gait_state, old_joint_vel = previous.split(
+      (12, 2 if self.tracking else 12, self.num_joints), dim=-1
     )
     old_local = old_local.reshape(-1, 4, 3)
-    old_ref_feet = old_ref_feet.reshape(-1, 4, 3)
-    ref_foot_vel = (ref_feet - old_ref_feet) / self.dt
+    ref_foot_vel = (
+      targets[14]
+      if self.tracking
+      else (ref_feet - gait_state.reshape(-1, 4, 3)) / self.dt
+    )
+    next_gait_state = ref_feet.flatten(1)
     velocity = (local - old_local) / self.dt
-    relative = quat_mul(quat_inv(ref_quat), aux[..., 3:7])
+    reference_yaw = pelvis_heading(ref_quat)
+    actual_yaw = pelvis_heading(aux[..., 3:7])
+    orientation_target = (
+      quat_mul(yaw_rotation(actual_yaw - reference_yaw), ref_quat)
+      if self.command_tracking
+      else ref_quat
+    )
+    relative = quat_mul(quat_inv(orientation_target), aux[..., 3:7])
     angle = 2 * torch.atan2(relative[..., 1:].norm(dim=-1), relative[..., 0].abs())
     orientation = torch.exp(-angle.square() / 0.35**2)
     height = torch.exp(-(aux[..., 2] - ref_height).square() / 0.09**2)
@@ -192,7 +205,26 @@ class WalkingReward(nn.Module):
     horizontal_error = linear_velocity[..., :2] - ref_linear[..., :2]
     linear_error = linear_velocity - ref_linear
     angular_error = angular_velocity - ref_angular
-    if self.tracking:
+    if self.command_tracking:
+      # Local pose/foot imitation supplies style; the independent command
+      # controls speed and heading without warping planted reference feet.
+      direction_yaw = torch.where(targets[12], actual_yaw, heading)
+      direction = torch.stack((direction_yaw.cos(), direction_yaw.sin()), -1)
+      horizontal_error = linear_velocity[..., :2] - speed[:, None] * direction
+      heading_error = torch.atan2(
+        (heading - actual_yaw).sin(), (heading - actual_yaw).cos()
+      )
+      turn_limit = self.robot_cfg.yaw_rate * (
+        speed / self.robot_cfg.max_turn_speed
+      ).clamp(0, 1)
+      desired_turn = (2 * heading_error).clamp(-turn_limit, turn_limit)
+      linear_error = torch.cat(
+        (horizontal_error, linear_velocity[..., 2:] - ref_linear[..., 2:]), -1
+      )
+      angular_target = quat_apply(yaw_rotation(actual_yaw - reference_yaw), ref_angular)
+      angular_target = torch.cat((angular_target[..., :2], desired_turn[..., None]), -1)
+      angular_error = angular_velocity - angular_target
+    elif self.tracking:
       direction = torch.stack((heading.cos(), heading.sin()), -1)
       horizontal_error = linear_velocity[..., :2] - speed[:, None] * direction
       desired_turn = ref_angular[..., 2]
@@ -245,23 +277,27 @@ class WalkingReward(nn.Module):
     joint_error = (
       joint_pos[..., self.joint_indices] - ref_joints[..., self.joint_indices]
     )
-    pose_error = (joint_error.square() * self.joint_weights).sum(
+    # Score each leg separately so matching one side cannot hide the other.
+    leg_weights = self.joint_weights.reshape(2, -1)
+    pose_error = (joint_error.square().reshape(-1, 2, 7) * leg_weights).sum(
       -1
-    ) / self.joint_weights.sum()
+    ) / leg_weights.sum(-1)
     joint_velocity_error = (
       joint_vel[..., self.joint_indices] - ref_joint_vel[..., self.joint_indices]
     )
-    velocity_error = (joint_velocity_error.square() * self.joint_weights).sum(
-      -1
-    ) / self.joint_weights.sum()
-    pose = 0.7 * torch.exp(-pose_error / 0.28**2) + 0.3 * torch.exp(
-      -pose_error / 0.1**2
-    )
-    foot_error = (local - ref_feet).square().mean((-1, -2))
+    velocity_error = (
+      joint_velocity_error.square().reshape(-1, 2, 7) * leg_weights
+    ).sum(-1) / leg_weights.sum(-1)
+    pose = (
+      0.7 * torch.exp(-pose_error / 0.28**2) + 0.3 * torch.exp(-pose_error / 0.1**2)
+    ).mean(-1)
+    joint_velocity = torch.exp(-velocity_error / 4.0**2).mean(-1)
+    foot_error = (local - ref_feet).reshape(-1, 2, 2, 3).square().mean((-1, -2))
     # The wide term keeps a gradient toward the recorded stride while steps are short.
-    foot = 0.5 * torch.exp(-foot_error / FOOT_POSITION_SIGMA**2) + 0.5 * torch.exp(
-      -foot_error / FOOT_WIDE_SIGMA**2
-    )
+    foot = (
+      0.5 * torch.exp(-foot_error / FOOT_POSITION_SIGMA**2)
+      + 0.5 * torch.exp(-foot_error / FOOT_WIDE_SIGMA**2)
+    ).mean(-1)
     geom_contact = (
       measurements[..., self.num_joints : self.num_joints + 4]
       .clamp(0, 1)
@@ -317,13 +353,10 @@ class WalkingReward(nn.Module):
       - cfg.forward_velocity_deficit_penalty_coef * deficit
       - cfg.forward_velocity_excess_penalty_coef * excess
     )
-    if self.tracking:
-      # Turns follow recorded joint, root and foot motion without a forward-speed objective.
-      forward_reward = torch.where(targets[12], 0.0, forward_reward)
     reward = (
       0.05
       + cfg.reference_joint_position_reward_coef * pose
-      + cfg.reference_joint_velocity_reward_coef * torch.exp(-velocity_error / 4.0**2)
+      + cfg.reference_joint_velocity_reward_coef * joint_velocity
       + 0.75 * height
       + 0.9 * orientation
       + cfg.reference_root_velocity_reward_coef * root_velocity
@@ -332,7 +365,7 @@ class WalkingReward(nn.Module):
       + cfg.foot_vel_reward_coef * swing
       + cfg.stance_foot_reward_coef * stance
       + cfg.contact_reward_coef * contact_match
-      + 0.45
+      + cfg.reference_distal_velocity_reward_coef
       * torch.exp(
         -joint_velocity_error[..., self.distal_indices].square().mean(-1) / 2.0**2
       )
@@ -350,37 +383,51 @@ class WalkingReward(nn.Module):
       - cfg.forward_progress_termination_penalty * stalled
     )
     if self.tracking:
-      # Score the leading foot at its own touchdown, independent of the clip clock.
-      # Heel/toe rollover on a planted foot is not a new step.
+      ref_marker_height, ref_lead, has_landing, same_step = targets[15:19]
+      root_quat = aux[:, None, 3:7].expand(-1, 4, -1)
+      markers = aux[:, None, :3] + quat_apply(root_quat, local)
+      marker_height = markers[..., 2]
+      if self.terrain is not None:
+        marker_height = marker_height - self.terrain.height(markers[..., :2])
+      height_error = (marker_height - ref_marker_height).reshape(-1, 2, 2)
+      height_score = torch.exp(
+        -height_error.square() / cfg.swing_height_sigma_m**2
+      ).mean(-1)
+      swinging = 1 - expected
+      lift = (height_score * swinging).sum(-1) / swinging.sum(-1).clamp_min(1)
+
+      yaw = pelvis_heading(aux[:, 3:7])
+      forward_axis = torch.stack((yaw.cos(), yaw.sin()), -1)
+      right_lead = ((markers[:, 0, :2] - markers[:, 2, :2]) * forward_axis).sum(-1)
+      lead = torch.stack((right_lead, -right_lead), -1)
+      length_score = torch.exp(-((lead - ref_lead) / cfg.step_length_sigma_m).square())
       touchdown = (contact - previous_contact.detach()).clamp_min(0)
-      foot_delta = quat_apply(aux[..., 3:7], local[:, 0] - local[:, 2])
-      span = (foot_delta[:, :2] * direction).sum(-1)
-      lead = torch.stack((span, -span), -1)
-      # A landing is short relative to the step length the commanded speed calls for.
-      required = (cfg.min_landing_fraction * step_length(target_speed))[:, None]
-      shortfall = (1 - lead / required).clamp(0, 2)
-      # dt integrates the reward rate. Each short landing incurs one event cost.
-      short_steps = (touchdown * shortfall.square()).sum(-1)
+      # Hold the measured landing score, paying per second of reference single
+      # support, not per contact edge. Extra touchdowns cannot accumulate bonuses.
+      next_gait_state = (
+        torch.lerp(gait_state * same_step, length_score, touchdown) * has_landing
+      )
+      support_phase = expected * swinging.flip((-1,))
+      step_score = (next_gait_state * contact * support_phase).sum(-1)
+      if self.command_tracking:
+        ref_axis = torch.stack((reference_yaw.cos(), reference_yaw.sin()), -1)
+        ref_delta = quat_apply(ref_quat, ref_feet[:, 0] - ref_feet[:, 2])
+        span_error = right_lead - (ref_delta[:, :2] * ref_axis).sum(-1)
+        single_support = (
+          contact * (1 - contact.flip((-1,))) * support_phase
+        ).sum(-1)
+        swing_span = torch.exp(-(span_error / cfg.step_length_sigma_m).square())
+        step_score = 0.5 * (step_score + swing_span * single_support * (speed > 0))
       reward = (
-        reward - targets[13] * cfg.short_step_penalty_coef * short_steps / self.dt
+        reward
+        + cfg.swing_height_reward_coef * lift
+        + cfg.step_length_reward_coef * step_score
       )
     upright = 1 - 2 * aux[..., 4:6].square().sum(-1)
     root_height = aux[..., 2]
     if self.terrain is not None:
       root_height = root_height - self.terrain.height(aux[..., :2])
     fallen = (root_height < 0.45) | (root_height > 1.55) | (upright < 0.45)
-    if self.terrain is not None:
-      target, distance_before, arrival_bonus = targets[14:17]
-      distance = (target - aux[..., :2]).norm(dim=-1)
-      approach = (distance_before - distance) / self.dt
-      reward = reward + approach.clamp(-1, 1)
-      # Rewards are integrated over dt. Pay each arrival once, including the terminal step.
-      arrived = (
-        (distance <= self.terrain.goal_radius)
-        & ~fallen
-        & ~self.terrain.outside(aux[..., :2])
-      )
-      reward = reward + arrived * (1 - stalled) * arrival_bonus / self.dt
     valid = (
       torch.isfinite(aux).all(-1)
       & torch.isfinite(joint_pos).all(-1)
@@ -392,7 +439,7 @@ class WalkingReward(nn.Module):
     state = torch.cat(
       (
         local.flatten(1),
-        ref_feet.flatten(1),
+        next_gait_state,
         joint_vel,
       ),
       -1,

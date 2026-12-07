@@ -7,6 +7,8 @@ import torch
 from torch import nn
 
 from .config import ROOT
+from .episode import slew_speed
+from .policy import FORMAT, flat_policy_command
 from .robot import IMUS, TendonSensors, build_model
 
 
@@ -15,12 +17,15 @@ class TendonController(nn.Module):
     super().__init__()
     self.actor, self.cfg, self.io = actor, robot, io
     self.frame_width = io.frame_dim
-    self.state_width = (robot.history + 1) * self.frame_width
+    self.ramp = actor.policy_format == FORMAT
+    self.state_width = (robot.history + 1) * self.frame_width + int(self.ramp)
 
   def forward(self, imu, tendon_lengths_m, command, reset, state_in):
     f = self.frame_width
     previous = state_in[:, :f]
-    history = state_in[:, f:].reshape(-1, self.cfg.history, f)
+    history = state_in[:, f : f * (1 + self.cfg.history)].reshape(
+      -1, self.cfg.history, f
+    )
     applied = torch.where(
       reset[:, None],
       self.io.normalize_lengths(tendon_lengths_m).clamp(-1, 1),
@@ -34,11 +39,17 @@ class TendonController(nn.Module):
     history = torch.cat((history[:, 1:], frame[:, None]), 1)
     history = torch.where(reset[:, None, None], frame[:, None], history)
 
+    if self.ramp:
+      previous_speed = torch.where(reset, 0.0, state_in[:, -1])
+      speed = slew_speed(previous_speed, command[:, 0], self.cfg)
+      command = flat_policy_command(speed, command[:, 0], command[:, 2])
     target = self.actor.act(history, command)
     applied = self.io.applied(target, applied)
     # Save this measurement with the newly applied command for the next tick.
     previous = torch.cat((frame[:, : -self.io.actuators], applied), -1)
     state_out = torch.cat((previous, history.flatten(1)), -1)
+    if self.ramp:
+      state_out = torch.cat((state_out, speed[:, None]), -1)
     return self.io.lengths(applied), state_out
 
 
@@ -78,7 +89,7 @@ def export_controller(directory, actor, robot):
     "actuator_names": [model.actuator(i).name for i in range(model.nu)],
     "imu_units": ["m/s^2", "rad/s"],
     "imu_acceleration": "specific force including gravity, in each sensor's model frame",
-    "command": ["straight_speed_mps", "turn_mode", "heading_error_rad"],
+    "command": ["walking_speed_mps", "turn_mode", "heading_error_rad"],
     "output_unit": "m",
     "control_ranges_m": model.actuator_ctrlrange.tolist(),
     "walking_speed_max": robot.walking_speed[1],

@@ -1,0 +1,130 @@
+"""Shared walking task. Command AMP scores swing motion; SuperMimic tracks B3 strides."""
+
+
+def reward_components(task, style, task_scale, style_weight):
+  return (1 - style_weight) * task_scale * task, style_weight * style
+
+
+def style_reward(logits, xp):
+  return xp.clip(1 - 0.25 * (logits - 1) ** 2, 0.0, None)
+
+
+def task_reward(
+  cfg,
+  xp,
+  *,
+  dt,
+  target,
+  heading,
+  yaw_rate,
+  max_turn_speed,
+  max_yaw_rate,
+  pelvis_yaw,
+  upright,
+  velocity_xy,
+  angular_z,
+  world,
+  contact,
+  applied,
+  effort,
+  impact,
+  stalled,
+  fallen,
+  valid,
+  preferred,
+  cycle_similarity,
+  previous,
+  distal,
+):
+  """All vectors have trailing feature axes; world and previous feet are in metres."""
+  old_world, old_action, old_air, old_lead, old_age = previous
+  direction = xp.stack((xp.cos(heading), xp.sin(heading)), axis=-1)
+  forward = (velocity_xy * direction).sum(axis=-1)
+  weight = xp.clip(target / 0.6, 0.0, 1.0)
+  sigma = cfg.standing_velocity_tracking_sigma + weight * (
+    cfg.forward_velocity_tracking_sigma - cfg.standing_velocity_tracking_sigma
+  )
+  speed = xp.exp(
+    -((velocity_xy - target[..., None] * direction) ** 2).sum(axis=-1) / sigma**2
+  )
+  progress = xp.where(
+    target > 0,
+    xp.clip(
+      xp.minimum(forward, target)
+      / xp.clip(target, cfg.standing_velocity_tracking_sigma, None),
+      -1.0,
+      1.0,
+    ),
+    0.0,
+  )
+  orientation = xp.exp(-2 * xp.clip(1 - upright, 0.0, None) / 0.35**2)
+  stability = xp.sqrt(orientation)
+  error = heading - pelvis_yaw
+  limit = max_yaw_rate * xp.clip(target / max_turn_speed, 0.0, 1.0)
+  desired = xp.clip(
+    yaw_rate + 2 * xp.arctan2(xp.sin(error), xp.cos(error)), -limit, limit
+  )
+  turn = xp.exp(-(((angular_z - desired) / 0.35) ** 2))
+  vel = (world - old_world) / dt
+  feet = xp.maximum(contact[..., ::2], contact[..., 1::2])
+  down = (feet > 0) & (old_air >= 0.04)
+  air = xp.where(feet > 0, 0.0, old_air + dt)
+  span = ((world[..., 0, :2] - world[..., 2, :2]) * direction).sum(axis=-1)
+  lead = xp.stack((span, -span), axis=-1)
+  straight = (target > 0) & (xp.abs(yaw_rate) < 0.1)
+  landing = xp.where(down & straight[..., None], lead, old_lead)
+  age = xp.where(straight[..., None], xp.where(down, 0.0, old_age + dt), 100.0)
+  stance_scores = xp.exp(
+    -(vel[..., :2] ** 2).sum(axis=-1) / cfg.stance_foot_vel_sigma**2
+  )
+  stance = (stance_scores * contact).sum(axis=-1) / xp.clip(
+    contact.sum(axis=-1), 1.0, None
+  )
+  support = stance_scores * contact
+  support = xp.maximum(support[..., ::2], support[..., 1::2])
+  if cycle_similarity is not None:
+    stance = weight * stance + (1 - weight) * xp.minimum(
+      support[..., 0], support[..., 1]
+    )
+  step = 0.0
+  if cfg.step_length_reward_coef > 0:
+    valid_age = age <= (2 * preferred / xp.clip(target, 0.6, None))[..., None]
+    lengths = xp.exp(
+      -(((landing - preferred[..., None]) / cfg.step_length_sigma_m) ** 2)
+    )
+    landed = (lengths * valid_age).mean(axis=-1) * straight
+    if cycle_similarity is None:
+      other = xp.stack((support[..., 1], support[..., 0]), axis=-1)
+      swing = (vel[..., ::2, :2] * direction[..., None, :]).sum(axis=-1)
+      swing = (
+        (1 - feet)
+        * other
+        * xp.clip(swing / xp.clip(target, 0.6, None)[..., None], 0.0, 1.0)
+      )
+      step = 0.5 * (landed + weight * swing.sum(axis=-1)) * stability
+    else:
+      step = weight * stability * (0.25 * landed + 0.75 * straight * cycle_similarity)
+  delta = (applied - old_action) ** 2
+  reward = (
+    0.05
+    + 0.9 * orientation
+    + cfg.forward_velocity_reward_coef * speed * stability
+    + cfg.forward_progress_reward_coef
+    * (xp.clip(progress, None, 0.0) + xp.clip(progress, 0.0, None) * stability)
+    - cfg.forward_velocity_deficit_penalty_coef
+    * xp.clip((target - forward) / sigma, 0.0, None)
+    - cfg.forward_velocity_excess_penalty_coef
+    * xp.clip((forward - target) / sigma, 0.0, None)
+    + 1.5 * turn * stability
+    + cfg.stance_foot_reward_coef * stance
+    - cfg.torque_penalty_coef * effort
+    - cfg.action_rate_penalty_coef * delta.mean(axis=-1)
+    - cfg.distal_action_rate_penalty_coef * delta[..., distal].mean(axis=-1)
+    - cfg.foot_impact_penalty_coef * impact
+    + cfg.step_length_reward_coef * step
+    - cfg.forward_progress_termination_penalty * stalled
+  )
+  reward = xp.where(
+    valid & xp.isfinite(reward), reward - cfg.fall_penalty * fallen, -cfg.fall_penalty
+  )
+  return reward, (world, applied, air, landing, age)

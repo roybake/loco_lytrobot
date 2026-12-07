@@ -6,7 +6,6 @@ from torch import nn
 
 from .config import ROOT
 from .episode import yaw_rotation
-from .policy import heading
 
 
 class TerrainGeometry(nn.Module):
@@ -61,12 +60,6 @@ class TerrainGeometry(nn.Module):
       )
     if cfg.spawn_inset >= float(size[:2].min()):
       raise ValueError("Terrain spawn inset must fit inside the green rectangle")
-    x, y = torch.meshgrid(
-      torch.linspace(-0.8, 0.8, 5, device=device),
-      torch.linspace(-0.5, 0.5, 5, device=device),
-      indexing="ij",
-    )
-    self.register_buffer("scan_offsets", torch.stack((x, y), -1).reshape(-1, 2))
 
   def height(self, xy):
     xy = torch.nan_to_num(xy, nan=0.0, posinf=1e6, neginf=-1e6)
@@ -98,21 +91,6 @@ class TerrainGeometry(nn.Module):
 
   def outside(self, xy):
     return ((xy - self.origin[:2]).abs() > self.extent).any(-1)
-
-  def scan(self, aux):
-    yaw = heading(aux[..., 3:7])
-    x, y = self.scan_offsets.unbind(-1)
-    points = (
-      torch.stack(
-        (
-          yaw.cos()[..., None] * x - yaw.sin()[..., None] * y,
-          yaw.sin()[..., None] * x + yaw.cos()[..., None] * y,
-        ),
-        -1,
-      )
-      + aux[..., None, :2]
-    )
-    return self.height(points) - aux[..., 2:3]
 
   def sample_start(self, count):
     xy = 2 * torch.rand((count, 2), device=self.centers.device) - 1

@@ -7,7 +7,7 @@ from scipy.sparse import csr_matrix, eye, hstack, vstack
 from scipy.sparse.linalg import lsmr
 from scipy.spatial.transform import Rotation, Slerp
 
-from .config import FAST_WALK_REFERENCE, ROOT, STRIDE_SPEEDS, stride_reference
+from .config import training_motion_paths
 from .episode import ground_height
 from .robot import FEET, build_model
 
@@ -112,7 +112,7 @@ def align_root_to_support(model, poses, dt):
   return poses.astype(np.float32), velocities.astype(np.float32)
 
 
-def resample_clip(model, names, poses, velocities, hz, dt):
+def resample_clip(model, names, poses, velocities, hz, dt, *, include_endpoint=True):
   if names[0] != "root" or len(names) != len(set(names)):
     raise ValueError("Reference requires a free root and unique joint names")
   if (
@@ -137,7 +137,12 @@ def resample_clip(model, names, poses, velocities, hz, dt):
     elif not name.startswith("mtp_angle_"):
       raise ValueError(f"Reference is missing joint {name}")
   times = np.arange(len(q)) / hz
-  ticks = np.minimum(np.arange(int(np.ceil(times[-1] / dt - 1e-9)) + 1) * dt, times[-1])
+  count = (
+    np.ceil(times[-1] / dt - 1e-9)
+    if include_endpoint
+    else np.floor(times[-1] / dt + 1e-9)
+  )
+  ticks = np.minimum(np.arange(int(count) + 1) * dt, times[-1])
   rotations = Rotation.from_quat(q[:, [4, 5, 6, 3]])
   q = interp1d(times, q, axis=0)(ticks)
   q[:, 3:7] = Slerp(times, rotations)(ticks).as_quat()[:, [3, 0, 1, 2]]
@@ -167,24 +172,13 @@ def resample_clip(model, names, poses, velocities, hz, dt):
 
 def prepare_motions(cfg, output):
   model = build_model(cfg)
-  path = ROOT / cfg.reference_path
   output = Path(output)
   output.mkdir(parents=True, exist_ok=True)
-  sources = sorted(path.glob("*.npz")) if path.is_dir() else [path]
-  if not sources:
-    raise ValueError(f"No reference motions found in {path}")
-  if path.is_dir():
-    strides = [stride_reference(speed) for speed in STRIDE_SPEEDS]
-    missing = [str(source) for source in strides if not source.is_file()]
-    if missing:
-      raise FileNotFoundError(
-        f"Missing stride references, run prepare_strides.py first: {missing[0]}"
-      )
-    sources.append(FAST_WALK_REFERENCE)
-    sources.extend(strides)
   targets = []
   joint_names = np.asarray([model.joint(i).name for i in range(1, model.njnt)])
-  for source_path in sources:
+  for source_path in training_motion_paths(
+    cfg.reference_path, terrain=cfg.terrain is not None
+  ):
     with np.load(source_path, allow_pickle=True) as source:
       q, v = resample_clip(
         model,
@@ -193,6 +187,7 @@ def prepare_motions(cfg, output):
         source["qvel"],
         float(source["frequency"]),
         cfg.dt,
+        include_endpoint=cfg.terrain is not None,
       )
     rotation = Rotation.from_quat(q[:, [4, 5, 6, 3]])
     target = output / source_path.name

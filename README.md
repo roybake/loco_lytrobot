@@ -45,7 +45,7 @@ cd /home/yeah/code/loco-mujoco/supermimic_training
 # 自动评估并保存视频
 uv run --locked python evaluate.py "supermimic_training/runs/1124-14:08/best.pt" --video "supermimic_training/runs/1124-14:08/best.pt"
 uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
-  "supermimic_training/runs/1202-17:38/best.onnx" --keyboard
+  "supermimic_training/runs/1206-23:01/best.pt" --keyboard
 
 ```
 
@@ -54,7 +54,7 @@ cd /home/yeah/code/loco-mujoco/supermimic_training
 uv run --locked python evaluate.py terrain_runs/训练目录/latest.pt --keyboard
 
 ```
-## 转身、变速与停车站立：0–1.4 m/s
+## 转身、变速与停车站立：0–1.0 m/s
 
 ### 训练
 
@@ -62,72 +62,10 @@ uv run --locked python evaluate.py terrain_runs/训练目录/latest.pt --keyboar
 cd /home/yeah/code/loco-mujoco
 .venv/bin/python scripts/train.py --config amp_command
 ```
-
-键盘和训练命令允许目标速度直接从 0 跳到 0.6 m/s；参考步态由
-`walking_commands.walk_transition_time`（默认 0.5 秒）从站立姿态逐渐过渡到
-步态，起步相位选在参考轨迹的双脚支撑帧，避免站立到行走时向前跳一步。
-
-`amp_command` 自带单次训练内部的自动课程，仍然只需要这一条命令。训练会依次
-经历站立、低速行走、全速行走三个阶段，达到当前阶段标准后自动进入下一阶段：
-
-```yaml
-# configs/amp_command.yaml
-curriculum:
-  stages:
-    - stand       # 只练稳定站立，最多 300M 步
-    - low_speed   # 0.6-1.0 m/s，最多 600M 步
-    - full_speed  # 0.6-1.4 m/s 和完整域随机化
-```
-
-阶段判定在每个检查点统计一次，并连续 3 个检查点满足才算达标：
-
-| 阶段 | 达标条件 |
-| --- | --- |
-| stand | 存活率 ≥ 95% |
-| low_speed | 存活率 ≥ 90%、平均速度误差 ≤ 0.15 m/s |
-
-每个阶段还有 `min_updates` 和 `max_timesteps`，避免刚开始统计波动或无限停留。
-达到 `max_timesteps` 仍未达标时会记录日志并进入下一阶段。所有阶段保存在同一个
-run 目录，`best.pt` 是当前阶段最佳模型，切阶段时旧的最佳模型会保存为
-`best_stage_<阶段号>.pt`。
-
-训练日志和 `metrics.jsonl` 中会记录：
-
-```text
-task_stage
-task_stage_start
-task_curriculum_check
-survival_rate
-mean_speed_error
-```
-
-续训同样只使用这一个配置：
-
-```bash
-.venv/bin/python scripts/train.py --resume runs/amp_command/<timestamp>
-```
-
-### 参考动作噪声和域随机化
-
-`amp_command` 使用 `lytrobot-amp` 的域随机化范围：身体质量 0.85–1.15 倍、骨盆负载 0–3 kg、
-地面摩擦系数 0.55–1.40、重力 9.75–9.85 m/s²、腱长指令缩放 0.95–1.05 倍、
-归一化传感器噪声标准差 0.02、动作噪声标准差 0.01、物理控制延迟 2–5 ms。
-随机三维推力大小为 0–80 N，间隔 25–100 个控制步，持续 2–8 个控制步。
-质量、负载、摩擦、重力和腱长缩放在各并行环境重置时分别采样。
-`amp_command` 默认对 AMP 专家动作数据加入零均值高斯噪声：关节姿态标准差 0.01 rad、速度标准差 0.02 rad/s。
-加噪在速度和站姿变换之后进行，包含零速站立样本；关节位置限制在模型允许范围内，再重新计算脚部运动学特征。
-噪声在每次启动训练生成专家数据集时采样；奖励和控制器沿用原参考轨迹。
-
-自动课程的 `stand` 阶段关闭域随机化，`low_speed` 阶段使用较小的质量、负载、摩擦和推力范围；
-进入 `full_speed` 阶段后恢复上面的完整域随机化。
-
-停车站立改变了速度范围和控制参考约定，需要使用上面的训练命令重新训练。
-
 ### MuJoCo 键盘控制
 
 ```bash
-cd /home/yeah/code/loco-mujoco
-.venv/bin/python scripts/evaluate.py runs/amp_command/1118-17:30/best.onnx --terrain flat --keyboard --no-video
+.venv/bin/python scripts/evaluate.py "runs/amp_command/1204-16:42/best.onnx" --terrain flat --keyboard
 ```
 
 点击 MuJoCo 窗口使其获得焦点后操作，初始零速站立：

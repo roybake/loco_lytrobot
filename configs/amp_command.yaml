@@ -1,159 +1,100 @@
-# 未列参数沿用 configs/base.yaml。
-
 algorithm: amp
-run_task: amp_command # 输出目录名
-checkpoint_updates: 10 # 与 500 次更新的评估周期对齐
+run_task: amp_command
+checkpoint_updates: 10
 
-# 单次训练内部的自动课程：达到当前阶段标准后自动进入下一阶段。
-curriculum:
-  enabled: true
-  consecutive_checks: 3 # 连续多少个检查点满足条件才算达标
-  stages:
-    - name: low_speed # 阶段 1：每回合先站立，再以 0.6-1.0 m/s 起步直行
-      max_timesteps: 2000000000
-      overrides:
-        environment:
-          target_speed: 1.0
-          walking_commands:
-            walking_speed_range: [0.6, 1.0]
-            max_yaw_rate: 0.0
-          sensors:
-            speed_range: [0.0, 1.0]
-          randomization:
-            enabled: false
-      success:
-        min_updates: 800
-        min_survival_rate: 0.90
-        max_speed_error: 0.15 # 平均指令速度误差，m/s
-        consecutive_checks: 3
-
-    - name: full_speed # 阶段 2：全速直行、减速与停车
-      max_timesteps: 2000000000
-      overrides:
-        environment:
-          walking_commands:
-            max_yaw_rate: 0.0
-          randomization:
-            enabled: false
-      success:
-        min_updates: 800
-        min_survival_rate: 0.90
-        max_speed_error: 0.15
-        consecutive_checks: 3
-
-    - name: full_control # 阶段 3：转向与完整域随机化
-      max_timesteps: 3000000000
-      overrides: {}
-      success: null
-
-wandb:
-  smoothing_window_updates: 20 # 每个环境累计 6.4 秒（20 × 32 × 0.01s）
 environment:
   task: amp
   collision: mesh
-  reward_type: LYTReferenceWalkingReward
-  target_speed: 1.0 # 默认目标速度，m/s
-  horizon: 3000 # 回合步数，30 秒，覆盖全速行走、减速和停车
-  walking_commands: # 速度与转向
-    initial_stand_time: 1.0 # 训练每回合先静止站立，再按速度指令起步，秒
-    walk_transition_time: 0.5 # 从双脚支撑相位平滑进入参考步态
-    walking_speed_range: [0.6, 1.4] # 起步指令从下限开始，随后按加速度变速，停车时减速至 0
-    resample_time: [4.0, 8.0] # 达标后保持时间，秒
-    acceleration: 0.2 # 加减速度，m/s²
-    max_yaw_rate: 0.6 # 最大转向速度，rad/s
-    max_turn_speed: 0.8 # 转向速度上限，m/s
-    yaw_acceleration: 1.2 # 转向加速度，rad/s²
-  sensors: # 传感器
-    history_steps: 16 # 100 Hz 下含当前帧，历史跨度 150 ms
-    speed_range: [0.0, 1.4] # 含停车的指令范围，m/s
-    include_tendon_velocity: true # 加入腱速观测
-    tendon_velocity_scale: 1.0 # 腱速归一化尺度，m/s
-    tendon_velocity_filter_alpha: 0.25 # 腱速低通系数
-    imu_noise_std: 0.0 # IMU 噪声标准差
-    length_noise_std: 0.0 # 腱长噪声标准差，m
-    imu_bias: 0.0 # IMU 偏置幅度
-    length_bias: 0.0 # 腱长偏置幅度，m
-    delay_max_steps: 0 # 最大延迟，控制步
-    normalized_noise_std: 0.02 # 归一化测量噪声标准差
-  control: # 腱长控制
-    delay_max_steps: 0 # 最大延迟，控制步
+  reward_type: LYTWalkingReward
+  target_speed: 1.0
+  horizon: 3000
+  rsi_probability: 0.5
+  walking_commands:
+    initial_stand_time: 1.0
+    walking_speed_range: [0.6, 1.0]
+    turn_angle_range: [-90.0, 90.0]
+    resample_time: [4.0, 8.0]
+    acceleration: 0.2
+    max_yaw_rate: 0.6
+    max_turn_speed: 1.0
+    yaw_acceleration: 1.2
+  sensors:
+    history_steps: 19
+    speed_range: [0.0, 1.0]
+    include_tendon_velocity: true
+    tendon_velocity_scale: 1.0
+    tendon_velocity_filter_alpha: 0.25
+    imu_noise_std: 0.0
+    length_noise_std: 0.0
+    imu_bias: 0.0
+    length_bias: 0.0
+    delay_max_steps: 0
+    normalized_noise_std: 0.02
+  control:
+    smoothing: 0.5
+    max_length_rate: 1.0
+    delay_max_steps: 0
   reference:
-    path: robot/reference_data/prepared/walking_cycle.npz # 生成循环参考腱长与动作跟踪目标
+    recorded_commands: true
+    path: robot/reference_data/command_amp/B3_walk.npz
     expert_paths:
-      - robot/reference_data/prepared/stand_walk_stand.npz
-      - robot/reference_data/prepared/walk_0p6_straight.npz
-      - robot/reference_data/prepared/walk_0p7_straight.npz
-      - robot/reference_data/prepared/walk_0p8_straight.npz
-      - robot/reference_data/prepared/walk_0p9_straight.npz
-      - robot/reference_data/prepared/walk_1p0_straight.npz
-      - robot/reference_data/prepared/walk_1p1_straight.npz
-      - robot/reference_data/prepared/walk_1p2_straight.npz
-      - robot/reference_data/prepared/walk_1p3_straight.npz
-      - robot/reference_data/prepared/walk_1p4_straight.npz
-      - robot/reference_data/prepared/turn_left.npz
-      - robot/reference_data/prepared/turn_right.npz
-    clip_to_joint_limits: false # 保留原始步态关节形状
-  randomization: # 域随机化
-    enabled: true
-    mass_range: [0.85, 1.15] # 质量和惯量倍率
-    friction_range: [1.0, 1.0] # 摩擦倍率
-    damping_range: [0.9, 1.1] # 阻尼倍率
-    strength_range: [1.0, 1.0] # 执行器增益倍率
-    payload_mass_range: [0.0, 3.0] # 骨盆负载，kg
-    ground_friction_range: [0.55, 1.40] # 地面摩擦系数
-    gravity_range: [9.75, 9.85] # 重力加速度，m/s²
-    tendon_length_scale_range: [0.95, 1.05] # 归一化腱长指令倍率
-    action_noise_std: 0.01 # 动作噪声标准差
-    action_delay_ms_range: [20, 150] # 物理控制延迟，整数 ms，闭区间均匀采样
-    push_force_range: [0, 30] # 随机身体部位的三维推力，整数 N，闭区间均匀采样
-    push_interval_range: [25, 100] # 推力等待间隔，控制步
-    push_duration_range: [2, 8] # 推力持续时间，控制步
+      - robot/reference_data/command_amp/B1_stand_to_walk.npz
+      - robot/reference_data/command_amp/B2_walk_to_stand.npz
+      - robot/reference_data/command_amp/B2_t2_walk_to_stand.npz
+      - robot/reference_data/command_amp/B3_walk.npz
+      - robot/reference_data/command_amp/B9_walk_turn_left_90.npz
+      - robot/reference_data/command_amp/B10_walk_turn_left_45.npz
+      - robot/reference_data/command_amp/B12_walk_turn_right_90.npz
+      - robot/reference_data/command_amp/B13_walk_turn_right_45.npz
+    #  - robot/reference_data/command_amp/walk_1p0_straight.npz
+    clip_to_joint_limits: false
+  randomization:
+    enabled: false
   terrain:
     types: [flat]
-  terminal: # 终止条件
-    reference_height: false # 按实际离地高度判断
-    fall_height: 0.45 # 根部高度下限，m
-    max_height: 1.55 # 根部高度上限，m
-    min_upright_z: 0.45 # 竖直投影下限，1 为直立
-    min_forward_progress_speed: 0.15 # 最低前进速度基准，m/s
-    forward_progress_window_steps: 200 # 行走指令生效后统计的前进窗口，2 秒
-  reward: # 奖励权重；sigma 为误差尺度
-    reference_joint_position_reward_coef: 1.4
-    reference_joint_velocity_reward_coef: 0.45
-    reference_root_velocity_reward_coef: 0.9
-    reference_foot_position_reward_coef: 1.25
-    foot_vel_reward_coef: 0.35
-    contact_reward_coef: 0.7
-    missed_contact_penalty_coef: 0.8
-    symmetry_reward_coef: 0.0
-    forward_velocity_reward_coef: 2.0 # 指令速度跟踪
-    forward_velocity_tracking_sigma: 0.25 # 行走速度误差尺度，m/s
-    forward_progress_reward_coef: 1.0 # 沿指令方向前进
-    forward_velocity_deficit_penalty_coef: 1.0 # 速度不足惩罚
-    forward_velocity_excess_penalty_coef: 1.0 # 速度超出惩罚
-    forward_progress_termination_penalty: 2.0 # 前进不足终止惩罚
-    stance_foot_reward_coef: 1.0 # 支撑脚防滑
-    stance_foot_vel_sigma: 0.15 # 支撑脚速度尺度，m/s
-    foot_impact_penalty_coef: 0.5 # 每只脚超过 1.5 倍体重的归一化超额平方惩罚
-    torque_penalty_coef: 0.0004 # 关节力矩惩罚
-    action_rate_penalty_coef: 0.1 # 动作变化惩罚
-    distal_action_rate_penalty_coef: 0.12 # 踝腱动作变化惩罚
-    fall_penalty: 10.0 # 跌倒惩罚
-experiment: # 网络与训练
-  num_envs: 1024 # 并行环境数
+  terminal:
+    reference_height: false
+    fall_height: 0.45
+    max_height: 1.55
+    min_upright_z: 0.45
+    min_forward_progress_speed: 0.15
+    forward_progress_window_steps: 200
+  reward:
+    forward_velocity_reward_coef: 2.0
+    forward_velocity_tracking_sigma: 0.25
+    forward_progress_reward_coef: 1.0
+    forward_velocity_deficit_penalty_coef: 1.0
+    forward_velocity_excess_penalty_coef: 1.0
+    forward_progress_termination_penalty: 2.0
+    step_length_reward_coef: 2.0
+    step_length_sigma_m: 0.10
+    stance_foot_reward_coef: 1.0
+    foot_impact_penalty_coef: 0.0
+    torque_penalty_coef: 0.0004
+    action_rate_penalty_coef: 0.02
+    distal_action_rate_penalty_coef: 0.0
+    fall_penalty: 10.0
+experiment:
+  num_envs: 1024
+  hidden_layers: [512, 256, 128]
   residual_connections: false
-  activation: elu # Actor/Critic 隐藏层激活
-  discriminator_activation: leaky_relu # 判别器隐藏层激活
-  lr: 0.00003 # PPO 学习率
-  num_steps: 32 # 每个环境每轮采样步数；PPO batch 为 32768
-  num_minibatches: 32 # 每个 minibatch 1024 个样本
+  activation: elu
+  discriminator_activation: leaky_relu
+  lr: 0.0001
+  num_steps: 64
+  num_minibatches: 64
   gamma: 0.995
   gae_lambda: 0.95
   clip_eps: 0.2
-  target_kl: 0.03 # 候选 epoch 超限时保留上一个已接受的更新
-  init_std: 0.075 # 探索噪声标准差
-  max_action_std: 0.15 # 限制探索噪声幅度
+  target_kl: 0.03
+  init_std: 0.075
+  max_action_std: 0.15
   ent_coef: 0.001
-  total_timesteps: 7000000000 # 总预算 70 亿步
-  reward_normalization: mean_abs # 按奖励绝对值均值归一化
-  amp_reward_weight: 0.40 # 与 1109 相同：站立和行走均为 60% 任务奖励、40% AMP
+  total_timesteps: 3000000000
+  reward_normalization: none
+  task_reward_scale: 0.125
+  vf_clip_eps: 0.0
+  disc_minibatch_size: 4096
+  n_disc_epochs: 1
+  amp_replay_buffer_size: 1000000
+  amp_reward_weight: 0.3

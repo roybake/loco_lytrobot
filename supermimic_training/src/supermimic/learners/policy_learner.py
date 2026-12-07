@@ -95,7 +95,7 @@ class BpttPolicyLearner:
       for k, v in self._train_batch(start).items():
         totals[k] = totals[k] + v if k in totals else v
     n = starts.shape[0]
-    reward = totals.pop("return") / self.cfg.horizon / n / self.wm_env.representation.dt
+    reward = totals.pop("reward") / n
     return {"Policy/reward": reward} | {f"Policy/{k}": v / n for k, v in totals.items()}
 
   def _train_batch(self, start: TensorDict) -> dict[str, torch.Tensor]:
@@ -121,7 +121,11 @@ class BpttPolicyLearner:
       self.actor_optimizers, loss, self.actor_params, 1.0, cfg.grad_clip_value
     )
     return {
-      "return": ret.mean().detach(),
+      "reward": (
+        torch.stack([step["reward"] for step in rollout]).mean()
+        if getattr(self.wm_env, "flat_commands", False)
+        else ret.mean().detach() / cfg.horizon / self.wm_env.representation.dt
+      ),
       "grad_norm": grad_norm,
       **self._fit_critic(rollout, obs),
       **getattr(self.actor, "auxiliary_stats", lambda: {})(),

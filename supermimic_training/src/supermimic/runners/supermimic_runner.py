@@ -145,6 +145,11 @@ def build_world_model(
     env.unwrapped.cfg.decimation,
     default_joint_pos,
     actor_obs_mode=cfg.actor_obs,
+    reward_measurement_dim=(
+      env.unwrapped.command_manager.get_term("motion").reward.measurement_dim
+      if cfg.representation == "lyt"
+      else None
+    ),
   ).to(device)
 
   representation.bind(env.unwrapped, sim_context)
@@ -190,12 +195,13 @@ def build_actor(
     else representation.proprio_obs_dim(wm.num_actions)
   )
   if cfg.representation == "lyt":
-    from supermimic.tasks.lyt.policy import WalkingPolicy
+    from supermimic.tasks.lyt.policy import FORMAT, V19_FORMAT, WalkingPolicy
 
     return WalkingPolicy(
       obs_dim=obs_dim,
       action_dim=wm.num_actions,
       history_length=cfg.history_length,
+      policy_format=FORMAT if representation.flat_commands else V19_FORMAT,
       rest_length=representation.io.rest_length,
       pull_range=representation.io.pull_range,
       damping_offset=representation.io.damping_offset,
@@ -571,7 +577,8 @@ class SuperMimicRunner:
         rep_state, aux_state, sim_actor_obs, motion_times, sim_ctx
       )
 
-      actions = self.policy_learner.actor(actor_td)
+      actor = self.policy_learner.actor
+      actions = getattr(actor, "collect", actor)(actor_td)
 
       extra_fields = {"sim_ctx": sim_ctx}
       if self._stores_actor_obs:
@@ -585,7 +592,9 @@ class SuperMimicRunner:
       )
       self._advance_sim_history(next_obs["actor"].to(self.device), dones)
       terminated = self.env.unwrapped.termination_manager.terminated
-      self.logger.process_env_step(rewards, dones.bool(), extras)
+      self.logger.process_env_step(
+        extras.get("raw_task_reward", rewards), dones.bool(), extras
+      )
 
       if self._sampler is not None:
         # A failure on a step that also times out counts as the time-out.

@@ -20,7 +20,7 @@ from omegaconf import OmegaConf
 
 from loco_mujoco.algorithms import AMPJax, PPOJax
 from .env import LYTRobot, MjxLYTRobot
-from .amp import LYTReferenceAMPJax, LYTWalkingAMPJax
+from .amp import LYTCommandAMPJax, LYTReferenceAMPJax, LYTWalkingAMPJax
 from .model import PROJECT_ROOT
 from .motion import save_audit
 from .checkpoints import (ACTIVATIONS, actor_arrays, checkpoint_run_directory, create_run_directory,
@@ -52,6 +52,20 @@ def load_config(name, overrides=()):
         path = CONFIG_DIR / (name if name.endswith(".yaml") else name + ".yaml")
     config = OmegaConf.merge(OmegaConf.load(CONFIG_DIR / "base.yaml"), OmegaConf.load(path),
                              OmegaConf.from_dotlist(list(overrides)))
+    if config.environment.reference.get("recorded_commands", False):
+        speeds = []
+        for source in config.environment.reference.expert_paths:
+            source = PROJECT_ROOT / source
+            if source.stem in ("B3_walk", "walk_1p0_straight"):
+                with np.load(source) as clip:
+                    xy = clip["qpos"][:, :2].astype(float)
+                    duration = (len(xy)-1)/float(clip["frequency"])
+                    speeds.append(float(np.linalg.norm(xy[-1]-xy[0]))/duration)
+        maximum = max(speeds)
+        config.environment.walking_commands.walking_speed_range[1] = maximum
+        config.environment.walking_commands.max_turn_speed = maximum
+        config.environment.sensors.speed_range[1] = maximum
+        config.environment.target_speed = min(config.environment.target_speed, maximum)
     return validate_config(config)
 
 
@@ -77,6 +91,19 @@ def validate_config(config):
         raise ValueError("Training batch/checkpoint dimensions must be positive")
     if batch % e.num_minibatches or e.total_timesteps < batch:
         raise ValueError("Rollout batch must divide into minibatches; total_timesteps must cover one rollout")
+    if config.environment.reference.get("recorded_commands", False):
+        if normalization != "none":
+            raise ValueError("Command AMP uses a fixed task_reward_scale; set reward_normalization=none")
+        for field in ("disc_minibatch_size", "n_disc_epochs", "amp_replay_buffer_size"):
+            value = e[field]
+            if not isinstance(value, int) or value < 1:
+                raise ValueError(f"{field} must be a positive integer")
+        if e.disc_minibatch_size < 2 or e.amp_replay_buffer_size <= batch:
+            raise ValueError("AMP needs discriminator minibatches >= 2 and a replay pool larger than one rollout")
+        if not np.isfinite(e.task_reward_scale) or e.task_reward_scale <= 0:
+            raise ValueError("task_reward_scale must be finite and positive")
+        if config.environment.walking_commands.initial_stand_time <= 0:
+            raise ValueError("Autonomous command AMP starts with a standing hold")
     target_kl = e.get("target_kl", None)
     if config.algorithm == "amp" and target_kl is not None and (
             not np.isfinite(target_kl) or target_kl < 0):
@@ -176,6 +203,9 @@ def observation_contract(env):
                               "cos(heading_error)"],
             "heading_input": "root IMU heading estimate in radians, in the command heading frame",
             "amp_heading_invariant": True}
+        if "turn_angle_range" in env.walking_commands:
+            contract["walking_commands"]["turn_angle_range_deg"] = list(env.walking_commands["turn_angle_range"])
+            contract["walking_commands"]["heading_control"] = "continuous_relative_target"
         if env._reward_function.get_name() == "LYTWalkingReward":
             contract["walking_commands"].update(
                 amp_root_velocity="actual_horizontal_velocity",
@@ -308,6 +338,8 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
     algorithm = AMPJax if config.algorithm == "amp" else PPOJax
     if config.algorithm == "amp" and config.environment.get("reward_type") == "LYTReferenceReward":
         algorithm = LYTReferenceAMPJax
+    elif config.algorithm == "amp" and config.environment.reference.get("recorded_commands", False):
+        algorithm = LYTCommandAMPJax
     elif config.algorithm == "amp" and env.walking_commands is not None:
         algorithm = LYTWalkingAMPJax
     rollout_state = None
@@ -441,7 +473,21 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                 if config.environment.get("walking_commands") is not None:
                     survival = weighted_mean(metrics.survival_rate, metrics.completed_episodes)
                     speed_error = float(np.nanmean(np.asarray(metrics.mean_speed_error)))
-                    if score is not None and survival is not None and np.isfinite(speed_error):
+                    if config.environment.reference.get("recorded_commands", False):
+                        quality = [float(np.nanmean(np.asarray(getattr(metrics, name))))
+                                   for name in ("mean_heading_error", "mean_step_length_error",
+                                                "mean_step_symmetry_error", "mean_amp_reward")]
+                        if survival is not None and np.isfinite([speed_error, *quality]).all():
+                            heading_error, step_error, symmetry_error, style = quality
+                            qualified = (survival >= 0.90 and speed_error <= 0.15
+                                         and heading_error <= np.deg2rad(10)
+                                         and step_error <= 0.10 and symmetry_error <= 0.10)
+                            accuracy = (survival+np.exp(-speed_error/0.15)
+                                        +np.exp(-heading_error/np.deg2rad(10))
+                                        +np.exp(-step_error/0.10)
+                                        +np.exp(-symmetry_error/0.10)+style)/6
+                            policy_score = (int(qualified), float(accuracy))
+                    elif score is not None and survival is not None and np.isfinite(speed_error):
                         policy_score = (survival, -speed_error, score)
                     is_best = (policy_score is not None
                                and (best_policy_score is None or policy_score > best_policy_score))
@@ -458,6 +504,8 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                                  "episode_return": score, "best_episode_return": best_score,
                                  "optimizer_steps": int(np.asarray(state.train_state.step)),
                                  "resume_from": str(resume) if resume else None}
+                if hasattr(state.train_state, "actor_updates"):
+                    progress_data["actor_optimizer_steps"] = int(np.asarray(state.train_state.actor_updates))
                 if policy_score is not None:
                     progress_data["policy_score"] = policy_score
                 if stage is not None:
@@ -492,7 +540,8 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                                                                     metrics.completed_episodes),
                               "completed_episodes": int(np.sum(metrics.completed_episodes)),
                               "step_reward": float(np.mean(np.asarray(metrics.mean_step_reward)))}
-                    for name in ("mean_speed_error", "survival_rate"):
+                    for name in ("mean_speed_error", "survival_rate", "mean_heading_error",
+                                 "mean_step_length_error", "mean_step_symmetry_error"):
                         values = np.asarray(getattr(metrics, name, np.nan), dtype=float).ravel()
                         finite = values[np.isfinite(values)]
                         if name == "survival_rate":

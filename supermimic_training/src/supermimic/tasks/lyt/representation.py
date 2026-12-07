@@ -8,6 +8,8 @@ from supermimic.replay_buffer import ReplayBuffer
 from supermimic.representations import GenCoordRepresentation, _root_loss_blocks
 from supermimic.utils.gencoord_helpers import decompose_rep_state
 
+from .amp_reward import STYLE_WEIGHT, TASK_SCALE, motion_frame
+
 
 class LytReplayBuffer(ReplayBuffer):
   """Store training data on the learner's GPU without duplicating sensor frames."""
@@ -37,17 +39,15 @@ class LytRepresentation(GenCoordRepresentation):
   LOSS_WEIGHT_CONFIG = {
     **GenCoordRepresentation.LOSS_WEIGHT_CONFIG,
     "measurement": "nominal_error_sensor",
-    "reward_measurement": "nominal_error_sensor",
-    "contact_speed": "nominal_error_sensor",
   }
 
-  def __init__(self, default_joint_pos, full_state_dim):
+  def __init__(self, default_joint_pos, full_state_dim, reward_measurement_dim=None):
     super().__init__(len(default_joint_pos), default_joint_pos)
     self.physical_full_dim = self.full_state_dim
     self.physical_rep_dim = self.rep_state_dim
     self.physical_prediction_dim = self.prediction_dim
     self.measurement_dim, self.frame_dim, self.actuators = 56, 84, 14
-    self.reward_measurement_dim = self.num_joints + 10
+    self.reward_measurement_dim = reward_measurement_dim or self.num_joints + 10
     self.full_state_dim += self.frame_dim + self.reward_measurement_dim
     self.rep_state_dim += self.frame_dim + self.reward_measurement_dim
     self.prediction_dim += self.measurement_dim + self.reward_measurement_dim
@@ -61,6 +61,15 @@ class LytRepresentation(GenCoordRepresentation):
 
   def bind(self, env, sim_context):
     super().bind(env, sim_context)
+    self.flat_commands = env.command_manager.get_term("motion").flat_commands
+    end = self.sensor_offset if self.flat_commands else self.sensor_offset - 4
+    self.reward_groups = {"reward_measurement": slice(self.reward_offset, end)}
+    if not self.flat_commands:
+      self.reward_groups["contact_speed"] = slice(end, self.sensor_offset)
+    self.LOSS_WEIGHT_CONFIG = {
+      **type(self).LOSS_WEIGHT_CONFIG,
+      **dict.fromkeys(self.reward_groups, "nominal_error_sensor"),
+    }
     self.episode = env.command_manager.get_term("motion").episode
     self.reward = env.command_manager.get_term("motion").reward
     self.io = env.action_manager.get_term("tendons").io
@@ -177,19 +186,13 @@ class LytRepresentation(GenCoordRepresentation):
       "measurement": rep_state[
         ..., self.sensor_offset : self.sensor_offset + self.measurement_dim
       ],
-      "reward_measurement": rep_state[..., self.reward_offset : self.sensor_offset - 4],
-      "contact_speed": rep_state[..., self.sensor_offset - 4 : self.sensor_offset],
+      **{name: rep_state[..., columns] for name, columns in self.reward_groups.items()},
     }
 
 
 class LytDynamics(Dynamics):
   def __init__(self, representation, num_actions, sim_ctx_dim, *args, **kwargs):
-    terrain = getattr(representation.episode, "terrain", None)
-    scan_dim = len(terrain.scan_offsets) if terrain is not None else 0
-    super().__init__(
-      representation, num_actions, sim_ctx_dim + scan_dim, *args, **kwargs
-    )
-    self.terrain = terrain
+    super().__init__(representation, num_actions, sim_ctx_dim, *args, **kwargs)
     self.io = representation.io
     self.sim_context = representation.sim_context
     self.tendon_columns = representation.tendon_columns
@@ -209,8 +212,6 @@ class LytDynamics(Dynamics):
     inputs = torch.cat(
       (self.state_normalizer(rep_state), self.action_normalizer(controls), sim_ctx), -1
     )
-    if self.terrain is not None:
-      inputs = torch.cat((inputs, self.terrain.scan(aux_state)), -1)
     with torch.autocast("cuda", torch.bfloat16, enabled=inputs.is_cuda):
       prediction = (
         checkpoint(self.mlp, inputs, use_reentrant=False)
@@ -244,19 +245,37 @@ class LytWorldModelEnv(WorldModelEnv):
   def _configure_termination(self, env):
     self.episode = env.unwrapped.command_manager.get_term("motion").episode
     self.reward = self.representation.reward
+    self.flat_commands = self.representation.flat_commands
+    if self.flat_commands:
+      c = self.episode.cfg.reward
+      positive = (
+        0.05
+        + 0.9
+        + 1.5
+        + c.forward_velocity_reward_coef
+        + c.forward_progress_reward_coef
+        + c.stance_foot_reward_coef
+        + c.step_length_reward_coef
+      )
+      self.max_step_reward = (1 - STYLE_WEIGHT) * TASK_SCALE * positive + STYLE_WEIGHT
 
   def reset(self, batch):
+    if self.flat_commands:
+      self.style_history = batch["style_window"].detach()
     self.command_state = batch["command_state"].detach()
     self.reward_state = batch["reward_state"].detach()
     return super().reset(batch)
 
   def _update_goal(self):
-    self._ref_body_state = self.episode.body_state(self.command_state)
     self.reward_targets = self.episode.reward_targets(self.command_state)
-    start = self.representation.reward_offset + self.reward.num_joints
-    self.previous_contact = (
-      self.rep_state[:, start : start + 4].clamp(0, 1).reshape(-1, 2, 2).amax(-1)
-    )
+    if self.flat_commands:
+      self._ref_body_state = (None, None)
+    else:
+      self._ref_body_state = self.episode.body_state(self.command_state)
+      start = self.representation.reward_offset + self.reward.num_joints
+      self.previous_contact = (
+        self.rep_state[:, start : start + 4].clamp(0, 1).reshape(-1, 2, 2).amax(-1)
+      )
     self._wm_goal_obs, _ = self.episode.goal(self.command_state, self.aux_state)
     self._task_goal_obs = {
       "command": self.episode.operator_command(
@@ -276,10 +295,49 @@ class LytWorldModelEnv(WorldModelEnv):
     positions, rotations, *_ = representation.world_frame_bodies(
       self.aux_state, self.rep_state
     )
-    local = self.reward.points(self.aux_state, positions, rotations)
     measurements = self.rep_state[
       ..., representation.reward_offset : representation.sensor_offset
     ]
+    if self.flat_commands:
+      r = self.reward
+      linear = quat_apply(self.aux_state[:, 3:7], velocity)
+      omega = quat_apply(self.aux_state[:, 3:7], angular)
+      ids = r.tracked_feet
+      world = positions[:, ids] + (rotations[:, ids] @ r.offsets[..., None]).squeeze(-1)
+      frame = motion_frame(
+        self.aux_state,
+        joints[:, r.joints],
+        joint_velocities[:, r.joints],
+        linear,
+        omega,
+        positions[:, ids[::2]],
+      )
+      pair = torch.cat((self.style_history[:, 0], frame), -1)
+      self.style_history = torch.cat((self.style_history[:, 1:], frame[:, None]), 1)
+      # The model predicts contact observations. Use the physical binary values
+      # on the forward pass; pass their gradients to the policy through the model.
+      soft = measurements[:, 14:18].clamp(0, 1)
+      contacts = soft + ((soft >= 0.5).float() - soft).detach()
+      measurements = torch.cat(
+        (measurements[:, :14], contacts, measurements[:, 18:]), -1
+      )
+      task, style, self.reward_state = r.score(
+        self.aux_state,
+        linear,
+        omega,
+        world,
+        measurements,
+        self.rep_state[:, -14:],
+        self.reward_state,
+        self.reward_targets,
+        self.episode.stalled(self.command_state),
+        pair,
+        torch.isfinite(self.aux_state).all(-1)
+        & torch.isfinite(self.rep_state[:, : representation.physical_rep_dim]).all(-1)
+        & torch.isfinite(self.rep_state[:, -14:]).all(-1),
+      )
+      return task + style
+    local = self.reward.points(self.aux_state, positions, rotations)
     value, self.reward_state, _ = self.reward(
       self.aux_state,
       joints,
@@ -318,6 +376,11 @@ class LytWorldModelEnv(WorldModelEnv):
       (1 - error) / self._termination_softness
     )
     health = -torch.expm1(log_survival * (self.representation.dt / 0.02))
+    if self.flat_commands:
+      # Use the simulator's failure boundary on the forward pass. Otherwise a
+      # healthy, taller stance loses bootstrap value on every imagined step.
+      fallen = (height < 0.45) | (height > 1.55) | (upright < 0.45)
+      health = health + (fallen.to(health) - health).detach()
     failure = 1 - (1 - health) * (1 - self.episode.stalled(self.command_state))
     timeout = self.episode.finished(self.command_state)
     if self.episode.cfg.terrain is not None:

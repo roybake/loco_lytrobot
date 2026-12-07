@@ -8,7 +8,8 @@ class AMPJax(GAILJax):
     @classmethod
     def _predict_rewards(cls, obs, discriminator, disc_train_state):
         logits = discriminator.apply({'params': disc_train_state.params,
-                                      'run_stats': disc_train_state.run_stats}, obs)
+                                      'run_stats': disc_train_state.run_stats}, obs,
+                                     features=cls._post_step_style)
 
         reward = jnp.maximum(0.0, 1 - 0.25*jnp.square(logits - 1))
 

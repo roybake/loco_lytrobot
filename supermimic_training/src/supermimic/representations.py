@@ -61,12 +61,13 @@ def create_representation(
   decimation: int,
   default_joint_pos: torch.Tensor,
   actor_obs_mode: str,
+  reward_measurement_dim: int | None = None,
 ) -> StateRepresentation:
   """Create a state representation wired up for training and reward compute."""
   if name == "lyt":
     from supermimic.tasks.lyt.representation import LytRepresentation
 
-    rep = LytRepresentation(default_joint_pos, full_state_dim)
+    rep = LytRepresentation(default_joint_pos, full_state_dim, reward_measurement_dim)
   elif name == "gencoord":
     num_joints = infer_num_joints_from_state_dim(full_state_dim)
     rep: StateRepresentation = GenCoordRepresentation(num_joints, default_joint_pos)

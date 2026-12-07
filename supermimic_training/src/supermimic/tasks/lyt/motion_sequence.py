@@ -20,7 +20,7 @@ from .motion_episode import (
 # The replay state carries the route chosen at reset. Each segment stores its
 # first control tick, entry frame, frame rate, yaw and horizontal origin.
 PLAN = STALLED + 1
-SEGMENT_WIDTH = 6
+SEGMENT_WIDTH = 7
 
 
 def rotate_xy(xy, yaw):
@@ -41,7 +41,7 @@ class MotionSequence(MotionEpisode):
     # walking, match the entry phase in the first stride for a continuous training reference.
     for src, name in enumerate(names):
       if name in STOP_WALKS:
-        commands = (START_WALK, *TURN_ANGLES)
+        commands = (START_WALK,)
       else:
         commands = (STRAIGHT_WALK, *STOP_WALKS, *TURN_ANGLES)
       command = STRAIGHT_WALK if bool(self.straight_clips[src]) else name
@@ -52,11 +52,7 @@ class MotionSequence(MotionEpisode):
       if name in STOP_WALKS:
         continue
       end = self.ends[src] - 1
-      entries = (
-        [*allowed, self.fast_clip, *self.stride_clips.tolist()]
-        if self.walk_clip in allowed
-        else allowed
-      )
+      entries = self.entry_clips(allowed)
       for dst in entries:
         first = int(self.starts[dst])
         stop = min(int(self.ends[dst]) - 1, first + round(motion.fps))
@@ -70,26 +66,61 @@ class MotionSequence(MotionEpisode):
     self.choices = self.starts.new_tensor(
       [row + [row[-1]] * (width - len(row)) for row in choices]
     )
-    w, x, y, z = motion.root_quat_w.unbind(-1)
-    self.heading = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
+    self.heading = self.recorded_heading
     fastest = torch.where(
-      self.straight_clips, cfg.walking_speed[1] / self.clip_speed.clamp_min(1e-6), 1.0
+      self.straight_clips | (self.turn_angles != 0),
+      cfg.walking_speed[1] / self.clip_speed.clamp_min(1e-6),
+      1.0,
     )
-    # Playback only enters the speed-indexed strides, which run within half a
-    # speed bin of their recorded rate; the slow and fast pair is never played.
-    fastest[[self.walk_clip, self.fast_clip]] = 1.0
-    fastest[self.stride_clips] = 1.1
     shortest = ((self.ends - 1 - self.entries) / fastest).ceil().amin().item() + 1
+    self.shortest_segment = shortest
     self.segments = 1 + math.ceil(cfg.episode_steps / shortest)
     self.state_dim = PLAN + SEGMENT_WIDTH * self.segments
 
-  def select_stride(self, clip, speed):
-    # Each straight walk carries its own step length and cadence, so the nearest
-    # speed bin sets the stride and the playback rate only trims the remainder.
-    nearest = (speed[..., None] - self.stride_speeds).abs().argmin(-1)
-    return torch.where(self.straight_clips[clip], self.stride_clips[nearest], clip)
+  def select_walk(self, clip, speed):
+    walk = torch.where(speed >= self.fast_threshold, self.fast_clip, self.walk_clip)
+    return torch.where(self.straight_clips[clip], walk, clip)
 
-  def sample(self, count, clip=None, random_start=True, walk_speed=None):
+  def sample_turn_factor(self, clip):
+    angles = self.turn_angles[clip]
+    low, high = self.cfg.turn_angle_range
+    maximum = torch.where(angles > 0, high, -low) * (math.pi / 180)
+    maximum = maximum.minimum(angles.abs())
+    return torch.where(
+      angles != 0, torch.rand_like(angles) * maximum / angles.abs().clamp_min(1e-6), 1.0
+    )
+
+  def entry_clips(self, allowed):
+    return [*allowed, self.fast_clip] if self.walk_clip in allowed else allowed
+
+  def playback_rate(self, clip, speed):
+    rate = torch.where(
+      self.straight_clips[clip] | (self.turn_angles[clip] != 0),
+      speed / self.clip_speed[clip].clamp_min(1e-6),
+      1.0,
+    )
+    return torch.where(
+      clip == self.start_clip, (speed / self.walk_speed).clamp_max(1), rate
+    )
+
+  def join_clips(self, current, following, yaw, origin, factor=None):
+    last = self.ends[current] - 1
+    first = self.entries[current, following]
+    last_xy, first_xy = (
+      self.motion.root_pos_w[last, :2],
+      self.motion.root_pos_w[first, :2],
+    )
+    last_heading, first_heading = self.heading[last], self.heading[first]
+    if factor is not None:
+      # Demonstrated poses are untouched. Only the operator's next heading is
+      # accumulated from the sampled turn angle.
+      last_heading = self.entry_heading[current] + factor * self.turn_angles[current]
+    xy = rotate_xy(last_xy, yaw) - origin
+    yaw = yaw + last_heading - first_heading
+    origin = rotate_xy(first_xy, yaw) - xy
+    return first, yaw, origin
+
+  def sample_start(self, count, clip=None, walk_speed=None):
     # Randomize the initial command, but play it from the beginning.
     state = super().sample(count, clip, random_start=False, walk_speed=walk_speed)
     first = state[:, FRAME].long()
@@ -104,7 +135,7 @@ class MotionSequence(MotionEpisode):
       if walk_speed is None
       else torch.as_tensor(walk_speed, device=self.device)
     )
-    current = self.select_stride(current, speed)
+    current = self.select_walk(current, speed)
     first = self.starts[current]
     state[:, FRAME] = first
     launch = current == self.start_clip
@@ -126,18 +157,20 @@ class MotionSequence(MotionEpisode):
     yaw = torch.where(launch, -self.entry_heading[current], 0.0)
     origin = rotate_xy(self.motion.root_pos_w[first, :2], yaw)
     state[:, ORIGIN_X : ORIGIN_Y + 1] = origin
+    return state, current, first, speed, tick, yaw, origin
+
+  def sample(self, count, clip=None, random_start=True, walk_speed=None):
+    state, current, first, speed, tick, yaw, origin = self.sample_start(
+      count, clip, walk_speed
+    )
     slots = state[:, PLAN:].reshape(count, self.segments, SEGMENT_WIDTH)
+    factor = self.sample_turn_factor(current)
     for i in range(self.segments):
-      rate = torch.where(
-        self.straight_clips[current],
-        speed / self.clip_speed[current].clamp_min(1e-6),
-        1.0,
+      # Launch at most at recorded cadence before entering the selected walk.
+      rate = self.playback_rate(current, speed)
+      slots[:, i] = torch.cat(
+        (torch.stack((tick, first, rate, yaw), -1), origin, factor[:, None]), -1
       )
-      # Launch at most at recorded cadence before entering the requested stride.
-      rate = torch.where(
-        current == self.start_clip, (speed / self.walk_speed).clamp_max(1), rate
-      )
-      slots[:, i] = torch.cat((torch.stack((tick, first, rate, yaw), -1), origin), -1)
       if i == 0:
         state[:, RATE] = torch.where(tick > 0, 0.0, rate)
       if i + 1 == self.segments:
@@ -152,13 +185,12 @@ class MotionSequence(MotionEpisode):
         speed = torch.where(
           current == self.start_clip, speed, self.sample_walk_speed(count)
         )
-      following = self.select_stride(following, speed)
-      first = self.entries[current, following]
+      following = self.select_walk(following, speed)
+      next_factor = self.sample_turn_factor(following)
       # Align the incoming reference's position and heading to the outgoing
       # endpoint. The simulator's physical state is never written here.
-      xy = rotate_xy(self.motion.root_pos_w[last, :2], yaw) - origin
-      yaw = yaw + self.heading[last] - self.heading[first]
-      origin = rotate_xy(self.motion.root_pos_w[first, :2], yaw) - xy
+      first, yaw, origin = self.join_clips(current, following, yaw, origin, factor)
+      factor = next_factor
       current = following
     return state
 
@@ -175,6 +207,14 @@ class MotionSequence(MotionEpisode):
     )
     return frame, torch.where(time < start, 0.0, rate), segment[..., 4:6], yaw
 
+  def turn_fraction(self, state, ticks):
+    if self.cfg.terrain is not None:
+      return super().turn_fraction(state, ticks)
+    slots = state[:, PLAN:].reshape(-1, self.segments, SEGMENT_WIDTH)
+    time = state[:, AGE, None] + ticks
+    index = ((time[..., None] >= slots[:, None, :, 0]).sum(-1) - 1).clamp_min(0)
+    return slots[..., 6].gather(1, index)
+
   def advance(self, state):
     frame, rate, origin, _ = self.cursor(state, state.new_ones(1))
     state = state.detach().clone()
@@ -182,20 +222,5 @@ class MotionSequence(MotionEpisode):
     state[:, FRAME], state[:, RATE] = frame[:, 0], rate[:, 0]
     state[:, ORIGIN_X : ORIGIN_Y + 1] = origin[:, 0]
     return state
-
-  def control_baseline(self, state):
-    # Feed forward tendon velocity *within* the selected motion. A pose
-    # difference between recordings is not a physical velocity over 10 ms.
-    frame, rate, _, _ = self.cursor(state, state.new_ones(1))
-    clip = torch.searchsorted(self.ends, frame[:, 0].long().contiguous(), right=True)
-    before = (frame - rate).maximum(self.starts[clip, None])
-    after = (frame + rate).minimum(self.ends[clip, None] - 1)
-    previous, lengths, following = self.lengths_at(
-      torch.cat((before, frame, after), 1)
-    ).unbind(1)
-    velocity = (following - previous) / (2 * self.cfg.dt)
-    return (
-      lengths + self.velocity_offset * velocity - self.tendon_mid
-    ) / self.tendon_half
 
   finished = ReferenceEpisode.finished

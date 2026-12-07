@@ -1,28 +1,30 @@
 import math
 
-import mujoco
-import numpy as np
 import torch
-from mjlab.utils.lab_api.math import quat_inv, quat_mul
 
-from .episode import (
-  sample_cycle,
-  sin_over_x,
-  slew_velocity,
-  standing_configuration,
-  yaw_rotation,
+from supermimic.representations import NUM_GOAL_FRAMES
+
+from .motion_episode import (
+  AGE,
+  FRAME,
+  ORIGIN_X,
+  ORIGIN_Y,
+  PREVIOUS_X,
+  PREVIOUS_Y,
+  RATE,
+  STOP_WALKS,
+  TURN_ANGLES,
 )
-from .motion_episode import AGE, FRAME, ORIGIN_X, ORIGIN_Y, RATE, MotionEpisode
-from .policy import heading, walking_command
-from .robot import FEET, build_model
+from .motion_sequence import MotionSequence, rotate_xy
+from .policy import heading
 from .terrain import TerrainGeometry
 
-YAW, SPEED, TURN, BLEND, TARGET = range(11, 16)
-ROUTE = 16
+YAW, POSITION_X, POSITION_Y, HEADING, START_TICK, PLAYBACK, TARGET = range(11, 18)
+ROUTE = 18
 
 
-class TerrainEpisode(MotionEpisode):
-  """Periodic walking references steered toward a shuffled route through all blue centers."""
+class TerrainEpisode(MotionSequence):
+  """Recorded motion sequences directed through the six terrain targets."""
 
   target_index = TARGET
 
@@ -30,76 +32,37 @@ class TerrainEpisode(MotionEpisode):
     super().__init__(cfg, motion)
     self.terrain = TerrainGeometry(cfg.terrain, self.device)
     self.state_dim = ROUTE + 2 * self.terrain.goal_count
-    self.state_scale = torch.ones(self.state_dim, device=self.device)
-    self.state_scale[FRAME] = motion.time_step_total
-    self.state_scale[AGE] = cfg.max_episode_steps
-    self.state_scale[3:7] = self.terrain.extent.max()
-    self.state_scale[7:9] = (
-      cfg.walking_speed[1] * cfg.forward_progress_window_steps * cfg.dt
+    scale = torch.ones(self.state_dim, device=self.device)
+    scale[: len(self.state_scale)] = self.state_scale
+    scale[YAW] = math.pi + cfg.yaw_rate * cfg.episode_steps * cfg.dt
+    scale[POSITION_X : POSITION_Y + 1] = self.terrain.extent.max()
+    scale[HEADING] = math.pi
+    scale[START_TICK] = cfg.episode_steps
+    scale[PLAYBACK] = cfg.walking_speed[1] / self.clip_speed[self.straight_clips].min()
+    scale[TARGET : ROUTE + self.terrain.goal_count] = self.terrain.goal_count
+    scale[ROUTE + self.terrain.goal_count :] = cfg.walking_speed[1]
+    self.state_scale = scale
+    self.navigation_clips = self.starts.new_tensor(
+      [self.walk_clip, *[motion.motion_names.index(name) for name in TURN_ANGLES]]
     )
-    self.state_scale[9] = cfg.forward_progress_window_steps
-    self.state_scale[YAW] = math.pi
-    self.state_scale[SPEED] = cfg.walking_speed[1]
-    self.state_scale[TURN] = cfg.yaw_rate
-    self.state_scale[TARGET:] = self.terrain.goal_count
-    self.state_scale[ROUTE + self.terrain.goal_count :] = cfg.walking_speed[1]
+    self.stop_clips = self.starts.new_tensor(
+      [motion.motion_names.index(name) for name in STOP_WALKS]
+    )
+    horizon = (NUM_GOAL_FRAMES - 1) * max(1, round(0.1 / cfg.dt))
+    self.lookahead_segments = 1 + math.ceil(horizon / self.shortest_segment)
 
-    # Align both recordings at the same right-foot pass before blending their strides.
-    cycles = []
-    for clip in (self.walk_clip, self.fast_clip):
-      first, end = int(self.starts[clip]), int(self.ends[clip])
-      feet = self.feet[first:end]
-      separation = (feet[:, 0, 0] - feet[:, 2, 0]).cpu().numpy()
-      passes = np.flatnonzero((separation[:-1] <= 0) & (separation[1:] > 0))
-      if len(passes) < 2:
-        raise ValueError(f"{motion.motion_names[clip]} needs a complete walking cycle")
-      crossings = passes - separation[passes] / (
-        separation[passes + 1] - separation[passes]
-      )
-      k = (len(crossings) - 2) // 2
-      cycles.append((first + crossings[k], crossings[k + 1] - crossings[k]))
-    self.cycle_first, slow_period = cycles[0]
-    self.period = round(slow_period)
-    self.slow_cadence = self.period / (slow_period * self.walk_speed)
-    self.fast_cadence = self.period / (cycles[1][1] * self.fast_speed)
-    phase = torch.arange(self.period, device=self.device) / self.period
-    frames = torch.stack([first + phase * length for first, length in cycles], -1)
-    left, right, fraction = self.indices(frames)
-    self.cycle_joints = torch.lerp(
-      motion.joint_pos[left], motion.joint_pos[right], fraction
-    )
-    self.cycle_height = torch.lerp(
-      motion.root_pos_w[left, 2], motion.root_pos_w[right, 2], fraction[..., 0]
-    )
-    self.cycle_feet = torch.lerp(self.feet[left], self.feet[right], fraction[..., None])
-    self.cycle_contacts = self.contacts[
-      torch.where(fraction[..., 0] < 0.5, left, right)
+  def entry_clips(self, allowed):
+    return [
+      clip
+      for clip, name in enumerate(self.motion.motion_names)
+      if name in TURN_ANGLES or bool(self.straight_clips[clip])
     ]
-    self.cycle_lengths = self.lengths_at(frames)
-    q0, q1 = motion.root_quat_w[left], motion.root_quat_w[right]
-    q1 = torch.where((q0 * q1).sum(-1, keepdim=True) < 0, -q1, q1)
-    rotation = torch.nn.functional.normalize(torch.lerp(q0, q1, fraction), dim=-1)
-    yaw = self.entry_heading[[self.walk_clip, self.fast_clip]]
-    rotation = quat_mul(quat_inv(yaw_rotation(yaw)).expand_as(rotation), rotation)
-    self.cycle_rotation = torch.where(rotation[..., :1] < 0, -rotation, rotation)
-    model = build_model(cfg)
-    data = mujoco.MjData(model)
-    pose = standing_configuration(model)
-    data.qpos[:] = pose
-    mujoco.mj_forward(model, data)
-    self.standing = torch.tensor(pose, device=self.device, dtype=torch.float32)
-    self.standing_lengths = torch.tensor(
-      data.ten_length[model.actuator_trnid[:, 0]],
-      device=self.device,
-      dtype=torch.float32,
-    )
-    points = [model.body_geomadr[model.body(name).id] for foot in FEET for name in foot]
-    root = model.body("pelvis").id
-    self.standing_feet = torch.tensor(
-      (data.geom_xpos[points] - data.xpos[root]) @ data.xmat[root].reshape(3, 3),
-      device=self.device,
-      dtype=torch.float32,
-    )
+
+  def route(self, state):
+    index = state[:, TARGET].long().clamp_max(self.terrain.goal_count - 1)
+    ids = state[:, ROUTE : ROUTE + self.terrain.goal_count].gather(1, index[:, None])
+    speeds = state[:, ROUTE + self.terrain.goal_count :].gather(1, index[:, None])
+    return self.terrain.centers[ids[:, 0].long()], speeds[:, 0]
 
   def goals_reached(self, state, xy):
     target, _ = self.route(state)
@@ -111,199 +74,121 @@ class TerrainEpisode(MotionEpisode):
     return self.goals_reached(state, xy) == self.terrain.goal_count
 
   def finished(self, state):
-    return (self.age(state) + 1 >= self.cfg.max_episode_steps) | (
-      state[:, TARGET] >= self.terrain.goal_count
-    )
-
-  def stride_weight(self, speed):
-    return ((speed - self.walk_speed) / (self.fast_speed - self.walk_speed)).clamp(0, 1)
-
-  def gait(self, table, phase, speed, contacts=False):
-    values = (
-      table[phase.round().long() % self.period]
-      if contacts
-      else sample_cycle(table, phase)
-    )
-    regular, long_stride = values.unbind(phase.ndim)
-    weight = self.stride_weight(speed).reshape(
-      *speed.shape, *((1,) * (regular.ndim - speed.ndim))
-    )
-    return torch.lerp(regular, long_stride, weight)
-
-  def route(self, state):
-    index = state[:, TARGET].long().clamp_max(self.terrain.goal_count - 1)
-    ids = (
-      state[:, ROUTE : ROUTE + self.terrain.goal_count]
-      .gather(1, index[:, None])[:, 0]
-      .long()
-    )
-    speeds = state[:, ROUTE + self.terrain.goal_count :].gather(1, index[:, None])[:, 0]
-    return self.terrain.centers[ids], speeds
-
-  def navigation(self, state, yaw):
-    target, speed = self.route(state)
-    return self.terrain.navigation(
-      state[:, ORIGIN_X : ORIGIN_Y + 1],
-      yaw,
-      target,
-      speed,
-      state[:, AGE] * self.cfg.dt >= self.cfg.stand_seconds,
-    )
+    return super().finished(state) | (state[:, TARGET] >= self.terrain.goal_count)
 
   def synchronize(self, state, aux):
     state = state.detach().clone()
-    state[:, ORIGIN_X : ORIGIN_Y + 1] = aux[:, :2].detach()
-    state[:, YAW] = heading(aux[:, 3:7]).detach()
+    state[:, POSITION_X : POSITION_Y + 1] = aux[:, :2].detach()
+    state[:, HEADING] = heading(aux[:, 3:7]).detach()
     state[:, TARGET] = self.goals_reached(state, aux[:, :2].detach())
     return state
 
-  def sample(self, count, **kwargs):
-    state = torch.zeros((count, self.state_dim), device=self.device)
-    state[:, FRAME] = self.cycle_first
-    state[:, RATE] = self.cfg.walking_speed[0] / self.walk_speed
-    state[:, ORIGIN_X : ORIGIN_Y + 1] = self.terrain.sample_start(count)
-    state[:, 5:7] = state[:, ORIGIN_X : ORIGIN_Y + 1]
-    count_goals = self.terrain.goal_count
-    state[:, ROUTE : ROUTE + count_goals] = self.terrain.sample_route(count)
-    state[:, ROUTE + count_goals :] = self.sample_walk_speed(
-      count * count_goals
-    ).reshape(count, count_goals)
-    state[:, YAW] = self.navigation(state, state[:, YAW])[0]
+  def sample(self, count, clip=None, random_start=True, walk_speed=None):
+    state, current, first, speed, tick, _, _ = self.sample_start(
+      count, clip, walk_speed
+    )
+    goals = self.terrain.goal_count
+    state[:, ROUTE : ROUTE + goals] = self.terrain.sample_route(count)
+    state[:, ROUTE + goals :] = self.sample_walk_speed(count * goals).reshape(
+      count, goals
+    )
+    state[:, ROUTE + goals] = speed
+    xy = self.terrain.sample_start(count)
+    target, _ = self.route(state)
+    delta = target - xy
+    yaw = torch.atan2(delta[:, 1], delta[:, 0]) - self.entry_heading[current]
+    state[:, YAW] = yaw
+    state[:, HEADING] = self.entry_heading[current] + yaw
+    state[:, POSITION_X : POSITION_Y + 1] = xy
+    state[:, PREVIOUS_X : PREVIOUS_Y + 1] = xy
+    state[:, ORIGIN_X : ORIGIN_Y + 1] = (
+      rotate_xy(self.motion.root_pos_w[first, :2], yaw) - xy
+    )
+    state[:, START_TICK] = tick
+    state[:, PLAYBACK] = self.playback_rate(current, speed)
+    state[:, RATE] = torch.where(tick > 0, 0.0, state[:, PLAYBACK])
     return state
 
+  def next_clip(self, current, xy, yaw, target, speed):
+    delta = target - xy
+    error = torch.atan2(delta[..., 1], delta[..., 0]) - yaw
+    error = torch.atan2(error.sin(), error.cos())
+    angles = self.turn_angles[self.navigation_clips]
+    nearest = (error[..., None] - angles).abs().argmin(-1)
+    following = self.select_walk(self.navigation_clips[nearest], speed)
+    walk = self.select_walk(torch.full_like(current, self.walk_clip), speed)
+    following = torch.where(current == self.start_clip, walk, following)
+    stopped = (current[..., None] == self.stop_clips).any(-1)
+    return torch.where(stopped, self.start_clip, following)
+
+  def cursor(self, state, ticks):
+    time = state[:, AGE, None] + ticks
+    first = state[:, FRAME, None].expand_as(time)
+    current = torch.searchsorted(self.ends, first.long().contiguous(), right=True)
+    rate = state[:, PLAYBACK, None].expand_as(time)
+    yaw = state[:, YAW, None].expand_as(time)
+    origin = state[:, None, ORIGIN_X : ORIGIN_Y + 1].expand(*time.shape, 2)
+    start = torch.maximum(state[:, AGE], state[:, START_TICK])[:, None]
+    last = self.ends[current] - 1
+    end = start + ((last - first) / rate).ceil() + 1
+    frame = (first + (time - start).clamp_min(0) * rate).minimum(last)
+
+    left, right, fraction = self.indices(state[:, FRAME])
+    position = torch.lerp(
+      self.motion.root_pos_w[left, :2], self.motion.root_pos_w[right, :2], fraction
+    )
+    # Use measured tracking error when steering from a predicted clip endpoint.
+    offset = state[:, POSITION_X : POSITION_Y + 1] - (
+      rotate_xy(position, state[:, YAW]) - state[:, ORIGIN_X : ORIGIN_Y + 1]
+    )
+    heading_offset = state[:, HEADING] - self.heading[left] - state[:, YAW]
+    target, speed = self.route(state)
+    # Future goals cross clip boundaries with the same entry poses and alignment.
+    for _ in range(self.lookahead_segments):
+      endpoint = rotate_xy(self.motion.root_pos_w[last, :2], yaw) - origin
+      following = self.next_clip(
+        current,
+        endpoint + offset[:, None],
+        self.heading[last] + yaw + heading_offset[:, None],
+        target[:, None],
+        speed[:, None],
+      )
+      next_first, next_yaw, next_origin = self.join_clips(
+        current, following, yaw, origin
+      )
+      next_rate = self.playback_rate(following, speed[:, None])
+      next_last = self.ends[following] - 1
+      switch = time >= end
+      next_frame = (next_first + (time - end).clamp_min(0) * next_rate).minimum(
+        next_last
+      )
+      frame = torch.where(switch, next_frame, frame)
+      yaw = torch.where(switch, next_yaw, yaw)
+      origin = torch.where(switch[..., None], next_origin, origin)
+      rate = torch.where(switch, next_rate, rate)
+      current = torch.where(switch, following, current)
+      last = torch.where(switch, next_last, last)
+      end = torch.where(
+        switch, end + ((next_last - next_first) / next_rate).ceil() + 1, end
+      )
+    rate = torch.where(time < state[:, START_TICK, None], 0.0, rate)
+    return frame, rate, origin, yaw
+
   def advance(self, state):
-    cfg = self.cfg
-    state = state.detach()
-    _, speed, turning, error = self.navigation(state, state[:, YAW])
-    speed = torch.where(turning, speed.clamp(max=cfg.max_turn_speed), speed)
-    target = torch.stack(
-      (speed, torch.zeros_like(speed), torch.where(turning, 2 * error, 0.0)), -1
-    )
-    velocity = torch.stack(
-      (state[:, SPEED], torch.zeros_like(speed), state[:, TURN]), -1
-    )
-    velocity = slew_velocity(velocity, target, cfg)
-    following = state.clone()
+    frame, rate, origin, yaw = self.cursor(state, state.new_ones(1))
+    following = state.detach().clone()
     following[:, AGE] += 1
-    following[:, SPEED], following[:, TURN] = velocity[:, 0], velocity[:, 2]
-    speed = state[:, SPEED].clamp_min(cfg.walking_speed[0])
-    rate = speed * (
-      self.slow_cadence
-      + self.stride_weight(speed) * (self.fast_cadence - self.slow_cadence)
-    )
-    following[:, RATE] = rate
-    following[:, FRAME] = self.cycle_first + (
-      state[:, FRAME] - self.cycle_first + rate * state[:, BLEND]
-    ).remainder(self.period)
-    following[:, BLEND] += ((state[:, SPEED] > 0).float() - state[:, BLEND]).clamp(
-      -cfg.dt / cfg.walk_transition_seconds, cfg.dt / cfg.walk_transition_seconds
-    )
-    angle = state[:, TURN] * cfg.dt
-    distance = state[:, SPEED] * cfg.dt * sin_over_x(angle / 2)
-    direction = state[:, YAW] + angle / 2
-    following[:, ORIGIN_X] += distance * direction.cos()
-    following[:, ORIGIN_Y] += distance * direction.sin()
-    following[:, YAW] += angle
+    following[:, FRAME], following[:, RATE] = frame[:, 0], rate[:, 0]
+    following[:, ORIGIN_X : ORIGIN_Y + 1] = origin[:, 0]
+    following[:, YAW] = yaw[:, 0]
+    following[:, PLAYBACK] = torch.where(rate[:, 0] > 0, rate[:, 0], state[:, PLAYBACK])
     return following
 
-  def poses(self, state, ticks):
-    time = ticks[None] * self.cfg.dt
-    rate = state[:, RATE, None]
-    phase = (
-      state[:, FRAME, None] - self.cycle_first + rate * state[:, BLEND, None] * ticks
-    )
-    blend = state[:, BLEND, None].expand_as(phase)
-    joints = self.gait(self.cycle_joints, phase, state[:, SPEED])
-    joints = torch.lerp(self.standing[7:], joints, blend[..., None])
-    tilt = torch.nn.functional.normalize(
-      self.gait(self.cycle_rotation, phase, state[:, SPEED]), dim=-1
-    )
-    base = self.standing[3:7].expand_as(tilt)
-    base = torch.where((base * tilt).sum(-1, keepdim=True) < 0, -base, base)
-    tilt = torch.nn.functional.normalize(
-      torch.lerp(base, tilt, blend[..., None]), dim=-1
-    )
-    angle = state[:, TURN, None] * time
-    distance = state[:, SPEED, None] * time * sin_over_x(angle / 2)
-    direction = state[:, YAW, None] + angle / 2
-    xy = state[:, None, ORIGIN_X : ORIGIN_Y + 1] + torch.stack(
-      (distance * direction.cos(), distance * direction.sin()), -1
-    )
-    height = self.gait(self.cycle_height, phase, state[:, SPEED])
-    height = torch.lerp(self.standing[2], height, blend) + self.terrain.height(xy)
-    return (
-      torch.cat((xy, height[..., None]), -1),
-      quat_mul(yaw_rotation(state[:, YAW, None] + angle), tilt),
-      joints,
-    )
-
   def reference(self, state, ticks):
-    position, rotation, joints = self.poses(state, ticks)
-    next_position, next_rotation, next_joints = self.poses(self.advance(state), ticks)
-    delta = quat_mul(next_rotation, quat_inv(rotation))
-    delta = torch.where(delta[..., :1] < 0, -delta, delta)
-    norm = delta[..., 1:].norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    angular = (
-      delta[..., 1:] * (2 * torch.atan2(norm, delta[..., :1]) / norm) / self.cfg.dt
-    )
-    return (
-      position,
-      rotation,
-      joints,
-      (next_position - position) / self.cfg.dt,
-      angular,
-      (next_joints - joints) / self.cfg.dt,
-    )
-
-  def reference_lengths(self, state):
-    lengths = self.gait(
-      self.cycle_lengths, state[:, FRAME] - self.cycle_first, state[:, SPEED]
-    )
-    return torch.lerp(self.standing_lengths, lengths, state[:, BLEND, None])
-
-  def operator_command(self, state, root_quat):
-    yaw = heading(root_quat)
-    bearing, speed, turning, _ = self.navigation(state, yaw)
-    return walking_command(speed, turning, bearing, yaw)
-
-  def progress_velocity(self, state):
-    velocity = self.reference(state, state.new_ones(1))[3][:, 0, :2]
-    _, _, turning, _ = self.navigation(state, state[:, YAW])
-    return velocity, turning
-
-  def reward_targets(self, state):
-    following = self.advance(state)
-    phase, blend = following[:, FRAME] - self.cycle_first, following[:, BLEND]
-    pos, quat, joints, linear, angular, joint_vel = (
-      value[:, 0] for value in self.reference(following, state.new_zeros(1))
-    )
-    feet = self.gait(self.cycle_feet, phase, following[:, SPEED])
-    # Blend from the same standing feet used to initialize the physical robot.
-    standing_feet = self.standing_feet.expand_as(feet)
-    feet = torch.lerp(standing_feet, feet, blend[:, None, None])
-    contacts = self.gait(self.cycle_contacts, phase, following[:, SPEED], contacts=True)
-    contacts = torch.lerp(torch.ones_like(contacts), contacts, blend[:, None])
-    speed = following[:, SPEED]
-    _, _, turning, _ = self.navigation(state, state[:, YAW])
-    target, _ = self.route(state)
-    distance_before = (target - state[:, ORIGIN_X : ORIGIN_Y + 1]).norm(dim=-1)
-    return (
-      joints,
-      quat,
-      pos[:, 2],
-      feet,
-      contacts,
-      speed,
-      following[:, YAW],
-      following[:, TURN],
-      speed,
-      joint_vel,
-      linear,
-      angular,
-      turning,
-      (speed > 0) & ~turning,
-      target,
-      distance_before,
-      (state[:, TARGET] < self.terrain.goal_count).float()
-      + (state[:, TARGET] == self.terrain.goal_count - 1).float(),
-    )
+    pos, quat, joints, linear, angular, joint_vel = super().reference(state, ticks)
+    height = self.terrain.height(pos[..., :2])
+    next_height = self.terrain.height(pos[..., :2] + linear[..., :2] * self.cfg.dt)
+    pos = torch.cat((pos[..., :2], pos[..., 2:] + height[..., None]), -1)
+    vertical = linear[..., 2:] + ((next_height - height) / self.cfg.dt)[..., None]
+    linear = torch.cat((linear[..., :2], vertical), -1)
+    return pos, quat, joints, linear, angular, joint_vel

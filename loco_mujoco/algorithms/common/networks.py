@@ -33,9 +33,9 @@ class FullyConnectedNet(nn.Module):
             if self.output_activation is not None else lambda x: x
 
     @nn.compact
-    def __call__(self, x):
+    def __call__(self, x, *, features=False):
 
-        if self.input_obs_ind is not None:
+        if self.input_obs_ind is not None and not features:
             x = x[..., self.input_obs_ind]
         if self.use_running_mean_stand:
             x = RunningMeanStd()(x)
@@ -79,28 +79,29 @@ class ActorCritic(nn.Module):
             raise ValueError("Require 0 < min_action_std <= init_std <= max_action_std")
 
     @nn.compact
-    def __call__(self, x):
+    def __call__(self, x, *, value_only=False):
 
         x = RunningMeanStd(fixed_obs_ind=self.fixed_obs_ind)(x)
 
-        # build actor
-        actor_x = x if self.actor_obs_ind is None else x[..., self.actor_obs_ind]
-        actor_mean = FullyConnectedNet(self.hidden_layer_dims, self.action_dim, self.activation,
-                                       "tanh", False, False,
-                                       residual_connections=self.residual_connections)(actor_x)
-        actor_logtstd = self.param("log_std", nn.initializers.constant(jnp.log(self.init_std)),
-                                   (self.action_dim,))
-        if not self.learnable_std:
-            actor_logtstd = jax.lax.stop_gradient(actor_logtstd)
-        actor_logtstd = jnp.clip(actor_logtstd, jnp.log(self.min_action_std), jnp.log(self.max_action_std))
-
-        pi = distrax.MultivariateNormalDiag(actor_mean, jnp.exp(actor_logtstd))
+        if not value_only:
+            actor_x = x if self.actor_obs_ind is None else x[..., self.actor_obs_ind]
+            actor_mean = FullyConnectedNet(self.hidden_layer_dims, self.action_dim, self.activation,
+                                           "tanh", False, False, name="FullyConnectedNet_0",
+                                           residual_connections=self.residual_connections)(actor_x)
+            actor_logtstd = self.param("log_std", nn.initializers.constant(jnp.log(self.init_std)),
+                                       (self.action_dim,))
+            if not self.learnable_std:
+                actor_logtstd = jax.lax.stop_gradient(actor_logtstd)
+            actor_logtstd = jnp.clip(actor_logtstd, jnp.log(self.min_action_std), jnp.log(self.max_action_std))
+            pi = distrax.MultivariateNormalDiag(actor_mean, jnp.exp(actor_logtstd))
 
         # build critic
         critic_x = x if self.critic_obs_ind is None else x[..., self.critic_obs_ind]
         critic = FullyConnectedNet(self.hidden_layer_dims, 1, self.activation, None, False, False,
+                                   name="FullyConnectedNet_1",
                                    residual_connections=self.residual_connections)(critic_x)
-
+        if value_only:
+            return jnp.squeeze(critic, axis=-1)
         return pi, jnp.squeeze(critic, axis=-1)
 
 

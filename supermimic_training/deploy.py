@@ -57,9 +57,7 @@ class TendonController:
       if speed or turning
       else 0
     )
-    command = np.asarray(
-      [[0.0 if turning else speed, float(turning), error]], dtype=np.float32
-    )
+    command = np.asarray([[speed, float(turning), error]], dtype=np.float32)
     target, state = self.session.run(
       None,
       {

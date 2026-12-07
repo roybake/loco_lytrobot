@@ -23,11 +23,12 @@ from supermimic.tasks.lyt.evaluation import (
   keyboard,
   terrain_trial,
 )
+from supermimic.tasks.lyt.policy import FORMAT
 from supermimic.tasks.lyt.runner import build_evaluation_policy, read_checkpoint
 
 
 @torch.no_grad()
-def rollout(robot, policy, speeds, video):
+def rollout(robot, policy, speeds, video, policy_format=FORMAT):
   sim = CommandSimulation(robot)
   results = []
   with ExitStack() as stack:
@@ -57,7 +58,7 @@ def rollout(robot, policy, speeds, video):
         continue
       obs = sim.reset()
       history = obs["actor"][:, None].repeat(1, robot.history, 1)
-      drive = DriveCommand(float(speed))
+      drive = DriveCommand(float(speed), robot if policy_format == FORMAT else None)
       start = sim.data.qpos[:2].copy()
       for step in range(1, robot.episode_steps + 1):
         command = drive.update(True, 0, obs["full_state"][:, 3:7])
@@ -97,32 +98,29 @@ def main():
   path = args.checkpoint.expanduser()
   if path.suffix == ".onnx":
     policy = OnnxPolicy(path)
+    policy_format = policy.policy_format
     robot_config = json.loads((path.parent / "config.json").read_text())["robot"]
-    reward = robot_config.get("reward", {})
-    for key in (
-      "step_length_tracking_coef",
-      "step_length_symmetry_coef",
-      "step_length_scale_m",
-    ):
-      reward.pop(key, None)
-    robot = RobotConfig.from_saved(robot_config)
+    robot = RobotConfig.for_evaluation(robot_config)
   else:
     robot, actor = build_evaluation_policy(read_checkpoint(path), "cpu")
     policy = actor.act
+    policy_format = actor.policy_format
   low, high = robot.walking_speed
   if args.walk_speed is not None and not low <= args.walk_speed <= high:
     parser.error(f"--walk-speed must be in [{low}, {high}] m/s")
   if args.episodes < 1:
     parser.error("--episodes must be positive")
   if args.keyboard:
-    keyboard(robot, policy, walk_speed=args.walk_speed)
+    keyboard(robot, policy, walk_speed=args.walk_speed, policy_format=policy_format)
   else:
     speeds = (
       np.linspace(low, high, args.episodes)
       if args.walk_speed is None
       else [args.walk_speed] * args.episodes
     )
-    print(json.dumps(rollout(robot, policy, speeds, args.video), indent=2))
+    print(
+      json.dumps(rollout(robot, policy, speeds, args.video, policy_format), indent=2)
+    )
 
 
 if __name__ == "__main__":

@@ -307,22 +307,35 @@ class LYTInitialState(InitialStateHandler):
             if env.walking_commands is not None:
                 from .walking import (sample_walking_command_speed, rotate_quaternion, walking_reference_pose,
                                       walking_reference_height,
-                                      STANDING_TRANSITION_SPEED)
-                speed, carry = sample_walking_command_speed(env, carry, backend)
+                                      STANDING_TRANSITION_SPEED, yaw)
+                recorded = env.reference_config.get("recorded_commands", False)
+                speed, carry = sample_walking_command_speed(
+                    env, carry, backend, standing_probability=0.0 if recorded else 0.2)
                 heading, carry = random_uniform(carry, (), -np.pi, np.pi, backend)
                 if env.fixed_start:
                     speed = backend.asarray(env.target_speed)
                     heading = backend.asarray(0.0)
-                if env.walking_commands["initial_stand_time"] > 0:
-                    speed = backend.asarray(0.0)
-                    carry = carry.replace(traj_state=carry.traj_state.replace(
-                        subtraj_step_no=backend.asarray(0, dtype=int),
-                        subtraj_step_no_init=backend.asarray(0, dtype=int)))
-                qpos = walking_reference_pose(qpos, env.standing_qpos, speed, STANDING_TRANSITION_SPEED, backend)
-                height, vertical_velocity = walking_reference_height(env, speed, carry.traj_state.subtraj_step_no, backend)
-                qpos = backend.concatenate((qpos[:2], (height+surface)[None], qpos[3:]))
-                qvel = qvel*(speed/env.reference_speed)
-                qvel = backend.concatenate((qvel[:2], vertical_velocity[None], qvel[3:]))
+                if recorded:
+                    choice, carry = random_uniform(carry, (), 0, 1, backend)
+                    moving = (choice < self.rsi_probability) & (not env.fixed_start)
+                    speed = backend.where(moving, speed, 0.0)
+                    standing = backend.asarray(env.standing_qpos[2:])
+                    standing = backend.concatenate((standing[:1]+surface, standing[1:]))
+                    qpos = backend.concatenate((xy, backend.where(moving, qpos[2:], standing)))
+                    heading = heading-yaw(qpos[3:7], backend)
+                    qvel = qvel*(speed/env.reference_speed)
+                else:
+                    if env.walking_commands["initial_stand_time"] > 0:
+                        speed = backend.asarray(0.0)
+                        carry = carry.replace(traj_state=carry.traj_state.replace(
+                            subtraj_step_no=backend.asarray(0, dtype=int),
+                            subtraj_step_no_init=backend.asarray(0, dtype=int)))
+                    qpos = walking_reference_pose(qpos, env.standing_qpos, speed, STANDING_TRANSITION_SPEED, backend)
+                    height, vertical_velocity = walking_reference_height(
+                        env, speed, carry.traj_state.subtraj_step_no, backend)
+                    qpos = backend.concatenate((qpos[:2], (height+surface)[None], qpos[3:]))
+                    qvel = qvel*(speed/env.reference_speed)
+                    qvel = backend.concatenate((qvel[:2], vertical_velocity[None], qvel[3:]))
                 sensor = carry.observation_states.sensors.replace(target_speed=speed)
                 carry = carry.replace(observation_states=carry.observation_states.replace(sensors=sensor))
                 c, s = backend.cos(heading), backend.sin(heading)

@@ -138,6 +138,9 @@ def load_checkpoint(location, which="latest"):
     if data["algorithm"] == "amp" and data["config"]["environment"].get("reward_type") == "LYTReferenceReward":
         from .amp import LYTReferenceAMPJax
         algorithm = LYTReferenceAMPJax
+    elif data["algorithm"] == "amp" and data["config"]["environment"].get("reference", {}).get("recorded_commands", False):
+        from .amp import LYTCommandAMPJax
+        algorithm = LYTCommandAMPJax
     elif data["algorithm"] == "amp" and data["config"]["environment"].get("walking_commands") is not None:
         from .amp import LYTWalkingAMPJax
         algorithm = LYTWalkingAMPJax
