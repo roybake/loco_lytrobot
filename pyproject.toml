@@ -25,7 +25,7 @@ dependencies = [
     "opencv-python",
     "tqdm",
     "wandb",
-    "torch==2.13.0+cu129",
+    "torch==2.13.0",
     "onnx>=1.16",
     "onnxruntime>=1.20",
 ]
