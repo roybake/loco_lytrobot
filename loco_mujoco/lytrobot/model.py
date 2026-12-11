@@ -13,7 +13,8 @@ ROBOT_ROOT = PROJECT_ROOT / "robot"
 MODEL_FILES = {"amp": "MJCFmodelfinal.xml", "deepmimic": "MJCFmodel_stair.xml"}
 IMU_NAMES = ("root", "femur_r", "tibia_r", "foot_r", "femur_l", "tibia_l", "foot_l")
 LANE_Y = {"flat": 0.0, "rough": 60.0, "slope_up": 120.0, "slope_down": 140.0}
-TERRAIN_FILES = {"rough": "rough.xml", "slope_up": "slope.xml", "slope_down": "slope.xml"}
+TERRAIN_FILES = {"rough": "rough.xml", "slope_up": "slope.xml", "slope_down": "slope.xml",
+                 "complex": "scene_terrain.xml"}
 
 
 def import_terrain(spec, path, prefix, y_offset=0.0):
@@ -97,7 +98,23 @@ def build_spec(task="amp", collision="box", terrain=None, robot_dir=None):
             file = Path(file)
             if not file.is_absolute():
                 file = PROJECT_ROOT / file
-            import_terrain(spec, file, kind, LANE_Y[kind])
+            if kind == "complex":
+                spec.delete(floor)
+                for light in list(spec.lights):
+                    spec.delete(light)
+                for texture in list(spec.textures):
+                    if texture.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX:
+                        spec.delete(texture)
+                scene = mujoco.MjSpec.from_file(str(file))
+                for geom in scene.worldbody.geoms:
+                    if geom.contype or geom.conaffinity:
+                        geom.priority = 1  # Use sampled ground friction even below the foot's friction.
+                for field in scene.hfields:
+                    field.file = str(file.parent / field.file)
+                spec.attach(scene, prefix="course_", frame=spec.worldbody.add_frame())
+                spec.visual.headlight = scene.visual.headlight
+            else:
+                import_terrain(spec, file, kind, LANE_Y[kind])
     # Robot contact geometry is restricted to the supplied feet and toes.
     for geom in spec.geoms:
         if geom.parent.name != "world" and geom.name not in FOOT_GEOM_NAMES:

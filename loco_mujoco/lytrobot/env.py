@@ -16,6 +16,7 @@ from .contacts import init_contact_indices, reference_ground_contacts, reference
 from .model import (build_spec, surface_height, heightfield_surfaces, LANE_Y,
                     MODEL_FILES, TERRAIN_FILES, PROJECT_ROOT, ROBOT_ROOT)
 from .motion import make_trajectory, load_clip
+from .command_terrain import TerrainCourse
 from .footsteps import (sole_corners, tread_contacts, reference_footsteps,
                         footstep_observation)
 from .feasibility import audit_dynamics
@@ -183,7 +184,7 @@ class LYTAMPFeatures(StatefulObservation):
         state = self.init_state(env, carry.key, model, data, backend)
         return data, carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
 
-    def kinematic_features(self, env, data, backend, target_velocity):
+    def kinematic_features(self, env, data, backend, target_velocity, ground_height=None):
         rotation = data.xmat[self.root_id].reshape((3, 3))
         feet = (data.xpos[self.foot_ids]-data.xpos[self.root_id]) @ rotation
         orientation = data.qpos[3:7]
@@ -198,7 +199,9 @@ class LYTAMPFeatures(StatefulObservation):
         velocity = backend.concatenate((linear @ rotation, angular, data.qvel[self.joint_qvel]))
         features = backend.concatenate((orientation, data.qpos[self.joint_qpos], velocity, feet.ravel()))
         if env.task == "amp":
-            height = data.qpos[2]-env.terrain_height(data.qpos[0], data.qpos[1], backend)
+            if ground_height is None:
+                ground_height = env.terrain_height(data.qpos[0], data.qpos[1], backend)
+            height = data.qpos[2]-ground_height
             features = backend.concatenate((backend.asarray([height]), features))
         return features
 
@@ -302,10 +305,15 @@ class LYTRobot(LocoEnv):
         error = backend.sum(backend.abs(reward.landing_lead-target)*valid)
         both = backend.all(valid)
         symmetry = backend.where(both, backend.abs(reward.landing_lead[0]-reward.landing_lead[1]), 0.0)
-        return {"heading_error": backend.where(active, heading_error, 0.0),
-                "heading_active": backend.asarray(active, dtype=float),
-                "step_length_error": error, "step_length_active": backend.sum(valid),
-                "step_symmetry_error": symmetry, "step_symmetry_active": backend.asarray(both, dtype=float)}
+        metrics = {"heading_error": backend.where(active, heading_error, 0.0),
+                   "heading_active": backend.asarray(active, dtype=float),
+                   "step_length_error": error, "step_length_active": backend.sum(valid),
+                   "step_symmetry_error": symmetry, "step_symmetry_active": backend.asarray(both, dtype=float)}
+        if state.route is not None:
+            failed = (state.stalled | self.course.outside(data.qpos[:2], backend)
+                      | self._terminal_state_handler.health_failed(self, data, backend, carry))
+            metrics["route_complete"] = state.route.complete & ~failed
+        return metrics
 
     def __init__(self, task="amp", reference=None, sensors=None, control=None,
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
@@ -330,9 +338,19 @@ class LYTRobot(LocoEnv):
         self.manual_commands = False
         self._manual_heading_request = None
         self.walking_commands = None
+        self.course = None
+        self.terrain_config = dict(terrain or {})
+        self.terrain_types = list(self.terrain_config.get("types", ["flat", "slope_up", "slope_down", "rough"]))
+        complex_terrain = self.terrain_types == ["complex"]
+        if complex_terrain:
+            if (task != "amp" or walking_commands is None or self.reference_control
+                    or not (reference or {}).get("recorded_commands") or "turn_angle_range" not in walking_commands):
+                raise ValueError("Complex terrain requires command AMP with recorded walking and heading commands")
+        elif not self.terrain_types or any(kind not in LANE_Y for kind in self.terrain_types):
+            raise ValueError("Use flat/slope_up/slope_down/rough lanes, or complex terrain alone")
         if walking_commands is not None:
-            if task != "amp" or student_policy or list((terrain or {}).get("types", [])) != ["flat"]:
-                raise ValueError("walking_commands requires the flat AMP task without student_policy")
+            if task != "amp" or student_policy or not (complex_terrain or self.terrain_types == ["flat"]):
+                raise ValueError("walking_commands requires flat or complex AMP terrain without student_policy")
             sensors = dict(sensors or {})
             speed_range = tuple(sensors.get("speed_range", SPEED_RANGE))
             if (len(speed_range) != 2 or not np.isfinite(speed_range).all()
@@ -372,10 +390,6 @@ class LYTRobot(LocoEnv):
         if student_policy and (task != "amp" or list((terrain or {}).get("types", [])) != ["flat"]):
             raise ValueError("The recurrent student profile uses the flat AMP walking task")
         self.fixed_start = fixed_start
-        self.terrain_config = dict(terrain or {})
-        self.terrain_types = list(self.terrain_config.get("types", ["flat", "slope_up", "slope_down", "rough"]))
-        if not self.terrain_types or any(kind not in LANE_Y for kind in self.terrain_types):
-            raise ValueError("terrain.types must select flat/slope_up/slope_down/rough")
         self.expert_samples = int(expert_samples)
         if self.expert_samples < 2:
             raise ValueError("expert_samples must be >= 2")
@@ -435,10 +449,15 @@ class LYTRobot(LocoEnv):
         self.tracking_qpos_indices = self.model.jnt_qposadr[tracking_joints].copy()
         self.tracking_qvel_indices = self.model.jnt_dofadr[tracking_joints].copy()
         self.heightfields = heightfield_surfaces(self.model)
+        if complex_terrain:
+            field, = self.heightfields
+            self.course = TerrainCourse(self.model, field, self.terrain_config)
         self.spawn_offsets = []
         ray_data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, ray_data)
         for kind in self.terrain_types:
+            if kind == "complex":
+                continue  # Course starts are sampled continuously at reset.
             default_x = {"slope_up": 2.0, "slope_down": 5.0}.get(kind, 0.0)
             x = self.terrain_config.get("spawn_x", {}).get(kind, default_x)
             count = 1 if fixed_start else int(self.terrain_config.get("spawn_variants", 16))
@@ -569,6 +588,8 @@ class LYTRobot(LocoEnv):
         return height
 
     def terrain_height(self, x, y, backend):
+        if self.course is not None:
+            return self.course.height(backend.stack((x, y)), backend)
         return surface_height(x, y, self.heightfields, backend)
 
     def set_walking_command(self, speed, yaw_rate, heading_delta=0.0):
@@ -643,6 +664,8 @@ class LYTRobot(LocoEnv):
         data, carry = super()._reset_carry(model, data, carry)
         # Control reset changes ctrl after initial-state/randomization forward.
         # IMUs must describe the initialized length commands, not ctrl=0.
+        if self._domain_randomizer.sheath is not None:
+            self._domain_randomizer.sheath.apply(model, data, carry.domain_randomizer_state.sheath_mu, np)
         mujoco.mj_forward(model, data)
         return data, carry
 
@@ -650,6 +673,8 @@ class LYTRobot(LocoEnv):
         from mujoco import mjx
         data, carry = super()._mjx_reset_carry(model, data, carry)
         model, data, carry = self._domain_randomizer._apply(model, data, carry, jnp)
+        if self._domain_randomizer.sheath is not None:
+            model = self._domain_randomizer.sheath.apply(model, data, carry.domain_randomizer_state.sheath_mu, jnp)
         return mjx.forward(model, data), carry
 
     # LocoEnv normally recenters reference XY at each reset. Both these tasks

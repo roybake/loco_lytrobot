@@ -112,7 +112,7 @@ class TrainingTracker:
         }
         if hasattr(metrics, "mean_step_reward"):
             values["train/task_step_reward"] = np.atleast_1d(np.asarray(metrics.mean_step_reward))
-        for name in ("mean_speed_error", "survival_rate"):
+        for name in ("mean_speed_error", "survival_rate", "route_completion_rate"):
             if hasattr(metrics, name):
                 values[f"train/{name}"] = np.atleast_1d(np.asarray(getattr(metrics, name)))
         counts = (np.atleast_1d(np.asarray(metrics.completed_episodes))
@@ -167,7 +167,7 @@ class TrainingTracker:
             subprocess.run(
                 [sys.executable, "-m", "loco_mujoco.lytrobot.evaluate", str(checkpoint),
                  "--headless", "--episodes", str(self.best_video_episodes),
-                 "--best-video-output", str(video_path)],
+                 "--best-video-output", str(video_path), "--training-step", str(completed_timesteps)],
                 cwd=Path(__file__).resolve().parents[2],
                 env={**os.environ, "JAX_PLATFORMS": "cpu", "MUJOCO_GL": "egl"}, check=True,
             )

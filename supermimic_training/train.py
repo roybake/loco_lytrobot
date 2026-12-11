@@ -13,7 +13,6 @@ from supermimic.scripts.train_utils import setup_device
 from supermimic.tasks.lyt.config import (
   ROOT,
   RobotConfig,
-  TerrainConfig,
   TrainingConfig,
   load_config,
 )
@@ -28,6 +27,10 @@ def main(*, terrain=False):
   source.add_argument("--config", type=Path)
   source.add_argument("--resume", type=Path)
   parser.add_argument("--total-steps", type=int)
+  if terrain:
+    parser.add_argument(
+      "--route-seconds", type=float, help="Maximum terrain episode duration in seconds"
+    )
   parser.add_argument(
     "--output", type=Path, default=ROOT / ("terrain_runs" if terrain else "runs")
   )
@@ -55,10 +58,12 @@ def main(*, terrain=False):
     parser.error(
       "Resume terrain runs with train_terrain.py and flat runs with train.py"
     )
-  if terrain:
-    robot = replace(robot, terrain=robot.terrain or TerrainConfig())
   if not terrain and robot.terrain is not None:
     parser.error("Terrain configuration requires train_terrain.py")
+  if terrain and args.route_seconds is not None:
+    robot = replace(
+      robot, terrain=replace(robot.terrain, route_seconds=args.route_seconds)
+    )
   if args.total_steps is not None:
     training = replace(training, total_steps=args.total_steps)
   if args.wandb_project:

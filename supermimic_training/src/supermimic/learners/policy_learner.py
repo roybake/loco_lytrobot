@@ -123,7 +123,7 @@ class BpttPolicyLearner:
     return {
       "reward": (
         torch.stack([step["reward"] for step in rollout]).mean()
-        if getattr(self.wm_env, "flat_commands", False)
+        if getattr(self.wm_env, "command_amp", False)
         else ret.mean().detach() / cfg.horizon / self.wm_env.representation.dt
       ),
       "grad_norm": grad_norm,

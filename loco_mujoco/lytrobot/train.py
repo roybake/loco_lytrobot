@@ -50,8 +50,11 @@ def load_config(name, overrides=()):
     path = Path(name)
     if not path.is_file():
         path = CONFIG_DIR / (name if name.endswith(".yaml") else name + ".yaml")
-    config = OmegaConf.merge(OmegaConf.load(CONFIG_DIR / "base.yaml"), OmegaConf.load(path),
-                             OmegaConf.from_dotlist(list(overrides)))
+    profile = OmegaConf.load(path)
+    parent = profile.pop("extends", None)
+    config = OmegaConf.merge(OmegaConf.load(CONFIG_DIR / "base.yaml"),
+                             OmegaConf.load(path.parent / parent) if parent else {},
+                             profile, OmegaConf.from_dotlist(list(overrides)))
     if config.environment.reference.get("recorded_commands", False):
         speeds = []
         for source in config.environment.reference.expert_paths:
@@ -206,6 +209,8 @@ def observation_contract(env):
         if "turn_angle_range" in env.walking_commands:
             contract["walking_commands"]["turn_angle_range_deg"] = list(env.walking_commands["turn_angle_range"])
             contract["walking_commands"]["heading_control"] = "continuous_relative_target"
+        if env.course is not None:
+            contract["walking_commands"]["heading_control"] = "terrain_waypoint_bearing"
         if env._reward_function.get_name() == "LYTWalkingReward":
             contract["walking_commands"].update(
                 amp_root_velocity="actual_horizontal_velocity",
@@ -308,6 +313,10 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
         if (not np.array_equal(np.asarray(old_conf.network.actor_obs_ind), contract["actor_indices"])
                 or not np.array_equal(np.asarray(old_conf.network.critic_obs_ind), contract["critic_indices"])):
             raise ValueError("Checkpoint network observation indices differ from the current environment")
+    randomizer = env._domain_randomizer
+    completed = int(saved_progress.get("completed_timesteps", 0)) if resume else 0
+    if env.course is not None:
+        randomizer.set_training_progress(completed, int(config.experiment.num_envs))
     OmegaConf.save(config, output / "config.yaml")
     save_audit(env.reference_audit, output / "reference_audit.json")
     (output / "observation_contract.json").write_text(json.dumps(contract, indent=2) + "\n")
@@ -344,12 +353,10 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
         algorithm = LYTWalkingAMPJax
     rollout_state = None
     resume_rng = None
-    completed = 0
     best_score = None
     best_policy_score = None
     best_arrays = None
     if resume:
-        completed = int(saved_progress.get("completed_timesteps", 0))
         resume_rng = saved_progress.get("rng")
         previous_tracking = checkpoint_run_directory(resume) / "wandb_run.json"
         if (previous_tracking.is_file() and previous_tracking.parent != output
@@ -487,6 +494,9 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                                         +np.exp(-step_error/0.10)
                                         +np.exp(-symmetry_error/0.10)+style)/6
                             policy_score = (int(qualified), float(accuracy))
+                            if env.course is not None:
+                                completion = weighted_mean(metrics.route_completion_rate, metrics.completed_episodes)
+                                policy_score = (completion, *policy_score)
                     elif score is not None and survival is not None and np.isfinite(speed_error):
                         policy_score = (survival, -speed_error, score)
                     is_best = (policy_score is not None
@@ -549,6 +559,10 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                         else:
                             record[name] = float(finite.mean()) if finite.size else None
                     if config.algorithm == "amp":
+                        if env.course is not None:
+                            record["randomization_intensity"] = float(randomizer.intensity(completed_timesteps, np))
+                            record["route_completion_rate"] = weighted_mean(metrics.route_completion_rate,
+                                                                            metrics.completed_episodes)
                         record["discriminator_policy"] = float(np.mean(np.asarray(metrics.discriminator_output_policy)))
                         record["discriminator_expert"] = float(np.mean(np.asarray(metrics.discriminator_output_expert)))
                         record.update(reward_breakdown(metrics, config.experiment))

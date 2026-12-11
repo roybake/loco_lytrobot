@@ -176,9 +176,7 @@ def prepare_motions(cfg, output):
   output.mkdir(parents=True, exist_ok=True)
   targets = []
   joint_names = np.asarray([model.joint(i).name for i in range(1, model.njnt)])
-  for source_path in training_motion_paths(
-    cfg.reference_path, terrain=cfg.terrain is not None
-  ):
+  for source_path in training_motion_paths(cfg.reference_path):
     with np.load(source_path, allow_pickle=True) as source:
       q, v = resample_clip(
         model,
@@ -187,7 +185,7 @@ def prepare_motions(cfg, output):
         source["qvel"],
         float(source["frequency"]),
         cfg.dt,
-        include_endpoint=cfg.terrain is not None,
+        include_endpoint=False,
       )
     rotation = Rotation.from_quat(q[:, [4, 5, 6, 3]])
     target = output / source_path.name

@@ -49,7 +49,9 @@ environment:
     #  - robot/reference_data/command_amp/walk_1p0_straight.npz
     clip_to_joint_limits: false
   randomization:
-    enabled: false
+    enabled: true
+    sheath_mu_range: [0.05, 0.10]    # 每条腱绳与鞘管的摩擦系数范围（估计）
+    sheath_friction_limit_n: 10.0    # 单条肌腱全路径的实测摩擦力上限（N）
   terrain:
     types: [flat]
   terminal:

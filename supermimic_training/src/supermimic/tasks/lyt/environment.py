@@ -31,11 +31,11 @@ from supermimic.tasks.lyt.episode import (
 )
 from supermimic.tasks.lyt.flat_command import FlatCommandEpisode
 from supermimic.tasks.lyt.motion_episode import MotionEpisode
-from supermimic.tasks.lyt.motion_sequence import MotionSequence
 from supermimic.tasks.lyt.policy import heading as pelvis_heading
 from supermimic.tasks.lyt.randomization import LytRandomization, reset_randomization
 from supermimic.tasks.lyt.rewards import WalkingReward, walking_reward
 from supermimic.tasks.lyt.robot import TRACKED, TendonSensors, build_model, robot_spec
+from supermimic.tasks.lyt.terrain_episode import TerrainEpisode
 
 
 def standing_pose(cfg):
@@ -229,7 +229,7 @@ class LytMotionCommandCfg(MotionCommandCfg):
   external_control: bool = False
   tracking: bool = False
   motion_clip: int | None = None
-  sequence: bool = False
+  command_amp: bool = False
 
   def build(self, env):
     return LytMotionCommand(self, env)
@@ -238,26 +238,23 @@ class LytMotionCommandCfg(MotionCommandCfg):
 class LytMotionCommand(MotionCommand):
   def __init__(self, cfg, env):
     super().__init__(cfg, env)
-    episode = MotionEpisode if cfg.tracking else WalkingEpisode
-    if cfg.sequence:
-      episode = MotionSequence
+    self.command_amp = cfg.command_amp
     if cfg.robot.terrain is not None:
-      from supermimic.tasks.lyt.terrain_episode import TerrainEpisode
-
       episode = TerrainEpisode
-    self.flat_commands = cfg.sequence and cfg.robot.terrain is None
-    if self.flat_commands:
+    elif self.command_amp:
       episode = FlatCommandEpisode
+    else:
+      episode = MotionEpisode if cfg.tracking else WalkingEpisode
     self.episode = episode(cfg.robot, self.motion)
+    terrain = self.episode.terrain if cfg.robot.terrain is not None else None
     self.reward = (
-      CommandReward(cfg.robot, env, self.motion)
-      if self.flat_commands
+      CommandReward(cfg.robot, env, self.motion, terrain)
+      if self.command_amp
       else WalkingReward(
         cfg.robot,
         env,
         self.motion.fk.joint_names,
         tracking=cfg.tracking,
-        terrain=self.episode.terrain if cfg.robot.terrain is not None else None,
       )
     )
     self.reward_state = torch.zeros(
@@ -268,7 +265,7 @@ class LytMotionCommand(MotionCommand):
     self.walk_speeds = None
     self.state = self.episode.sample(env.num_envs)
     self._refresh_reference()
-    if self.flat_commands:
+    if self.command_amp:
       self.metrics.clear()  # No tracking error against a clocked reference.
 
   def reset(self, env_ids):
@@ -309,7 +306,7 @@ class LytMotionCommand(MotionCommand):
     lin = self.body_lin_vel_w[env_ids, 0]
     ang = self.body_ang_vel_w[env_ids, 0]
     joints, velocities = self.joint_pos[env_ids], self.joint_vel[env_ids]
-    if self.cfg.sequence:
+    if self.command_amp:
       # Exactly the model standing pose and zero velocity used by CommandSimulation.
       launch = (
         self.episode.frames(self.state[env_ids])
@@ -337,22 +334,12 @@ class LytMotionCommand(MotionCommand):
     self.state[ids] = torch.where(
       advance[:, None], self.episode.advance(self.state[ids]), self.state[ids]
     )
-    if self.cfg.robot.terrain is not None:
-      data = self.robot.data
-      aux = torch.cat(
-        (data.root_link_pos_w - self._env.scene.env_origins, data.root_link_quat_w), -1
-      )
-      self.state[ids] = torch.where(
-        advance[:, None],
-        self.episode.synchronize(self.state[ids], aux[ids]),
-        self.state[ids],
-      )
-    if not self.cfg.external_control and not self.flat_commands:
+    if not self.cfg.external_control and not self.command_amp:
       self._refresh_reference()
       self.update_relative_body_poses()
 
   def compute(self, dt, env_ids=None):
-    if self.cfg.external_control or self.flat_commands:
+    if self.cfg.external_control or self.command_amp:
       self._update_command(env_ids)
     else:
       super().compute(dt, env_ids)
@@ -365,7 +352,7 @@ class LytMotionCommand(MotionCommand):
 
   def set_velocity(self, velocity, target):
     self.state = self.episode.set_velocity(self.state, velocity, target)
-    if not self.cfg.external_control and not self.flat_commands:
+    if not self.cfg.external_control and not self.command_amp:
       self._refresh_reference()
       self.update_relative_body_poses()
 
@@ -378,49 +365,42 @@ class LytTerminationManager(TerminationManager):
     dones = super().compute()
     env = self._env
     motion = env.command_manager.get_term("motion")
+    if motion.command_amp:
+      speed, heading, _ = motion.episode.reward_targets(motion.state)
+      active = speed > 0
+    elif motion.cfg.tracking:
+      speed, turning, heading = motion.episode.command_target(motion.state)
+      heading = torch.where(
+        turning, pelvis_heading(env.scene["robot"].data.root_link_quat_w), heading
+      )
+      active = speed > 0
+    else:
+      state = motion.state
+      heading = state[:, HEADING] + state[:, TURN] * env.step_dt
+      speed, active = state[:, SPEED], state[:, STAND] <= 1
+    direction = torch.stack((heading.cos(), heading.sin()), -1)
+    forward = (env.sim.data.qvel[:, :2] * direction).sum(-1)
+    finished = self._term_dones["time_out"]
+    failed = self._term_dones["health"] | self._term_dones["forward_progress"]
+    metrics = {
+      "completed": dones.sum(),
+      "speed_error": torch.where(active, (forward - speed).abs(), 0.0).sum(),
+      "speed_samples": active.sum(),
+    }
     if motion.cfg.robot.terrain is not None:
+      failed = failed | self._term_dones["terrain_boundary"]
+      finished = finished | self._term_dones["route_complete"]
       xy = env.scene["robot"].data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2]
       goals = motion.episode.goals_reached(motion.state, xy)
-      valid = ~(
-        self._term_dones["health"]
-        | self._term_dones["terrain_boundary"]
-        | self._term_dones["forward_progress"]
-      )
       # Only valid arrivals on the terminal step count toward route success.
-      goals = torch.where(valid, goals, motion.state[:, motion.episode.target_index])
-      env.extras["policy_metrics"] = {
-        "routes": dones.sum(),
-        "all_goals": (dones & (goals == motion.episode.terrain.goal_count)).sum(),
-        "goals_reached": torch.where(dones, goals, 0).sum(),
-      }
-    else:
-      # Collect terminal-state statistics before automatic episode resets.
-      if motion.flat_commands:
-        speed, heading, _ = motion.episode.reward_targets(motion.state)
-        active = speed > 0
-      elif motion.cfg.tracking:
-        speed, turning, heading = motion.episode.command_target(motion.state)
-        heading = torch.where(
-          turning, pelvis_heading(env.scene["robot"].data.root_link_quat_w), heading
-        )
-        active = speed > 0
-      else:
-        state = motion.state
-        heading = state[:, HEADING] + state[:, TURN] * env.step_dt
-        speed, active = state[:, SPEED], state[:, STAND] <= 1
-      direction = torch.stack((heading.cos(), heading.sin()), -1)
-      velocity = env.sim.data.qvel[:, :2]
-      forward = (velocity * direction).sum(-1)
-      env.extras["policy_metrics"] = {
-        "completed": dones.sum(),
-        "survived": (
-          self._term_dones["time_out"]
-          & ~self._term_dones["health"]
-          & ~self._term_dones["forward_progress"]
-        ).sum(),
-        "speed_error": torch.where(active, (forward - speed).abs(), 0.0).sum(),
-        "speed_samples": active.sum(),
-      }
+      goals = torch.where(failed, motion.state[:, motion.episode.target_index], goals)
+      metrics.update(
+        routes=dones.sum(),
+        all_goals=(dones & (goals == motion.episode.terrain.goal_count)).sum(),
+        goals_reached=torch.where(dones, goals, 0).sum(),
+      )
+    metrics["survived"] = (finished & ~failed).sum()
+    env.extras["policy_metrics"] = metrics
     return dones
 
   def reset(self, env_ids=None):
@@ -450,7 +430,7 @@ class LytEnv(ManagerBasedRlEnv):
 
   def step(self, action):
     motion = self.command_manager.get_term("motion")
-    if motion.cfg.tracking and not motion.flat_commands:
+    if motion.cfg.tracking and not motion.command_amp:
       motion.previous_contact = (
         motion.reward.geom_contacts(self).reshape(-1, 2, 2).amax(-1)
       )
@@ -520,9 +500,8 @@ def configure_physics(robot_cfg, model):
 def environment_config(
   robot_cfg, motions, play=False, tracking=False, external_control=False
 ):
-  if not (tracking and not play and robot_cfg.terrain is None) and isinstance(
-    robot_cfg.reward, CommandRewardConfig
-  ):
+  command_amp = (tracking and not play) or robot_cfg.terrain is not None
+  if not command_amp and isinstance(robot_cfg.reward, CommandRewardConfig):
     robot_cfg = replace(robot_cfg, reward=RewardConfig())
   model, pose = standing_pose(robot_cfg)
   tendon_names = [model.tendon(int(t)).name for t in model.actuator_trnid[:, 0]]
@@ -597,13 +576,13 @@ def environment_config(
       robot=robot_cfg,
       external_control=external_control,
       tracking=tracking,
-      sequence=tracking and not play,
+      command_amp=command_amp,
     )
   }
   cfg.events = {
     "domain_randomization": EventTermCfg(func=reset_randomization, mode="reset")
   }
-  if tracking and not play and robot_cfg.terrain is None:
+  if command_amp:
     cfg.scale_rewards_by_dt = False
     cfg.rewards = {"walking": RewardTermCfg(func=command_reward, weight=1.0)}
   else:
@@ -634,6 +613,8 @@ def environment_config(
     cfg.terminations["route_complete"] = TerminationTermCfg(func=terrain_route_complete)
     cfg.terminations["terrain_boundary"] = TerminationTermCfg(func=terrain_outside)
     cfg.sim.nconmax, cfg.sim.njmax = 128, 512
+  if not play and robot_cfg.randomization.enabled:
+    cfg.sim.njmax += model.ntendon
   cfg.episode_length_s = robot_cfg.dt * robot_cfg.max_episode_steps
   cfg.viewer.entity_name, cfg.viewer.body_name = "robot", "pelvis"
   return cfg

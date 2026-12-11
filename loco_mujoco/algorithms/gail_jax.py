@@ -39,6 +39,7 @@ class GailSummaryMetrics(SummaryMetrics):
     mean_heading_error: float = float("nan")
     mean_step_length_error: float = float("nan")
     mean_step_symmetry_error: float = float("nan")
+    route_completion_rate: float = float("nan")
 
 
 @dataclass(frozen=True)
@@ -598,10 +599,16 @@ class GAILJax(JaxRLAlgorithmBase):
             logged_metrics = traj_batch.metrics
             episode_count = jnp.sum(logged_metrics.done)
             horizon = float(getattr(env.info, "horizon", 0))
+            survived = logged_metrics.returned_episode_lengths >= horizon
+            route_completion_rate = jnp.nan
+            if isinstance(traj_batch.info, dict) and "route_complete" in traj_batch.info:
+                complete = traj_batch.info["route_complete"]
+                survived = (survived & ~traj_batch.absorbing) | complete
+                route_completion_rate = jnp.where(episode_count > 0,
+                    jnp.sum(logged_metrics.done & complete) / jnp.maximum(episode_count, 1), jnp.nan)
             survival_rate = jnp.where(
                 episode_count > 0,
-                jnp.sum(logged_metrics.done
-                        & (logged_metrics.returned_episode_lengths >= horizon))
+                jnp.sum(logged_metrics.done & survived)
                 / jnp.maximum(episode_count, 1),
                 jnp.nan)
             mean_speed_error = jnp.nan
@@ -636,6 +643,7 @@ class GAILJax(JaxRLAlgorithmBase):
                 completed_episodes=jnp.sum(logged_metrics.done),
                 mean_speed_error=mean_speed_error,
                 survival_rate=survival_rate,
+                route_completion_rate=route_completion_rate,
                 **{
                     name: jnp.where(jnp.sum(traj_batch.info[active]) > 0,
                                     jnp.sum(traj_batch.info[error])/jnp.maximum(jnp.sum(traj_batch.info[active]), 1),

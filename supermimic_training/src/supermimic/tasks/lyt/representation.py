@@ -8,7 +8,7 @@ from supermimic.replay_buffer import ReplayBuffer
 from supermimic.representations import GenCoordRepresentation, _root_loss_blocks
 from supermimic.utils.gencoord_helpers import decompose_rep_state
 
-from .amp_reward import STYLE_WEIGHT, TASK_SCALE, motion_frame
+from .amp_reward import STYLE_WEIGHT, TASK_SCALE
 
 
 class LytReplayBuffer(ReplayBuffer):
@@ -61,10 +61,10 @@ class LytRepresentation(GenCoordRepresentation):
 
   def bind(self, env, sim_context):
     super().bind(env, sim_context)
-    self.flat_commands = env.command_manager.get_term("motion").flat_commands
-    end = self.sensor_offset if self.flat_commands else self.sensor_offset - 4
+    self.command_amp = env.command_manager.get_term("motion").command_amp
+    end = self.sensor_offset if self.command_amp else self.sensor_offset - 4
     self.reward_groups = {"reward_measurement": slice(self.reward_offset, end)}
-    if not self.flat_commands:
+    if not self.command_amp:
       self.reward_groups["contact_speed"] = slice(end, self.sensor_offset)
     self.LOSS_WEIGHT_CONFIG = {
       **type(self).LOSS_WEIGHT_CONFIG,
@@ -245,8 +245,8 @@ class LytWorldModelEnv(WorldModelEnv):
   def _configure_termination(self, env):
     self.episode = env.unwrapped.command_manager.get_term("motion").episode
     self.reward = self.representation.reward
-    self.flat_commands = self.representation.flat_commands
-    if self.flat_commands:
+    self.command_amp = self.representation.command_amp
+    if self.command_amp:
       c = self.episode.cfg.reward
       positive = (
         0.05
@@ -260,7 +260,7 @@ class LytWorldModelEnv(WorldModelEnv):
       self.max_step_reward = (1 - STYLE_WEIGHT) * TASK_SCALE * positive + STYLE_WEIGHT
 
   def reset(self, batch):
-    if self.flat_commands:
+    if self.command_amp:
       self.style_history = batch["style_window"].detach()
     self.command_state = batch["command_state"].detach()
     self.reward_state = batch["reward_state"].detach()
@@ -268,7 +268,7 @@ class LytWorldModelEnv(WorldModelEnv):
 
   def _update_goal(self):
     self.reward_targets = self.episode.reward_targets(self.command_state)
-    if self.flat_commands:
+    if self.command_amp:
       self._ref_body_state = (None, None)
     else:
       self._ref_body_state = self.episode.body_state(self.command_state)
@@ -298,13 +298,13 @@ class LytWorldModelEnv(WorldModelEnv):
     measurements = self.rep_state[
       ..., representation.reward_offset : representation.sensor_offset
     ]
-    if self.flat_commands:
+    if self.command_amp:
       r = self.reward
       linear = quat_apply(self.aux_state[:, 3:7], velocity)
       omega = quat_apply(self.aux_state[:, 3:7], angular)
       ids = r.tracked_feet
       world = positions[:, ids] + (rotations[:, ids] @ r.offsets[..., None]).squeeze(-1)
-      frame = motion_frame(
+      frame = r.frame(
         self.aux_state,
         joints[:, r.joints],
         joint_velocities[:, r.joints],
@@ -326,6 +326,7 @@ class LytWorldModelEnv(WorldModelEnv):
         linear,
         omega,
         world,
+        rotations[:, ids],
         measurements,
         self.rep_state[:, -14:],
         self.reward_state,
@@ -357,8 +358,6 @@ class LytWorldModelEnv(WorldModelEnv):
 
   def _compute_commands(self):
     self.command_state = self.episode.advance(self.command_state)
-    if self.episode.cfg.terrain is not None:
-      self.command_state = self.episode.synchronize(self.command_state, self.aux_state)
     self._update_goal()
 
   def _compute_term_prob(self, aux_state, ref_body_pos_w, ref_body_quat_w):
@@ -376,7 +375,7 @@ class LytWorldModelEnv(WorldModelEnv):
       (1 - error) / self._termination_softness
     )
     health = -torch.expm1(log_survival * (self.representation.dt / 0.02))
-    if self.flat_commands:
+    if self.command_amp:
       # Use the simulator's failure boundary on the forward pass. Otherwise a
       # healthy, taller stance loses bootstrap value on every imagined step.
       fallen = (height < 0.45) | (height > 1.55) | (upright < 0.45)

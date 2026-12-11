@@ -34,8 +34,8 @@ def prepare_command_reference(env):
             table, contacts, leads = [], [], []
             for pose, velocity in zip(poses, velocities, strict=True):
                 data.qpos[:], data.qvel[:] = pose, velocity
-                mujoco.mj_forward(env.model, data)
-                table.append(feature.kinematic_features(env, data, np, np.zeros(2)))
+                mujoco.mj_kinematics(env.model, data)
+                table.append(feature.kinematic_features(env, data, np, np.zeros(2), ground_height=0.0))
                 contacts.append(reference_ground_contacts(env, data))
                 direction = np.array(
                     [np.cos(yaw(pose[3:7], np)), np.sin(yaw(pose[3:7], np))]

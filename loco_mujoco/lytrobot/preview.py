@@ -89,7 +89,6 @@ class KeyboardPolicyViewer:
         self.panel = VelocityPanel(self, self.env.walking_commands["walking_speed_range"],
                                    self.env.walking_commands.get("turn_angle_range", (-90.0, 90.0)))
         self.pressed = set()
-        self.cursor = (0.0, 0.0)
         columns = int(np.ceil(np.sqrt(len(envs))))
         self.offsets = np.array([[i//columns*2.0, i % columns*2.0, 0.0]
                                 for i in range(len(envs))])
@@ -111,6 +110,7 @@ class KeyboardPolicyViewer:
         self.camera.azimuth, self.camera.elevation = 90, -15
         self.options = mujoco.MjvOption()
         self.perturb = mujoco.MjvPerturb()
+        self.cursor = glfw.get_cursor_pos(self.window)
         glfw.set_key_callback(self.window, self.key_event)
         glfw.set_window_focus_callback(self.window, self.focus_event)
         glfw.set_cursor_pos_callback(self.window, self.mouse_move)
@@ -130,7 +130,8 @@ class KeyboardPolicyViewer:
 
     def mouse_button(self, window, button, action, mods):
         if button == glfw.MOUSE_BUTTON_LEFT:
-            self.panel.mouse_button(*glfw.get_cursor_pos(window), action == glfw.PRESS)
+            self.cursor = glfw.get_cursor_pos(window)
+            self.panel.mouse_button(*self.cursor, action == glfw.PRESS)
 
     def key_event(self, window, key, scancode, action, mods):
         arrows = (glfw.KEY_UP, glfw.KEY_DOWN, glfw.KEY_LEFT, glfw.KEY_RIGHT)
@@ -200,11 +201,11 @@ class KeyboardPolicyViewer:
             return
         height = max(glfw.get_window_size(window)[1], 1)
         mujoco.mjv_moveCamera(self.env.model, mujoco.mjtMouse.mjMOUSE_ROTATE_V,
-                             dx/height, dy/height, self.scene, self.camera)
+                             dx/height, dy/height, self.camera)
 
     def scroll(self, window, x, y):
         mujoco.mjv_moveCamera(self.env.model, mujoco.mjtMouse.mjMOUSE_ZOOM,
-                             0.0, -0.05*y, self.scene, self.camera)
+                             0.0, -0.05*y, self.camera)
 
     def lock(self):
         return nullcontext()

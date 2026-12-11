@@ -80,7 +80,13 @@ def contact_geometry(env, data, backend):
 def reference_ground_distances(env, data):
     """Signed distance from each foot's colliders to the ground."""
     pairs = np.unique(env.contact_geom_pairs, axis=0)
-    return np.asarray([
+    plane_z = 0.0
+    if env.course is not None:
+        # Recordings use a level floor at Z=0. Only compare with the parallel
+        # base plane, then express its distances relative to the recording floor.
+        pairs = pairs[pairs[:, 0] == env.course.plane_id]
+        plane_z = env.course.plane_z
+    return plane_z + np.asarray([
         min(mujoco.mj_geomDistance(env.model, data, int(ground), int(foot), 1.0, None)
             for ground, foot in pairs if env.model.geom_bodyid[foot] in bodies)
         for bodies in env.foot_contact_body_ids])

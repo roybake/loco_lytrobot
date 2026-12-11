@@ -129,6 +129,9 @@ class EvaluationEpisode:
             target = np.asarray(env.th.traj.data.qpos[-1, :3])
             success = bool(not self.absorbing and not self.motion_failed and np.linalg.norm(final-target) < 0.35
                            and env._additional_carry.traj_state.subtraj_step_no >= env.th.len_trajectory(0)-2)
+        elif env.course is not None and not env.manual_commands:
+            route = env._additional_carry.observation_states.sensors.route
+            success = bool(route.complete)
         elif env.walking_commands is not None:
             # Commanded routes include turns and stationary holds, so a fixed
             # world-X displacement cannot define a successful full episode.
@@ -137,8 +140,15 @@ class EvaluationEpisode:
             success = bool(not self.absorbing and final[0]-self.initial[0] >= 4.0
                            and abs(final[1]-self.initial[1]) < 0.5)
         fell = bool(self.absorbing and env._terminal_state_handler.health_failed(env, env._data, np))
+        outside = env.course is not None and env.course.outside(final[:2], np)
+        if env.course is not None:
+            success &= not (fell or outside or env._additional_carry.observation_states.sensors.stalled)
         if stop_reason is not None:
             termination_reason = stop_reason
+        elif outside:
+            termination_reason = "terrain_boundary"
+        elif env.course is not None and not env.manual_commands and success:
+            termination_reason = "route_complete"
         elif self.absorbing:
             termination_reason = ("insufficient_progress" if env.walking_commands is not None
                                   and env._additional_carry.observation_states.sensors.stalled and not fell
@@ -152,7 +162,8 @@ class EvaluationEpisode:
                 "termination_reason": termination_reason,
                 "tracking_failed": self.route_failed,
                 "route_failed": self.route_failed, "motion_failed": self.motion_failed,
-                "distance_m": float(final[0]-self.initial[0]), "success": success,
+                "distance_m": float(final[0]-self.initial[0]), "success": bool(success),
+                **({"goals_reached": int(route.index)} if env.course is not None and not env.manual_commands else {}),
                 "interrupted": stop_reason is not None,
                 "video": str(self.video_path) if self.video_path is not None else None,
                 "stairs_up_completed": self.up_complete if env.task == "deepmimic" else None,
@@ -250,7 +261,7 @@ def save_report(report, path):
     temporary.replace(path)
 
 
-def record_best_video(checkpoint, output, episodes=5):
+def record_best_video(checkpoint, output, episodes=5, training_step=None):
     """Keep the highest-return complete episode without a fall."""
     from .video import EvaluationVideo
 
@@ -263,6 +274,8 @@ def record_best_video(checkpoint, output, episodes=5):
         "LYTWalkingReward", "LYTReferenceWalkingReward")
     output.parent.mkdir(parents=True, exist_ok=True)
     env = LYTRobot(**env_config, policy_contract=saved_contract, headless=True)
+    if env.course is not None and training_step is not None:
+        env._domain_randomizer.set_training_progress(training_step, 0)
     results, best = [], None
     try:
         limit = (int(env.th.len_trajectory(0))+10 if env.task == "deepmimic"
@@ -286,7 +299,7 @@ def record_best_video(checkpoint, output, episodes=5):
                 finally:
                     video.close()
                 results.append(result)
-                eligible = (not result["fell"] and not episode.absorbing
+                eligible = (not result["fell"] and (not episode.absorbing or result["success"])
                             and np.isfinite(result["return"]))
                 if eligible and (best is None or result["return"] > best["return"]):
                     candidate.replace(staging / "best.mp4")
@@ -323,7 +336,8 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
     config, apply, saved_contract = load_evaluation_policy(checkpoint, num_robots)
     task = config.environment.task
     commanded_walking = config.environment.get("walking_commands") is not None
-    keyboard = keyboard or (render and commanded_walking)
+    command_terrains = list(config.environment.get("terrain", {}).get("types", ["flat"]))
+    keyboard = keyboard or (render and commanded_walking and command_terrains == ["flat"])
     walking_contract = saved_contract.get("walking_commands", {}) if saved_contract is not None else {}
     translation_only_gait = (bool(walking_contract) and saved_contract["control_mode"] == "reference_length_residual"
                              and "turn_radius_m" not in walking_contract)
@@ -338,7 +352,7 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
         raise ValueError("Keyboard control requires a commanded walking checkpoint")
     terrains = ["flat", "slope_up", "slope_down", "rough"] if task == "amp" else ["stairs"]
     if commanded_walking:
-        terrains = ["flat"]
+        terrains = command_terrains
     if terrain is not None:
         if terrain not in terrains:
             raise ValueError(f"{terrain} is not supported by this {task} checkpoint")
@@ -373,7 +387,7 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                     break
                 if kind not in environments:
                     env_config = OmegaConf.to_container(config.environment, resolve=True)
-                    env_config["fixed_start"] = True
+                    env_config["fixed_start"] = kind != "complex" or keyboard
                     if keyboard:
                         env_config["target_speed"] = 0.0
                     if not randomized:
@@ -478,15 +492,16 @@ def main():
     display.add_argument("--headless", action="store_true", help="Run a fixed number of episodes without a window")
     parser.add_argument("--keyboard", action="store_true", help="Control a commanded walking policy with the arrow keys")
     parser.add_argument("--randomized", action="store_true")
-    parser.add_argument("--terrain", choices=("flat", "slope_up", "slope_down", "rough", "stairs"))
+    parser.add_argument("--terrain", choices=("flat", "slope_up", "slope_down", "rough", "complex", "stairs"))
     parser.add_argument("--output", help="Optional report JSON path; videos are saved inside the selected run")
     parser.add_argument("--checkpoint-kind", choices=("best", "latest"), default="best")
     parser.add_argument("--no-video", action="store_true", help="Skip video recording for metric-only evaluation")
     parser.add_argument("--video-fps", type=int, default=60)
     parser.add_argument("--best-video-output", help="Select one complete 1080p episode without a fall for training")
+    parser.add_argument("--training-step", type=int, help="Freeze the randomization schedule at this step for the training video")
     args = parser.parse_args()
     if args.best_video_output is not None:
-        record_best_video(args.checkpoint, args.best_video_output, args.episodes)
+        record_best_video(args.checkpoint, args.best_video_output, args.episodes, args.training_step)
         return
     result = evaluate(args.checkpoint, args.episodes, args.steps, not args.headless, args.randomized, args.terrain,
                       record=not args.no_video, output=args.output, checkpoint_kind=args.checkpoint_kind,

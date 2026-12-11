@@ -1,3 +1,5 @@
+from xml.etree import ElementTree
+
 import mujoco
 import numpy as np
 import torch
@@ -20,7 +22,7 @@ TRACKED = (
 FEET = (("foot_r", "toe_r"), ("foot_l", "toe_l"))
 
 
-def robot_spec(terrain=None):
+def robot_spec(terrain=None, *, scene_name=None):
   spec = mujoco.MjSpec.from_file(str(ROOT / "robot/MJCFmodelfinal.xml"))
   feet = set(sum(FEET, ()))
   for geom in spec.geoms:
@@ -31,13 +33,23 @@ def robot_spec(terrain=None):
     if geom.contype or geom.conaffinity:
       geom.margin = geom.gap = 0
   floor = spec.geom("floor")
-  if terrain is not None:
+  if terrain is not None or scene_name:
     spec.delete(floor)
+    for light in list(spec.lights):
+      spec.delete(light)
     for texture in list(spec.textures):
       if texture.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX:
         spec.delete(texture)
-    scene = mujoco.MjSpec.from_file(str(ROOT / terrain.scene_path))
+    if scene_name:
+      # The standalone scene embeds a robot; use the policy robot above.
+      xml = ElementTree.parse(ROOT / "robot/terrains" / f"{scene_name}.xml").getroot()
+      for parent, child in (("asset", "model"), ("worldbody", "attach")):
+        xml.find(parent).remove(xml.find(f"{parent}/{child}"))
+      scene = mujoco.MjSpec.from_string(ElementTree.tostring(xml, encoding="unicode"))
+    else:
+      scene = mujoco.MjSpec.from_file(str(ROOT / terrain.scene_path))
     spec.attach(scene, prefix="", frame=spec.worldbody.add_frame())
+    spec.visual.headlight = scene.visual.headlight
     floor = spec.geom("floor")
     for geom in spec.geoms:
       if geom.parent.name == "world" and (geom.contype or geom.conaffinity):
@@ -60,9 +72,9 @@ def robot_spec(terrain=None):
         name=f"walking_{kind}_{foot}",
         type=mujoco.mjtSensor.mjSENS_CONTACT,
         objtype=mujoco.mjtObj.mjOBJ_GEOM,
-        objname=foot if terrain else "floor",
-        reftype=(mujoco.mjtObj.mjOBJ_UNKNOWN if terrain else mujoco.mjtObj.mjOBJ_GEOM),
-        refname="" if terrain else foot,
+        objname=foot if terrain or scene_name else "floor",
+        reftype=(mujoco.mjtObj.mjOBJ_UNKNOWN if terrain or scene_name else mujoco.mjtObj.mjOBJ_GEOM),
+        refname="" if terrain or scene_name else foot,
         intprm=parameters,
       )
   return spec

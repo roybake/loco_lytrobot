@@ -42,17 +42,23 @@ TORCHINDUCTOR_COMPILE_THREADS=4 uv run --locked python train_terrain.py
 
 ```bash 平地
 cd /home/yeah/code/loco-mujoco/supermimic_training
-# 自动评估并保存视频
-uv run --locked python evaluate.py "supermimic_training/runs/1124-14:08/best.pt" --video "supermimic_training/runs/1124-14:08/best.pt"
+# 自动评估
 uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
-  "supermimic_training/runs/1206-23:01/best.pt" --keyboard
+  "supermimic_training/runs/1206-23:01/best.onnx" \
+  --viewer
+
+uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
+  "supermimic_training/runs/1206-23:01/best.onnx" --keyboard
 
 ```
 
 ```bash 复杂地形
 cd /home/yeah/code/loco-mujoco/supermimic_training
-uv run --locked python evaluate.py terrain_runs/训练目录/latest.pt --keyboard
-
+uv run --locked python evaluate.py "terrain_runs/1208-12:12/latest.pt" --keyboard
+```
+```bash 在不同地形上测试
+cd /home/yeah/code/loco-mujoco/supermimic_training
+uv run --locked python evaluate.py "terrain_runs/1208-12:12/latest.pt" --keyboard --rough --domain-randomization
 ```
 ## 转身、变速与停车站立：0–1.0 m/s
 
@@ -61,11 +67,14 @@ uv run --locked python evaluate.py terrain_runs/训练目录/latest.pt --keyboar
 ```bash
 cd /home/yeah/code/loco-mujoco
 .venv/bin/python scripts/train.py --config amp_command
+cd /home/yeah/code/loco-mujoco
+.venv/bin/python scripts/train.py --config amp_command_terrain
 ```
 ### MuJoCo 键盘控制
 
 ```bash
-.venv/bin/python scripts/evaluate.py "runs/amp_command/1204-16:42/best.onnx" --terrain flat --keyboard
+cd /home/yeah/code/loco-mujoco
+.venv/bin/python scripts/evaluate.py "runs/amp_command/1204-17:08/best.onnx" --terrain flat --keyboard
 ```
 
 点击 MuJoCo 窗口使其获得焦点后操作，初始零速站立：

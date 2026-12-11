@@ -5,7 +5,7 @@ import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, fields
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -33,10 +33,14 @@ from supermimic.tasks.lyt.evaluation import (
   gait_ok,
 )
 from supermimic.tasks.lyt.gait_cycle import MIDSTANCE_KNEE_TOL_DEG
-from supermimic.tasks.lyt.policy import FORMAT, V19_FORMAT, WalkingPolicy
+from supermimic.tasks.lyt.policy import FORMAT, WalkingPolicy
 from supermimic.tasks.lyt.progress import duration, format_metrics
 from supermimic.tasks.lyt.reference import prepare_motions
 from supermimic.tasks.task_spec import build_actor_obs_td
+
+
+def gait_objective(terrain):
+  return "B3_supported_start" if terrain is None else "B3_terrain_stationary_hold"
 
 
 def run_directory(parent):
@@ -57,18 +61,13 @@ def read_checkpoint(path, *, for_resume=False):
   if path.is_dir():
     path /= "latest.pt"
   checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-  required_format = (
-    V19_FORMAT if checkpoint["robot"].get("terrain") is not None else FORMAT
-  )
-  if for_resume and checkpoint["format"] != required_format:
-    raise ValueError(f"Resuming requires a {required_format} checkpoint: {path}")
-  if (
-    for_resume
-    and required_format == FORMAT
-    and checkpoint.get("gait_objective") != "B3_support_reach"
+  if for_resume and checkpoint["format"] != FORMAT:
+    raise ValueError(f"Resuming requires a {FORMAT} checkpoint: {path}")
+  if for_resume and checkpoint.get("gait_objective") != gait_objective(
+    checkpoint["robot"].get("terrain")
   ):
     raise ValueError(
-      "Flat training now scores B3 support knee and stride reach; start a new run."
+      "This checkpoint uses a different gait objective; start a new run."
     )
   training_fields = {field.name for field in fields(TrainingConfig)}
   checkpoint["training"] = {
@@ -126,7 +125,7 @@ class LytRunner(SuperMimicRunner):
       env = RslRlVecEnvWrapper(LytEnv(cfg, device))
       super().__init__(env, runner_config(robot, training), TASK_ID, device=device)
     self.style = (
-      StyleLearner(self.motion_cmd.reward) if self.motion_cmd.flat_commands else None
+      StyleLearner(self.motion_cmd.reward) if self.motion_cmd.command_amp else None
     )
     task = (
       f"[地形训练] {robot.terrain.scene_path} | 场内随机起点，依次前往六个目标"
@@ -166,9 +165,7 @@ class LytRunner(SuperMimicRunner):
       **super()._buffer_schema(),
       "command_state": FieldSpec(self.motion_cmd.episode.state_dim),
       "reward_state": FieldSpec(self.motion_cmd.reward.state_dim),
-      **(
-        {"style_frame": FieldSpec(FRAME_DIM)} if self.motion_cmd.flat_commands else {}
-      ),
+      **({"style_frame": FieldSpec(FRAME_DIM)} if self.motion_cmd.command_amp else {}),
     }
 
   def _build_sim_obs_td(
@@ -290,7 +287,7 @@ class LytRunner(SuperMimicRunner):
     """Evaluate the saved policy in nominal MuJoCo, off the training thread."""
     robot, actor = build_evaluation_policy(read_checkpoint(path), "cpu")
     return gait_metrics(
-      replace(robot, terrain=None),
+      robot,
       actor.act,
       knee_target=self.motion_cmd.reward.midstance_knee.tolist()
       if self.style
@@ -333,10 +330,13 @@ class LytRunner(SuperMimicRunner):
           ("gait/max_midstance_knee_error_deg", MIDSTANCE_KNEE_TOL_DEG),
           ("gait/max_cycle_foot_rmse_m", 0.05),
           ("gait/max_cycle_period_relative_error", 1.0),
+          ("gait/start_path_error_m", 0.10),
           ("gait/brake_path_error_m", 0.10),
-          ("gait/brake_steps", 6.0),
+          ("gait/peak_transition_knee_cost", 1.0),
         )
       )
+      if self.robot.terrain is not None:
+        score += gait["gait/route_fraction"]
       if ok and (self.best_score is None or score > self.best_score):
         best = read_checkpoint(job["path"])
         best["gait_score"] = float(score)
@@ -439,7 +439,7 @@ class LytRunner(SuperMimicRunner):
       "cuda_rng": torch.cuda.get_rng_state(self.device),
     }
     if self.style:
-      checkpoint["gait_objective"] = "B3_support_reach"
+      checkpoint["gait_objective"] = gait_objective(self.robot.terrain)
       checkpoint["style"] = {
         "prior": self.style.prior.state_dict(),
         "optimizer": self.style.optimizer.state_dict(),

@@ -62,13 +62,8 @@ def limit_velocity(target, cfg):
 
 def slew_speed(speed, target, cfg):
   delta = cfg.acceleration * cfg.dt
-  ramp = speed + (target - speed).clamp(-delta, delta)
-  ramp = torch.where((target - speed).abs() <= delta, target, ramp)
-  return torch.where(
-    (speed < cfg.walking_speed[0]) & (target > 0),
-    target.clamp(max=cfg.walking_speed[0]),
-    ramp,
-  )
+  error = target - speed
+  return torch.where(error.abs() <= delta, target, speed + error.clamp(-delta, delta))
 
 
 def slew_velocity(current, target, cfg):
@@ -131,7 +126,7 @@ class ReferenceEpisode:
     return state[:, self.stalled_index]
 
   def finished(self, state):
-    return self.age(state) + 1 >= self.cfg.episode_steps
+    return self.age(state) + 1 >= self.cfg.max_episode_steps
 
   def body_state(self, state):
     ticks = torch.zeros(1, device=state.device)

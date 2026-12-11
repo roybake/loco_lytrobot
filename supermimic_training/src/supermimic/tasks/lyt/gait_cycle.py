@@ -12,6 +12,20 @@ FEET = slice(24, 30)
 PHASE_BINS = 100
 MIDSTANCE_WIDTH = 0.05  # metres fore/aft of the pelvis
 MIDSTANCE_KNEE_TOL_DEG = 3.0
+KNEE_RATE_WINDOW_S = 0.1
+
+
+def midstance_weight(foot_x, support):
+  return (support * (1 - (foot_x / MIDSTANCE_WIDTH).square()).clamp_min(0)).detach()
+
+
+def transition_knee_cost(angle, velocity, load, fraction, standing, midstance):
+  """Excess loaded flexion in units of the knee tolerance; flexion is negative."""
+  tolerance = np.deg2rad(MIDSTANCE_KNEE_TOL_DEG)
+  reference = standing + fraction * (midstance - standing)
+  depth = ((reference - angle) / tolerance - 1).clip(0, None)
+  rate = (-velocity * KNEE_RATE_WINDOW_S / tolerance - 1).clip(0, None)
+  return ((1 - fraction) * load.clip(0, 1) * (depth + rate)).sum(axis=-1)
 
 
 def cycle_boundaries(lead):
@@ -39,7 +53,7 @@ def gait_features(frame):
 
 
 class StraightGait:
-  def __init__(self, features, speed, dt, device):
+  def __init__(self, features, standing, speed, dt, device):
     cycles, periods = complete_cycles(features)
     if len(periods) == 0:
       raise ValueError("B3_walk has no complete right-to-right stride")
@@ -47,6 +61,7 @@ class StraightGait:
     self.seconds = float(np.median(periods)) * dt
     self.speed = speed
     self.table = torch.as_tensor(self.template, device=device, dtype=torch.float32)
+    self.standing = standing.to(self.table)
     self.reach = self.table.new_tensor(forward_reach(self.template))
     # Give joint and foot trajectories comparable influence when locating phase.
     self.scale = self.table.new_tensor([np.deg2rad(10)] * 12 + [1.0] * 12 + [0.05] * 6)
@@ -56,22 +71,19 @@ class StraightGait:
 
   def similarity(self, pair, speed, interval, support, knee_target, walking_min):
     past, present = (gait_features(frame) for frame in pair.chunk(2, dim=-1))
-    rate = speed / self.speed
+    # Below cruise speed shorten the stride about the recorded standing pose.
+    # At cruise keep the full stride and vary cadence as in B3.
+    amplitude = (speed / walking_min).clamp(0, 1)[:, None]
+    rate = speed.clamp_min(walking_min) / self.speed
     # Phase comes only from the earlier physical pose. The policy must produce
     # its successor after the elapsed 100 ms, including the correct swing leg.
     with torch.no_grad():
-      query = (
-        torch.cat(
-          (
-            past[:, JOINTS],
-            past[:, VELOCITIES] / rate[:, None].clamp_min(0.1),
-            past[:, FEET],
-          ),
-          -1,
-        )
-        / self.scale
+      query = torch.cat(
+        (past[:, JOINTS], past[:, VELOCITIES] / rate[:, None], past[:, FEET]), -1
       )
-      nearest = (self.key_norm - 2 * (query @ self.keys)).argmin(-1)
+      # Match the scaled template without dividing by stride amplitude at rest.
+      query = (query - (1 - amplitude) * self.standing) / self.scale
+      nearest = (amplitude * self.key_norm - 2 * (query @ self.keys)).argmin(-1)
       phase = nearest + interval * rate * PHASE_BINS / self.seconds
       index = phase.floor().long()
       target = torch.lerp(
@@ -79,6 +91,8 @@ class StraightGait:
         self.table[(index + 1) % PHASE_BINS],
         (phase - index)[:, None],
       )
+      full_span = target[:, 24] - target[:, 27]
+      target = torch.lerp(self.standing, target, amplitude)
       target[:, VELOCITIES] *= rate[:, None]
     residual = (present - target) / self.scale
     mse = (
@@ -88,23 +102,20 @@ class StraightGait:
     # The full-pose average dilutes one loaded knee among twelve joints.
     # Use contact and the measured foot position, so a swing knee stays free.
     foot_x = present[:, 24:30:3]
-    midstance = (
-      support * (1 - (foot_x / MIDSTANCE_WIDTH).square()).clamp_min(0)
-    ).detach()
+    midstance = midstance_weight(foot_x, support)
+    knee_target = torch.lerp(self.standing[3:12:6], knee_target, amplitude)
     knee_error = (present[:, 3:12:6] - knee_target) / np.deg2rad(MIDSTANCE_KNEE_TOL_DEG)
     knee_cost = (
       midstance
       * smooth_l1_loss(knee_error, torch.zeros_like(knee_error), reduction="none")
     ).sum(-1)
 
-    # A slower replay of B3 changes the time to reach full stride, not its span.
-    # Near either leg's peak, compare signed inter-foot distance directly in metres.
+    # Locate each peak in B3, then score the foot separation at the requested amplitude.
     span = foot_x[:, 0] - foot_x[:, 1]
     reference_span = target[:, 24] - target[:, 27]
-    peak = torch.where(reference_span > 0, self.reach[0], self.reach[1])
-    extension = (reference_span.abs() / peak).pow(4)
+    peak = torch.where(full_span > 0, self.reach[0], self.reach[1])
+    extension = (full_span.abs() / peak).pow(4)
     reach_cost = extension * smooth_l1_loss(
       span / 0.05, reference_span / 0.05, reduction="none"
     )
-    walking = (speed >= walking_min - 1e-6).to(speed)
-    return 1 / (1 + mse) - 0.5 * walking * (knee_cost + reach_cost)
+    return 1 / (1 + mse) - 0.5 * (knee_cost + reach_cost)

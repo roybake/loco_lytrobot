@@ -15,19 +15,19 @@ STRIDE_SPEEDS = tuple(round(0.6 + 0.1 * i, 1) for i in range(9))
 STRIDE_DIRECTORY = REFERENCE_DATA / "stride_scaled"
 
 
-def training_motion_paths(reference_path, *, terrain=False):
+def training_motion_paths(reference_path):
   path = ROOT / reference_path
   if not path.is_dir():
     return [path]
   paths = sorted(path.glob("*.npz"))
   if not paths:
     raise ValueError(f"No reference motions found in {path}")
-  return [*paths, FAST_WALK_REFERENCE] if terrain else paths
+  return paths
 
 
-def recorded_walking_speed_range(reference_path, *, terrain=False):
+def recorded_walking_speed_range(reference_path):
   speeds = []
-  for path in training_motion_paths(reference_path, terrain=terrain):
+  for path in training_motion_paths(reference_path):
     if path.stem in STRAIGHT_WALKS:
       with np.load(path) as clip:
         xy = clip["qpos"][:, :2].astype(np.float64)
@@ -73,6 +73,8 @@ class RandomizationConfig:
   ground_friction_range: tuple = (0.55, 1.40)
   gravity_range: tuple = (9.75, 9.85)
   tendon_length_scale_range: tuple = (0.95, 1.05)
+  sheath_mu_range: tuple = (0.05, 0.10)
+  sheath_friction_limit_n: float = 10.0
   action_noise_std: float = 0.01
   action_delay_ms_range: tuple = (20, 150)
   push_force_range: tuple = (0, 30)
@@ -82,6 +84,8 @@ class RandomizationConfig:
   def __post_init__(self):
     if self.start_steps < 0 or self.ramp_steps <= 0:
       raise ValueError("Randomization requires start_steps >= 0 and ramp_steps > 0")
+    if not (0 <= self.sheath_friction_limit_n < math.inf):
+      raise ValueError("sheath_friction_limit_n must be finite and nonnegative")
     if not math.isfinite(self.action_noise_std) or self.action_noise_std < 0:
       raise ValueError("action_noise_std must be finite and nonnegative")
     for name, bounds in vars(self).items():
@@ -94,7 +98,9 @@ class RandomizationConfig:
       ):
         raise ValueError(f"Invalid randomization range: {name}")
       if (
-        name not in ("payload_mass_range", "action_delay_ms_range", "push_force_range")
+        name not in (
+          "payload_mass_range", "action_delay_ms_range", "push_force_range", "sheath_mu_range"
+        )
         and bounds[0] <= 0
       ):
         raise ValueError(f"{name} must be positive")
@@ -207,12 +213,16 @@ class TerrainConfig:
   scene_path: str = "robot/terrains/scene_terrain.xml"
   spawn_inset: float = 0.6
   goal_radius: float = 0.5
+  route_seconds: float = 30.0
 
   def __post_init__(self):
     if not all(
-      math.isfinite(x) and x > 0 for x in (self.spawn_inset, self.goal_radius)
+      math.isfinite(x) and x > 0
+      for x in (self.spawn_inset, self.goal_radius, self.route_seconds)
     ):
-      raise ValueError("Terrain spawn inset and goal radius must be positive")
+      raise ValueError(
+        "Terrain spawn inset, goal radius and route duration must be positive"
+      )
 
 
 @dataclass(frozen=True)
@@ -250,8 +260,7 @@ class RobotConfig:
         self, "randomization", RandomizationConfig(**self.randomization)
       )
     if self.reward is None or isinstance(self.reward, dict):
-      kind = RewardConfig if self.terrain is not None else CommandRewardConfig
-      object.__setattr__(self, "reward", kind(**(self.reward or {})))
+      object.__setattr__(self, "reward", CommandRewardConfig(**(self.reward or {})))
     if (
       min(
         self.timestep, self.substeps, self.episode_steps, self.history, self.length_rate
@@ -265,15 +274,13 @@ class RobotConfig:
       raise ValueError("Tendon estimation MAE must be finite and nonnegative")
     speeds = self.walking_speed
     if speeds is None:
-      speeds = recorded_walking_speed_range(
-        self.reference_path, terrain=self.terrain is not None
-      )
+      speeds = recorded_walking_speed_range(self.reference_path)
     low, high = speeds
     if not 0 < low <= high or not math.isfinite(high):
       raise ValueError(f"Invalid walking speed range: {speeds}")
     object.__setattr__(self, "walking_speed", (low, high))
     if self.max_turn_speed is None:
-      object.__setattr__(self, "max_turn_speed", high if self.terrain is None else 0.8)
+      object.__setattr__(self, "max_turn_speed", high)
     if self.yaw_rate <= 0:
       raise ValueError("Yaw rate must be positive")
     if not -90 <= self.turn_angle_range[0] < 0 < self.turn_angle_range[1] <= 90:
@@ -296,6 +303,8 @@ class RobotConfig:
 
   @property
   def max_episode_steps(self):
+    if self.terrain is not None:
+      return math.ceil(self.terrain.route_seconds / self.dt)
     return self.episode_steps
 
   @classmethod
@@ -342,15 +351,12 @@ def load_config(path, *, terrain=False):
   robot = RobotConfig(
     **data.get("robot", {}),
     randomization=RandomizationConfig(**data.get("randomization", {})),
-    reward=data.get("terrain_reward" if terrain or "terrain" in data else "reward", {}),
+    reward=data.get("reward", {}),
     terrain=TerrainConfig(**data.get("terrain", {}))
     if terrain or "terrain" in data
     else None,
   )
-  settings = dict(data.get("training", {}))
-  if robot.terrain is not None:
-    settings.setdefault("total_steps", 1_000_000_000)
-  training = TrainingConfig(**settings)
+  training = TrainingConfig(**data.get("training", {}))
   if training.num_envs < 1:
     raise ValueError("Environment count must be positive")
   return robot, training

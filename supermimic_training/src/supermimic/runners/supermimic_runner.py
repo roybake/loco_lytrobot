@@ -201,7 +201,7 @@ def build_actor(
       obs_dim=obs_dim,
       action_dim=wm.num_actions,
       history_length=cfg.history_length,
-      policy_format=FORMAT if representation.flat_commands else V19_FORMAT,
+      policy_format=FORMAT if representation.command_amp else V19_FORMAT,
       rest_length=representation.io.rest_length,
       pull_range=representation.io.pull_range,
       damping_offset=representation.io.damping_offset,

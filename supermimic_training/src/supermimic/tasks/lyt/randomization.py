@@ -5,6 +5,7 @@ import warp as wp
 from mjlab.managers.event_manager import requires_model_fields
 
 from supermimic.sim_context import SimContextSpec
+from supermimic.tasks.lyt.sheath import SheathFriction
 
 MODEL_FIELDS = (
   "body_mass",
@@ -16,7 +17,7 @@ MODEL_FIELDS = (
 )
 
 
-@requires_model_fields(*MODEL_FIELDS)
+@requires_model_fields(*MODEL_FIELDS, "tendon_frictionloss")
 def reset_randomization(env, env_ids):
   env.action_manager.get_term("tendons").randomization.reset(env_ids)
 
@@ -50,6 +51,12 @@ class LytRandomization:
     self.damping = torch.ones((env.num_envs, model.nv), device=env.device)
     self.strength = torch.ones((env.num_envs, model.nu), device=env.device)
     self.tendon_scale = torch.ones_like(self.strength)
+    self.sheath_mu = torch.zeros_like(self.strength)
+    if self.enabled and cfg.sheath_friction_limit_n > 0 and cfg.sheath_mu_range[1] > 0:
+      sheath = SheathFriction(
+        model, env.sim.wp_data, self.sheath_mu, cfg.sheath_friction_limit_n
+      )
+      env.sim.wp_model.callback.act_bias = sheath.update_solver
     self.friction = torch.ones((env.num_envs, 1), device=env.device)
     self.payload = torch.zeros_like(self.friction)
     self.ground_friction = torch.full_like(
@@ -82,6 +89,7 @@ class LytRandomization:
       (self.payload, cfg.payload_mass_range),
       (self.ground_friction, cfg.ground_friction_range),
       (self.gravity, cfg.gravity_range),
+      (self.sheath_mu, (0.0, cfg.sheath_mu_range[1])),
       (self.tendon_scale, cfg.tendon_length_scale_range),
       (self.delay_ms, (0.0, cfg.action_delay_ms_range[1])),
     )
@@ -111,6 +119,7 @@ class LytRandomization:
       ),
       (self.gravity, self.cfg.gravity_range, -self.env.sim.mj_model.opt.gravity[2]),
       (self.tendon_scale, self.cfg.tendon_length_scale_range, 1.0),
+      (self.sheath_mu, self.cfg.sheath_mu_range, 0.0),
     ):
       values[env_ids] = nominal + intensity * (
         self.uniform(bounds, (n, values.shape[1])) - nominal
@@ -119,6 +128,12 @@ class LytRandomization:
       self.integer(self.cfg.action_delay_ms_range, n) * intensity
     ).round()
     model = self.env.sim.model
+    # A positive limit allocates the solver rows. The callback tightens each row
+    # to its current path- and load-dependent bound before the solve.
+    model.tendon_frictionloss[env_ids] = (
+      self.cfg.sheath_friction_limit_n
+      if intensity > 0 and self.cfg.sheath_mu_range[1] > 0 else 0.0
+    )
     model.body_mass[env_ids] = self.baseline["body_mass"] * self.mass[env_ids]
     model.body_mass[env_ids, self.root] += self.payload[env_ids, 0]
     model.body_inertia[env_ids] = (

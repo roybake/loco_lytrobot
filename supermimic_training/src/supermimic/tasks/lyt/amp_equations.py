@@ -35,12 +35,14 @@ def task_reward(
   cycle_similarity,
   previous,
   distal,
+  walking_min=0.6,
+  stance_cost=0.0,
 ):
   """All vectors have trailing feature axes; world and previous feet are in metres."""
   old_world, old_action, old_air, old_lead, old_age = previous
   direction = xp.stack((xp.cos(heading), xp.sin(heading)), axis=-1)
   forward = (velocity_xy * direction).sum(axis=-1)
-  weight = xp.clip(target / 0.6, 0.0, 1.0)
+  weight = xp.clip(target / walking_min, 0.0, 1.0)
   sigma = cfg.standing_velocity_tracking_sigma + weight * (
     cfg.forward_velocity_tracking_sigma - cfg.standing_velocity_tracking_sigma
   )
@@ -86,11 +88,14 @@ def task_reward(
     stance = weight * stance + (1 - weight) * xp.minimum(
       support[..., 0], support[..., 1]
     )
+    # At least one foot must support a walking robot, including on its first step.
+    stance = stance - (1 - feet[..., 0]) * (1 - feet[..., 1])
   step = 0.0
   if cfg.step_length_reward_coef > 0:
-    valid_age = age <= (2 * preferred / xp.clip(target, 0.6, None))[..., None]
+    valid_age = age <= (2 * preferred / xp.clip(target, walking_min, None))[..., None]
+    desired_lead = preferred * weight if cycle_similarity is not None else preferred
     lengths = xp.exp(
-      -(((landing - preferred[..., None]) / cfg.step_length_sigma_m) ** 2)
+      -(((landing - desired_lead[..., None]) / cfg.step_length_sigma_m) ** 2)
     )
     landed = (lengths * valid_age).mean(axis=-1) * straight
     if cycle_similarity is None:
@@ -116,7 +121,7 @@ def task_reward(
     - cfg.forward_velocity_excess_penalty_coef
     * xp.clip((forward - target) / sigma, 0.0, None)
     + 1.5 * turn * stability
-    + cfg.stance_foot_reward_coef * stance
+    + cfg.stance_foot_reward_coef * (stance - stance_cost)
     - cfg.torque_penalty_coef * effort
     - cfg.action_rate_penalty_coef * delta.mean(axis=-1)
     - cfg.distal_action_rate_penalty_coef * delta[..., distal].mean(axis=-1)

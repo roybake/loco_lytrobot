@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 
 import numpy as np
 import torch
@@ -17,11 +18,13 @@ from supermimic.tasks.lyt.episode import (
   slew_velocity,
   standing_configuration,
 )
+from supermimic.tasks.lyt.flat_command import steer_velocity, wrap
 from supermimic.tasks.lyt.gait_cycle import (
   MIDSTANCE_KNEE_TOL_DEG,
   MIDSTANCE_WIDTH,
   complete_cycles,
   forward_reach,
+  transition_knee_cost,
 )
 from supermimic.tasks.lyt.policy import (
   FORMAT,
@@ -31,7 +34,13 @@ from supermimic.tasks.lyt.policy import (
   uses_free_turn_speed,
   walking_command,
 )
-from supermimic.tasks.lyt.robot import TendonSensors, build_model, robot_spec
+from supermimic.tasks.lyt.robot import (
+  FEET,
+  TendonSensors,
+  build_model,
+  robot_spec,
+  sensor_addresses,
+)
 
 
 class SinglePolicy(nn.Module):
@@ -176,17 +185,87 @@ def control_sequence(robot):
   return sequence
 
 
+class PlaybackRandomization:
+  """One native MuJoCo world, sampled at full training intensity."""
+
+  def __init__(self, model, data, cfg):
+    from .randomization import MODEL_FIELDS
+    from .sheath import SheathFriction
+
+    self.model, self.cfg = model, cfg
+    self.baseline = {k: getattr(model, k).copy() for k in MODEL_FIELDS}
+    self.ground = (model.geom_bodyid == 0) & (
+      (model.geom_contype != 0) | (model.geom_conaffinity != 0)
+    )
+    self.bodies = np.flatnonzero(model.body_mass > 0)
+    self.rng = np.random.default_rng()
+    self.sheath_mu = torch.zeros((1, model.nu))
+    self.sheath = SheathFriction(model, data, self.sheath_mu, cfg.sheath_friction_limit_n)
+
+  def integer(self, bounds):
+    return int(self.rng.integers(*bounds, endpoint=True))
+
+  def reset(self, data):
+    import mujoco
+
+    m, c, base = self.model, self.cfg, self.baseline
+    uniform = self.rng.uniform
+    mass = uniform(*c.mass_range, m.nbody)
+    m.body_mass[:] = base["body_mass"] * mass
+    m.body_mass[m.body("pelvis").id] += uniform(*c.payload_mass_range)
+    m.body_inertia[:] = base["body_inertia"] * mass[:, None]
+    m.dof_damping[:] = base["dof_damping"] * uniform(*c.damping_range, m.nv)
+    strength = uniform(*c.strength_range, (m.nu, 1))
+    for k in ("actuator_gainprm", "actuator_biasprm"):
+      getattr(m, k)[:] = base[k] * strength
+    m.geom_friction[:] = base["geom_friction"] * uniform(*c.friction_range)
+    m.geom_friction[self.ground, 0] = uniform(*c.ground_friction_range)
+    m.opt.gravity[2] = -uniform(*c.gravity_range)
+    self.sheath_mu.numpy()[:] = uniform(*c.sheath_mu_range, m.nu)
+    m.tendon_frictionloss[:] = c.sheath_friction_limit_n
+    mujoco.mj_setConst(m, data)
+    self.tendon_scale = torch.from_numpy(uniform(*c.tendon_length_scale_range, m.nu)).float()
+    self.delay = round(self.integer(c.action_delay_ms_range) / (1000 * m.opt.timestep))
+    self.wait = self.integer(c.push_interval_range)
+    self.remaining = 0
+
+  def seed_controls(self, controls):
+    self.history = np.tile(controls, (self.delay + 1, 1))
+    self.index = 0
+
+  def step(self, data, controls, substeps):
+    data.xfrc_applied[:] = 0
+    if not self.remaining:
+      self.wait -= 1
+      if self.wait == 0:
+        self.body = self.rng.choice(self.bodies)
+        direction = self.rng.normal(size=3)
+        self.force = direction / np.linalg.norm(direction) * self.integer(self.cfg.push_force_range)
+        self.remaining = self.integer(self.cfg.push_duration_range)
+        self.wait = self.integer(self.cfg.push_interval_range)
+    if self.remaining:
+      data.xfrc_applied[self.body, :3] = self.force
+      self.remaining -= 1
+    for _ in range(substeps):
+      self.history[self.index] = controls
+      self.index = (self.index + 1) % len(self.history)
+      data.ctrl[:] = self.history[self.index]
+      self.sheath.native_dynamics(self.model, data, integrate=True)
+
+
 class CommandSimulation:
   """Nominal MuJoCo robot, initialized from its model and driven only by its sensors."""
 
-  def __init__(self, robot):
+  def __init__(self, robot, *, scene_name=None, domain_randomization=False):
     import mujoco
 
     self.robot = robot
     nominal = build_model(robot)
     self.standing = standing_configuration(nominal)
     self.model, self.terrain = nominal, None
-    if robot.terrain is not None:
+    if scene_name:
+      self.model = robot_spec(scene_name=scene_name).compile()
+    elif robot.terrain is not None:
       from supermimic.tasks.lyt.terrain import TerrainGeometry
 
       self.model = robot_spec(robot.terrain).compile()
@@ -195,12 +274,40 @@ class CommandSimulation:
     self.substeps = configure_physics(robot, self.model)
     self.data = mujoco.MjData(self.model)
     self.root_id = self.model.body("pelvis").id
+    self.foot_geoms = {
+      self.model.geom(name).id: side
+      for side, names in enumerate(FEET)
+      for name in names
+    }
     self.io = TendonSensors(nominal, robot)
+    self.randomization = (
+      PlaybackRandomization(self.model, self.data, robot.randomization)
+      if domain_randomization else None
+    )
+
+  def foot_contact(self):
+    contact = np.zeros(2, bool)
+    for c in self.data.contact:
+      if c.dist <= 0:
+        a, b = c.geom
+        if a in self.foot_geoms and self.model.geom_bodyid[b] == 0:
+          contact[self.foot_geoms[a]] = True
+        elif b in self.foot_geoms and self.model.geom_bodyid[a] == 0:
+          contact[self.foot_geoms[b]] = True
+    return contact
 
   def root_pose(self):
     return torch.from_numpy(
       np.concatenate((self.data.xpos[self.root_id], self.data.xquat[self.root_id]))
     ).float()[None]
+
+  def forward(self):
+    import mujoco
+
+    if self.randomization is None:
+      mujoco.mj_forward(self.model, self.data)
+    else:
+      self.randomization.sheath.native_dynamics(self.model, self.data, integrate=False)
 
   def observe(self, reset=False):
     measurement = self.io.measure(
@@ -210,16 +317,24 @@ class CommandSimulation:
     self.frame = self.io.frame(
       measurement, self.applied, self.frame, torch.tensor([reset])
     )
-    return {"actor": self.frame, "full_state": self.root_pose()}
+    actor = self.frame
+    if self.randomization is not None:
+      actor = actor + (2 * torch.rand_like(actor) - 1) * self.robot.normalized_noise_std
+    return {"actor": actor, "full_state": self.root_pose()}
 
-  def reset(self):
+  def reset(self, *, terrain_start=None):
     import mujoco
 
+    if self.randomization is not None:
+      self.randomization.reset(self.data)
     mujoco.mj_resetData(self.model, self.data)
     self.data.qpos[:] = self.standing
     if self.terrain is not None:
-      xy = self.terrain.sample_start(1)
-      self.route = self.terrain.centers[self.terrain.sample_route(1)[0]]
+      if terrain_start is None:
+        xy = self.terrain.sample_start(1)
+        self.route = self.terrain.centers[self.terrain.sample_route(1)[0]]
+      else:
+        xy, self.route = terrain_start
       self.data.qpos[:] = self.terrain.spawn_pose(
         torch.from_numpy(self.standing).float(), xy, self.route[:1]
       )[0].numpy()
@@ -227,17 +342,25 @@ class CommandSimulation:
     lengths = torch.from_numpy(self.data.ten_length).float()[None, self.io.tendons]
     self.applied = self.io.normalize_lengths(lengths).clamp(-1, 1)
     self.data.ctrl[:] = self.io.lengths(self.applied)[0].numpy()
-    mujoco.mj_forward(self.model, self.data)
+    self.forward()
+    if self.randomization is not None:
+      self.randomization.seed_controls(self.data.ctrl)
     self.frame = torch.zeros(1, self.io.frame_dim)
     return self.observe(reset=True)
 
   def step(self, action):
     import mujoco
 
-    self.applied = self.io.applied(action, self.applied)
-    self.data.ctrl[:] = self.io.lengths(self.applied)[0].numpy()
-    mujoco.mj_step(self.model, self.data, nstep=self.substeps)
-    mujoco.mj_forward(self.model, self.data)
+    rnd = self.randomization
+    if rnd is None:
+      self.applied = self.io.applied(action, self.applied)
+      self.data.ctrl[:] = self.io.lengths(self.applied)[0].numpy()
+      mujoco.mj_step(self.model, self.data, nstep=self.substeps)
+    else:
+      noisy = action.clamp(-1, 1) + torch.randn_like(action) * rnd.cfg.action_noise_std
+      self.applied = self.io.applied(noisy, self.applied, rnd.tendon_scale)
+      rnd.step(self.data, self.io.lengths(self.applied)[0].numpy(), self.substeps)
+    self.forward()
     pose = self.root_pose()
     if self.terrain is not None:
       pose[:, 2] -= self.terrain.height(pose[:, :2])
@@ -289,21 +412,27 @@ class DriveCommand:
 
 
 @torch.inference_mode()
-def terrain_trial(sim, policy, speed, render=None):
+def terrain_trial(sim, policy, speed, render=None, *, terrain_start=None):
   robot, terrain = sim.robot, sim.terrain
-  obs = sim.reset()
+  obs = sim.reset(terrain_start=terrain_start)
   history = obs["actor"][:, None].repeat(1, robot.history, 1)
   target_speed = torch.tensor([speed], dtype=torch.float32)
+  course = heading(obs["full_state"][:, 3:7])
+  ramped_speed = turn = torch.zeros_like(course)
+  wait = round(robot.stand_seconds / robot.dt)
   reached = 0
   for step in range(robot.max_episode_steps):
     pose = obs["full_state"]
-    yaw = heading(pose[:, 3:7])
-    moving = torch.tensor([step * robot.dt >= robot.stand_seconds])
     target = sim.route[reached]
-    bearing, requested, turning, _ = terrain.navigation(
-      pose[:, :2], yaw, target, target_speed, moving
+    bearing = terrain.bearing(pose[:, :2], target)
+    requested = target_speed if step >= wait else torch.zeros_like(target_speed)
+    course = wrap(course + turn * robot.dt)
+    ramped_speed, _, turn = steer_velocity(
+      ramped_speed, turn, course, requested, bearing, robot
+    ).unbind(-1)
+    command = flat_policy_command(
+      ramped_speed, requested, bearing - heading(pose[:, 3:7])
     )
-    command = walking_command(requested, turning, bearing, yaw)
     obs, done = sim.step(policy(history, command))
     if render is not None:
       render(step)
@@ -365,7 +494,7 @@ def evaluate_commands(robot, policy, policy_format=FORMAT):
       obs, done = sim.step(policy(history, command))
       if not moving:
         idle_drift = max(idle_drift, float(np.linalg.norm(sim.data.qpos[:2] - start)))
-      elif not drive.turning:
+      elif not drive.turning and (drive.robot is None or drive.speed >= speed - 1e-6):
         h = drive.target_heading
         displacement += float(
           (sim.data.qpos[:2] - before) @ np.array([np.cos(h), np.sin(h)])
@@ -407,7 +536,9 @@ GAIT_WINDOW_SECONDS = 5.0
 MIN_LEAD_GAIN = 0.05
 GAIT_MAX_SHORT_FRACTION = 0.5
 MAX_SPEED_ERROR = 0.10
+MAX_STOP_DRIFT_M = 0.10
 MAX_HEADING_ERROR_DEG = 10.0
+MAX_TRANSITION_FLIGHT_SECONDS = 0.04
 
 
 def _gait_trial(
@@ -416,7 +547,6 @@ def _gait_trial(
   speed,
   angle,
   steps,
-  foot_contact,
   bodies,
   preferred=None,
   policy_format=FORMAT,
@@ -427,12 +557,16 @@ def _gait_trial(
   obs = sim.reset()
   history = obs["actor"][:, None].repeat(1, robot.history, 1)
   drive = DriveCommand(speed, robot if policy_format == FORMAT else None)
-  previous = foot_contact()
+  previous = sim.foot_contact()
   grounded = previous.copy()  # The first contact from the spawn pose is not a step.
   last = [None, None]
   spans, leads = [], []
-  # Divide the whole episode evenly; never judge a tiny final remainder alone.
-  windows = max(1, round(steps * robot.dt / GAIT_WINDOW_SECONDS))
+  # Full B3 strides and cruise speed are only expected after acceleration.
+  ramp_ticks = (
+    int(np.ceil(speed / (robot.acceleration * robot.dt))) if drive.robot else 0
+  )
+  cruise_ticks = max(1, steps - ramp_ticks)
+  windows = max(1, round(cruise_ticks * robot.dt / GAIT_WINDOW_SECONDS))
   landings = np.zeros(windows, dtype=int)
   short = np.zeros_like(landings)
   required = robot.reward.min_landing_fraction * (
@@ -462,28 +596,33 @@ def _gait_trial(
     direction = np.array([np.cos(yaw), np.sin(yaw)])
     before = data.qpos[:2].copy()
     obs, done = sim.step(policy(history, command))
-    if not drive.turning:
+    cruising = tick >= ramp_ticks
+    if cruising and not drive.turning:
       distance += (data.qpos[:2] - before) @ direction
       speed_ticks += 1
     if done.item():
       break
     history = advance_history(history, obs["actor"], done)
-    contact = foot_contact()
-    if knee_target is not None and angle == 0 and tick * robot.dt >= 2:
-      forward = data.xmat[sim.root_id].reshape(3, 3)[:, 0]
-      foot_x = (data.xpos[list(bodies)] - data.xpos[sim.root_id]) @ forward
-      for side in np.flatnonzero(contact & (np.abs(foot_x) < MIDSTANCE_WIDTH)):
-        stance_knees[side].append(data.qpos[knees[side]])
-    if gait is not None and angle == 0 and tick * robot.dt >= 2:
-      feet = (data.xpos[list(bodies)] - data.xpos[sim.root_id]) @ data.xmat[
-        sim.root_id
-      ].reshape(3, 3)
-      cycle_frames.append(np.concatenate((data.qpos[q], data.qvel[v], feet.ravel())))
-    window = tick * windows // steps
+    contact = sim.foot_contact()
     touchdown = (
       contact & ~previous & grounded if preferred is None else contact & (air >= 0.04)
     )
     air = np.where(contact, 0.0, air + robot.dt)
+    grounded |= contact
+    previous = contact
+    if not cruising:
+      continue
+    if knee_target is not None and angle == 0:
+      forward = data.xmat[sim.root_id].reshape(3, 3)[:, 0]
+      foot_x = (data.xpos[list(bodies)] - data.xpos[sim.root_id]) @ forward
+      for side in np.flatnonzero(contact & (np.abs(foot_x) < MIDSTANCE_WIDTH)):
+        stance_knees[side].append(data.qpos[knees[side]])
+    if gait is not None and angle == 0:
+      feet = (data.xpos[list(bodies)] - data.xpos[sim.root_id]) @ data.xmat[
+        sim.root_id
+      ].reshape(3, 3)
+      cycle_frames.append(np.concatenate((data.qpos[q], data.qvel[v], feet.ravel())))
+    window = (tick - ramp_ticks) * windows // cruise_ticks
     points = (
       data.xpos[list(bodies), :2] if preferred is None else data.geom_xpos[geoms, :2]
     )
@@ -498,8 +637,6 @@ def _gait_trial(
       if last[foot] is not None:
         spans.append((position - last[foot]) @ direction)
       last[foot] = position
-    grounded |= contact
-    previous = contact
 
   waveform = {}
   if knee_target is not None and angle == 0:
@@ -545,14 +682,16 @@ def _gait_trial(
       )
   elapsed = (tick + 1) * robot.dt
   # No footsteps in a commanded walking window is itself a failure.
-  observed = tick * windows // steps + 1
+  observed = max(0, tick - ramp_ticks) * windows // cruise_ticks + 1
   fractions = np.divide(
     short[:observed],
     landings[:observed],
     out=np.ones(observed),
     where=landings[:observed] > 0,
   )
-  starts = (np.arange(observed) * steps + windows - 1) // windows * robot.dt
+  starts = (
+    ramp_ticks + (np.arange(observed) * cruise_ticks + windows - 1) // windows
+  ) * robot.dt
   worst = int(fractions.argmax())
   yaw_error = drive.target_heading - heading(obs["full_state"][:, 3:7]).item()
   return {
@@ -579,7 +718,7 @@ def _gait_trial(
     ),
     "stride_m": float(np.mean(spans)) if spans else 0.0,
     "lead_m": float(np.mean(leads)) if leads else 0.0,
-    "steps_per_s": len(leads) / elapsed,
+    "steps_per_s": len(leads) / (max(1, tick + 1 - ramp_ticks) * robot.dt),
     "max_short_fraction": float(fractions[worst]),
     "worst_window_start_s": float(starts[worst]),
     **{
@@ -589,42 +728,94 @@ def _gait_trial(
   }
 
 
-def _braking_trial(sim, policy, speed, contact):
+def _transition_trial(sim, policy, speed, midstance_knee):
   robot = sim.robot
   drive = DriveCommand(speed, robot)
-  obs = sim.reset()
+  terrain_start = None
+  if sim.terrain is not None:
+    # Cross the same central platform for every candidate, starting at the toe of its slope.
+    terrain = sim.terrain
+    i = (terrain.centers - terrain.origin[:2]).norm(dim=-1).argmin()
+    target = terrain.centers[i][None]
+    xy = target.clone()
+    xy[:, 0] -= terrain.bottoms[i, 0]
+    terrain_start = xy, target
+  obs = sim.reset(terrain_start=terrain_start)
   history = obs["actor"][:, None].repeat(1, robot.history, 1)
-  cruise = round((speed / robot.acceleration + 2) / robot.dt)
-  braking = int(np.ceil(speed / (robot.acceleration * robot.dt)))
+  wait = round(robot.command_hold_seconds[0] / robot.dt)
+  ramp = int(np.ceil(speed / (robot.acceleration * robot.dt)))
+  hold = round(2 / robot.dt)
+  stop = wait + ramp + hold
+  restart = stop + ramp + wait
+  stand_origin = sim.data.qpos[:2].copy()
+  stop_origin = None
+  stand_drift = stop_drift = 0.0
   air = np.zeros(2)
-  steps = settled_steps = 0
-  max_error = expected = 0.0
-  displacement = np.zeros(2)
-  yaw = heading(obs["full_state"][:, 3:7]).item()
-  direction = np.array([np.cos(yaw), np.sin(yaw)])
-  for tick in range(cruise + braking + round(2 / robot.dt)):
-    command = drive.update(tick < cruise, 0, obs["full_state"][:, 3:7])
-    before = sim.data.qpos[:2].copy()
+  flight = max_flight = settled_steps = 0
+  start_error = brake_error = 0.0
+  knees = [sim.model.joint(f"knee_angle_{side}") for side in ("r", "l")]
+  q = [j.qposadr.item() for j in knees]
+  v = [j.dofadr.item() for j in knees]
+  force_ids = [
+    i
+    for foot in sum(FEET, ())
+    for i in sensor_addresses(sim.model, f"walking_force_{foot}")
+  ]
+  weight = sim.model.body_mass.sum() * np.linalg.norm(sim.model.opt.gravity)
+  peak_knee_cost = 0.0
+  for tick in range(restart + (ramp if sim.terrain is not None else 0)):
+    moving = wait <= tick < stop or tick >= restart
+    command = drive.update(moving, 0, obs["full_state"][:, 3:7])
+    if tick in (wait, restart):
+      direction = np.array([np.cos(drive.target_heading), np.sin(drive.target_heading)])
+    if tick in (wait, stop, restart):
+      expected = sim.data.qpos[:2].copy()
+      flight = 0
+    if stop <= tick < restart and drive.speed == 0 and stop_origin is None:
+      stop_origin = sim.data.qpos[:2].copy()
     obs, done = sim.step(policy(history, command))
-    feet = contact()
-    down = np.count_nonzero(feet & (air >= 0.04))
+    if tick < wait:
+      stand_drift = max(stand_drift, np.linalg.norm(sim.data.qpos[:2] - stand_origin))
+    if stop_origin is not None and tick < restart:
+      stop_drift = max(stop_drift, np.linalg.norm(sim.data.qpos[:2] - stop_origin))
+    feet = sim.foot_contact()
+    fraction = min(drive.speed / robot.walking_speed[0], 1.0)
+    if fraction < 1:
+      force = sim.data.sensordata[force_ids].reshape(2, 2, 3).sum(axis=1)
+      load = feet * np.linalg.norm(force, axis=-1) / weight
+      knee_cost = transition_knee_cost(
+        sim.data.qpos[q],
+        sim.data.qvel[v],
+        load,
+        fraction,
+        sim.standing[q],
+        midstance_knee,
+      )
+      peak_knee_cost = max(peak_knee_cost, float(knee_cost))
+    if stop + ramp <= tick < restart:
+      settled_steps += np.count_nonzero(feet & (air >= 0.04))
     air = np.where(feet, 0, air + robot.dt)
-    if tick >= cruise:
-      if tick < cruise + braking:
-        steps += int(down)
+    if wait <= tick < wait + ramp or tick >= stop:
+      expected += drive.speed * robot.dt * direction
+      error = np.linalg.norm(sim.data.qpos[:2] - expected)
+      if moving:
+        start_error = max(start_error, error)
       else:
-        settled_steps += int(down)
-      displacement += sim.data.qpos[:2] - before
-      expected += drive.speed * robot.dt
-      max_error = max(max_error, np.linalg.norm(displacement - expected * direction))
+        brake_error = max(brake_error, error)
+      flight = 0 if feet.any() else flight + 1
+      max_flight = max(max_flight, flight)
     if done.item():
       break
     history = advance_history(history, obs["actor"], done)
   return {
     "gait/brake_survived": float(not done.item()),
-    "gait/brake_steps": steps,
-    "gait/settled_steps": settled_steps,
-    "gait/brake_path_error_m": float(max_error),
+    "gait/stand_drift_m": float(stand_drift),
+    "gait/stop_drift_m": float(stop_drift),
+    "gait/settled_steps": int(settled_steps),
+    "gait/start_path_error_m": float(start_error),
+    "gait/brake_path_error_m": float(brake_error),
+    "gait/transition_flight_s": max_flight * robot.dt,
+    "gait/peak_transition_knee_cost": peak_knee_cost,
   }
 
 
@@ -639,10 +830,8 @@ def gait_metrics(
   knee_target=None,
   gait=None,
 ):
-  """Evaluate every speed/course pair over the full flat-ground episode."""
-  sim = CommandSimulation(robot)
-  if sim.terrain is not None:
-    return {}
+  """Compare cruise strides with flat B3; assess start/stop on the training terrain."""
+  sim = CommandSimulation(replace(robot, terrain=None) if robot.terrain else robot)
   if speeds is None:
     speeds = np.linspace(*robot.walking_speed, 3)
   low, high = robot.turn_angle_range
@@ -652,24 +841,8 @@ def gait_metrics(
     if seconds is None
     else min(robot.episode_steps, max(1, round(seconds / robot.dt)))
   )
-  model, data = sim.model, sim.data
-  feet = {
-    model.geom(name).id: side
-    for side, names in enumerate((("foot_r", "toe_r"), ("foot_l", "toe_l")))
-    for name in names
-  }
+  model = sim.model
   bodies = (model.body("foot_r").id, model.body("foot_l").id)
-
-  def foot_contact():
-    contact = np.zeros(2, bool)
-    for c in data.contact:
-      if c.dist <= 0:
-        a, b = c.geom
-        if a in feet and model.geom_bodyid[b] == 0:
-          contact[feet[a]] = True
-        elif b in feet and model.geom_bodyid[a] == 0:
-          contact[feet[b]] = True
-    return contact
 
   metrics, trials, straight_leads, speed_errors = {}, [], [], []
   for speed in sorted(set(map(float, speeds))):
@@ -680,7 +853,6 @@ def gait_metrics(
         speed,
         angle,
         steps,
-        foot_contact,
         bodies,
         preferred,
         policy_format,
@@ -724,9 +896,21 @@ def gait_metrics(
     metrics["gait/max_midstance_knee_error_deg"] = max(
       t["midstance_knee_error_deg"] for t in trials if "midstance_knee_error_deg" in t
     )
+    transition_sim = CommandSimulation(robot) if robot.terrain else sim
+    mid_speed = sum(robot.walking_speed) / 2
     metrics.update(
-      _braking_trial(sim, policy, sum(robot.walking_speed) / 2, foot_contact)
+      _transition_trial(transition_sim, policy, mid_speed, np.asarray(knee_target))
     )
+    terrain = transition_sim.terrain
+    if terrain is not None:
+      # Compare candidates on the same continuous route, giving credit for each waypoint.
+      route = terrain_trial(
+        transition_sim,
+        policy,
+        mid_speed,
+        terrain_start=(terrain.origin[None, :2], terrain.centers),
+      )
+      metrics["gait/route_fraction"] = route["goals_reached"] / terrain.goal_count
   if len(straight_leads) > 1:
     metrics["gait/lead_gain"] = straight_leads[-1] - straight_leads[0]
   return metrics
@@ -751,7 +935,10 @@ def gait_ok(metrics):
   return stride_ok and (
     metrics["gait/survived"] == 1.0
     and metrics.get("gait/brake_survived", 1.0) == 1.0
+    and metrics.get("gait/stand_drift_m", 0.0) <= MAX_STOP_DRIFT_M
+    and metrics.get("gait/stop_drift_m", 0.0) <= MAX_STOP_DRIFT_M
     and metrics.get("gait/settled_steps", 0) <= 1
+    and metrics.get("gait/transition_flight_s", 0) <= MAX_TRANSITION_FLIGHT_SECONDS
     and metrics["gait/turn_completed"] == 1.0
     and metrics["gait/max_heading_error_deg"] <= MAX_HEADING_ERROR_DEG
     and metrics["gait/max_speed_error"] <= MAX_SPEED_ERROR
@@ -759,11 +946,11 @@ def gait_ok(metrics):
 
 
 @torch.no_grad()
-def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMAT):
+def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMAT, *, scene_name=None, domain_randomization=False):
   import glfw
   import mujoco
 
-  simulation = CommandSimulation(robot)
+  simulation = CommandSimulation(robot, scene_name=scene_name, domain_randomization=domain_randomization)
   obs = simulation.reset()
   history = obs["actor"][:, None].repeat(1, robot.history, 1)
   drive = DriveCommand(
@@ -915,6 +1102,19 @@ def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMA
         mujoco.mjv_updateScene(
           model, data, options, None, camera, mujoco.mjtCatBit.mjCAT_ALL, scene
         )
+        if domain_randomization:
+          for body in np.flatnonzero(data.xfrc_applied[:, :3].any(axis=1)):
+            force = data.xfrc_applied[body, :3]
+            origin = data.xipos[body]  # Applied force acts at the body's center of mass.
+            arrow = scene.geoms[scene.ngeom]
+            kind = mujoco.mjtGeom.mjGEOM_ARROW
+            mujoco.mjv_initGeom(
+              arrow, kind, np.zeros(3), origin, np.eye(3).ravel(),
+              np.array([1.0, 0.3, 0.05, 1.0], dtype=np.float32),
+            )
+            # One centimeter of arrow length per newton, in world coordinates.
+            mujoco.mjv_connector(arrow, kind, 0.012, origin, origin + 0.01 * force)
+            scene.ngeom += 1
         ground_speed = np.linalg.norm(data.qvel[:2])
         selected_speed = command[0, 0].item()
         panel_height = round(244 * viewport.height / max(1, panel.height))

@@ -61,7 +61,7 @@ class TerrainGeometry(nn.Module):
     if cfg.spawn_inset >= float(size[:2].min()):
       raise ValueError("Terrain spawn inset must fit inside the green rectangle")
 
-  def height(self, xy):
+  def _surfaces(self, xy):
     xy = torch.nan_to_num(xy, nan=0.0, posinf=1e6, neginf=-1e6)
     local = xy - self.origin[:2]
     grid = (local / self.extent + 1) * 0.5
@@ -83,11 +83,30 @@ class TerrainGeometry(nn.Module):
     ground = torch.where(
       (local.abs() <= self.extent).all(-1), ground, self.plane_height
     )
-    offset = (xy[..., None, :] - self.centers).abs()
-    slope = ((self.bottoms - offset) / (self.bottoms - self.tops)).amin(-1).clamp(0, 1)
+    offset = xy[..., None, :] - self.centers
+    sides = (self.bottoms - offset.abs()) / (self.bottoms - self.tops)
+    slope = sides.amin(-1).clamp(0, 1)
     frusta = self.heights[:, 0] + slope * (self.heights[:, 1] - self.heights[:, 0])
-    frusta = torch.where((offset <= self.bottoms).all(-1), frusta, self.plane_height)
+    frusta = torch.where(
+      (offset.abs() <= self.bottoms).all(-1), frusta, self.plane_height
+    )
+    return ground, frusta, sides, offset
+
+  def height(self, xy):
+    ground, frusta, _, _ = self._surfaces(xy)
     return torch.maximum(ground, frusta.amax(-1))
+
+  def ramp_surface(self, xy):
+    """Surface height and exposed ramp face ID (-1 on ground or platform tops)."""
+    ground, frusta, sides, offset = self._surfaces(xy)
+    z, platform = frusta.max(-1)
+    index = platform[..., None, None].expand(*platform.shape, 1, 2)
+    fraction, axis = sides.gather(-2, index).squeeze(-2).min(-1)
+    offset = offset.gather(-2, index).squeeze(-2)
+    positive = offset.gather(-1, axis[..., None]).squeeze(-1) > 0
+    face = 4 * platform + 2 * axis + positive.long()
+    exposed = (z > ground) & (fraction > 0) & (fraction < 1)
+    return torch.maximum(ground, z), torch.where(exposed, face, -1)
 
   def outside(self, xy):
     return ((xy - self.origin[:2]).abs() > self.extent).any(-1)
@@ -102,22 +121,13 @@ class TerrainGeometry(nn.Module):
   def reached(self, xy, target):
     return (target - xy).norm(dim=-1) <= self.goal_radius
 
-  def navigation(self, xy, yaw, target, speed, walking):
+  def bearing(self, xy, target):
     delta = target - xy
-    bearing = torch.atan2(delta[..., 1], delta[..., 0])
-    error = bearing - yaw
-    error = torch.atan2(error.sin(), error.cos())
-    return (
-      bearing,
-      torch.where(walking, speed, 0.0),
-      walking & (error.abs() > 0.1),
-      error,
-    )
+    return torch.atan2(delta[..., 1], delta[..., 0])
 
   def spawn_pose(self, standing, xy, target):
     pose = standing.expand(len(xy), -1).clone()
-    delta = target - xy
-    yaw = torch.atan2(delta[:, 1], delta[:, 0])
+    yaw = self.bearing(xy, target)
     pose[:, :2] = xy
     pose[:, 2] += self.height(xy)
     pose[:, 3:7] = quat_mul(yaw_rotation(yaw), pose[:, 3:7])
