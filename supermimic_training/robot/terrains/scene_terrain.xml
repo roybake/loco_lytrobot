@@ -3,7 +3,6 @@
   <visual>
     <headlight diffuse="0.25 0.25 0.25" ambient="0.20 0.20 0.20" specular="0 0 0" />
     <global azimuth="135" elevation="-55" offwidth="1600" offheight="1000" />
-    <map znear="0.001" zfar="20" />
   </visual>
   <asset>
     <texture name="terrain_sky" type="skybox" builtin="gradient" rgb1="0.30 0.38 0.46" rgb2="0.48 0.54 0.60" width="256" height="1536" />

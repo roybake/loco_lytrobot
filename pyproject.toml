@@ -23,6 +23,7 @@ dependencies = [
     "omegaconf",
     "metrx",
     "opencv-python",
+    "pillow>=10.4",
     "tqdm",
     "wandb",
     "torch==2.13.0",

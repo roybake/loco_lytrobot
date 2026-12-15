@@ -39,7 +39,7 @@ def task_reward(
   stance_cost=0.0,
 ):
   """All vectors have trailing feature axes; world and previous feet are in metres."""
-  old_world, old_action, old_air, old_lead, old_age = previous
+  old_world, old_action, old_air, old_lead, old_age, speed_history = previous
   direction = xp.stack((xp.cos(heading), xp.sin(heading)), axis=-1)
   forward = (velocity_xy * direction).sum(axis=-1)
   weight = xp.clip(target / walking_min, 0.0, 1.0)
@@ -74,8 +74,12 @@ def task_reward(
   span = ((world[..., 0, :2] - world[..., 2, :2]) * direction).sum(axis=-1)
   lead = xp.stack((span, -span), axis=-1)
   straight = (target > 0) & (xp.abs(yaw_rate) < 0.1)
-  landing = xp.where(down & straight[..., None], lead, old_lead)
-  age = xp.where(straight[..., None], xp.where(down, 0.0, old_age + dt), 100.0)
+  # Discard steps spanning a speed change, including a swing already in flight.
+  unchanged = straight & (target == speed_history[..., 0])
+  steady = xp.where(unchanged, speed_history[..., 1] + dt, 0.0)
+  touchdown = down & (old_air < steady[..., None])
+  landing = xp.where(touchdown, lead, old_lead)
+  age = xp.where(unchanged[..., None], xp.where(touchdown, 0.0, old_age + dt), 100.0)
   stance_scores = xp.exp(
     -(vel[..., :2] ** 2).sum(axis=-1) / cfg.stance_foot_vel_sigma**2
   )
@@ -108,7 +112,18 @@ def task_reward(
       )
       step = 0.5 * (landed + weight * swing.sum(axis=-1)) * stability
     else:
-      step = weight * stability * (0.25 * landed + 0.75 * straight * cycle_similarity)
+      # Compare the latest two straight landings. Two equally short steps
+      # should not earn the same score as two steps of the requested length.
+      paired = valid_age[..., 0] & valid_age[..., 1]
+      difference = landing[..., 0] - landing[..., 1]
+      length_error = landing.mean(axis=-1) - desired_lead
+      pair_score = 1 / (
+        1 + (difference**2 + length_error**2) / cfg.step_length_sigma_m**2
+      )
+      gait_score = straight * cycle_similarity
+      step = weight * stability * xp.where(
+        paired, 0.25 * landed + 0.25 * pair_score + 0.5 * gait_score, gait_score
+      )
   delta = (applied - old_action) ** 2
   reward = (
     0.05
@@ -132,4 +147,5 @@ def task_reward(
   reward = xp.where(
     valid & xp.isfinite(reward), reward - cfg.fall_penalty * fallen, -cfg.fall_penalty
   )
-  return reward, (world, applied, air, landing, age)
+  speed_history = xp.stack((target, steady), axis=-1)
+  return reward, (world, applied, air, landing, age, speed_history)

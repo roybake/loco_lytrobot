@@ -151,6 +151,15 @@ class LytRepresentation(GenCoordRepresentation):
       aux_state, rep_state[..., : self.physical_rep_dim]
     )
 
+  def foot_clearance(self, aux_state, rep_state):
+    positions, rotations, *_ = self.world_frame_bodies(aux_state, rep_state)
+    feet = self.reward.tracked_feet[::2]
+    offsets = self.reward.foot_pads @ rotations[:, feet].transpose(-1, -2)
+    pads = positions[:, feet, None, :] + offsets
+    ground = self.episode.terrain.height(pads[..., :2])
+    # Signed metres, heel then forefoot on the right and then the left.
+    return (pads[..., 2] - ground).flatten(1)
+
   def proprio_term_widths(self, num_actions):
     return [42, 14, 14, 14]
 
@@ -192,7 +201,12 @@ class LytRepresentation(GenCoordRepresentation):
 
 class LytDynamics(Dynamics):
   def __init__(self, representation, num_actions, sim_ctx_dim, *args, **kwargs):
-    super().__init__(representation, num_actions, sim_ctx_dim, *args, **kwargs)
+    has_terrain = representation.episode.cfg.terrain is not None
+    clearance_dim = 4 if has_terrain else 0
+    super().__init__(
+      representation, num_actions, sim_ctx_dim + clearance_dim, *args, **kwargs
+    )
+    self._foot_clearance = representation.foot_clearance if has_terrain else None
     self.io = representation.io
     self.sim_context = representation.sim_context
     self.tendon_columns = representation.tendon_columns
@@ -209,9 +223,14 @@ class LytDynamics(Dynamics):
     tendon_scale = self.sim_context.denormalize(sim_ctx, self.tendon_columns)
     controls = self.process_action(rep_state, action, tendon_scale)
     applied = self.io.normalize_lengths(controls)
-    inputs = torch.cat(
-      (self.state_normalizer(rep_state), self.action_normalizer(controls), sim_ctx), -1
+    features = (
+      self.state_normalizer(rep_state),
+      self.action_normalizer(controls),
+      sim_ctx,
     )
+    if self._foot_clearance is not None:
+      features += (self._foot_clearance(aux_state, rep_state),)
+    inputs = torch.cat(features, -1)
     with torch.autocast("cuda", torch.bfloat16, enabled=inputs.is_cuda):
       prediction = (
         checkpoint(self.mlp, inputs, use_reentrant=False)
@@ -316,11 +335,10 @@ class LytWorldModelEnv(WorldModelEnv):
       self.style_history = torch.cat((self.style_history[:, 1:], frame[:, None]), 1)
       # The model predicts contact observations. Use the physical binary values
       # on the forward pass; pass their gradients to the policy through the model.
-      soft = measurements[:, 14:18].clamp(0, 1)
-      contacts = soft + ((soft >= 0.5).float() - soft).detach()
-      measurements = torch.cat(
-        (measurements[:, :14], contacts, measurements[:, 18:]), -1
-      )
+      forces, regions, load = measurements.split((14, 8, 2), -1)
+      soft = regions.clamp(0, 1)
+      contacts = (soft >= 0.5).float() + (soft - soft.detach())
+      measurements = torch.cat((forces, contacts, load), -1)
       task, style, self.reward_state = r.score(
         self.aux_state,
         linear,

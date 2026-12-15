@@ -80,9 +80,8 @@ class TendonAction(TendonLengthAction):
     self.applied = torch.zeros_like(self._raw_actions)
     self.frame = torch.zeros((env.num_envs, self.io.frame_dim), device=env.device)
     self.sensor_reset = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
-    self.sensor_tick = torch.full(
-      (env.num_envs,), -1, device=env.device, dtype=torch.long
-    )
+    self.sensor_tick = -1
+    self.sensor_reset_pending = True
     self.randomization = LytRandomization(
       env, cfg.robot.randomization, cfg.randomization_enabled
     )
@@ -115,20 +114,27 @@ class TendonAction(TendonLengthAction):
       self._processed_actions, tendon_ids=self.target_ids
     )
     self.sensor_reset[env_ids] = True
-    self.sensor_tick[env_ids] = -1
+    self.sensor_reset_pending = True
 
 
 def sensor_frame(env):
   action = env.action_manager.get_term("tendons")
+  same_tick = action.sensor_tick == env.common_step_counter
+  if same_tick and not action.sensor_reset_pending:
+    return action.frame
   io = action.io
   imu = env.sim.data.sensordata[:, io.imu] / io.imu_scale
   lengths = io.normalize_lengths(env.sim.data.ten_length[:, action.global_tendons])
   measurement = torch.cat((imu, lengths), -1)
   frame = io.frame(measurement, action.applied, action.frame, action.sensor_reset)
-  changed = action.sensor_tick != env.common_step_counter
-  action.frame = torch.where(changed[:, None], frame, action.frame)
-  action.sensor_tick.fill_(env.common_step_counter)
-  action.sensor_reset.zero_()
+  if same_tick:
+    # A partial reset must not advance the other robots' velocity filters.
+    frame = torch.where(action.sensor_reset[:, None], frame, action.frame)
+  action.frame = frame
+  action.sensor_tick = env.common_step_counter
+  if action.sensor_reset_pending:
+    action.sensor_reset.zero_()
+    action.sensor_reset_pending = False
   return action.frame
 
 
@@ -434,18 +440,18 @@ class LytEnv(ManagerBasedRlEnv):
       motion.previous_contact = (
         motion.reward.geom_contacts(self).reshape(-1, 2, 2).amax(-1)
       )
-    if not motion.cfg.external_control:
+    if not self.cfg.auto_reset or not (motion.command_amp or motion.cfg.external_control):
       return super().step(action)
 
     self.extras["log"] = {}
-    self.action_manager.process_action(action)
-    # Playback has no actuator delay: the tendon targets stay fixed throughout
-    # the control interval, so write them once before the physics substeps.
-    self.action_manager.apply_action()
-    self.scene.write_data_to_sim()
-    for _ in range(self.cfg.decimation):
+    self.action_manager.process_action(action.to(self.device))
+    for substep in range(self.cfg.decimation):
+      # Only training has a delay queue that advances on each physics tick.
+      if substep == 0 or not motion.cfg.external_control:
+        self.action_manager.apply_action()
+        self.scene.write_data_to_sim()
       self.sim.step()
-    self.scene.update(dt=self.step_dt)
+      self.scene.update(dt=self.physics_dt)
     self._sim_step_counter += self.cfg.decimation
     self.episode_length_buf += 1
     self.common_step_counter += 1
@@ -455,10 +461,11 @@ class LytEnv(ManagerBasedRlEnv):
     self.reset_time_outs = self.termination_manager.time_outs
     self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
     reset_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
+    # Termination already ran forward() at the post-integration state.
     if len(reset_ids) > 0:
       self._reset_idx(reset_ids)
       self.scene.write_data_to_sim(env_ids=reset_ids)
-    self.sim.forward()
+      self.sim.forward()
     motion.compute(dt=self.step_dt)
     self.sim.sense()
     self.obs_buf = self.observation_manager.compute(update_history=True)
@@ -476,8 +483,6 @@ class LytEnv(ManagerBasedRlEnv):
     motion = self.command_manager.get_term("motion")
     motion.reward.reset(self, env_ids)
     self.action_manager.get_term("tendons").seed(env_ids)
-    self.scene.write_data_to_sim(env_ids=env_ids)
-    self.sim.forward()
 
 
 def solver_options(robot_cfg, options):

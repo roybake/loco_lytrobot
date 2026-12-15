@@ -20,6 +20,7 @@ TRACKED = (
   "toe_l",
 )
 FEET = (("foot_r", "toe_r"), ("foot_l", "toe_l"))
+TERRAIN_PREFIX = "terrain/"
 
 
 def robot_spec(terrain=None, *, scene_name=None):
@@ -33,7 +34,8 @@ def robot_spec(terrain=None, *, scene_name=None):
     if geom.contype or geom.conaffinity:
       geom.margin = geom.gap = 0
   floor = spec.geom("floor")
-  if terrain is not None or scene_name:
+  has_terrain = terrain is not None or bool(scene_name)
+  if has_terrain:
     spec.delete(floor)
     for light in list(spec.lights):
       spec.delete(light)
@@ -48,9 +50,9 @@ def robot_spec(terrain=None, *, scene_name=None):
       scene = mujoco.MjSpec.from_string(ElementTree.tostring(xml, encoding="unicode"))
     else:
       scene = mujoco.MjSpec.from_file(str(ROOT / terrain.scene_path))
-    spec.attach(scene, prefix="", frame=spec.worldbody.add_frame())
+    spec.attach(scene, prefix=TERRAIN_PREFIX, frame=spec.worldbody.add_frame())
     spec.visual.headlight = scene.visual.headlight
-    floor = spec.geom("floor")
+    floor = spec.geom(f"{TERRAIN_PREFIX}floor")
     for geom in spec.geoms:
       if geom.parent.name == "world" and (geom.contype or geom.conaffinity):
         geom.priority = 1
@@ -68,13 +70,16 @@ def robot_spec(terrain=None, *, scene_name=None):
       ("contact", [contact_fields, 0, mujoco.mjMAXCONPAIR]),
       ("force", [1 << int(mujoco.mjtConDataField.mjCONDATA_FORCE), 3, 1]),
     ):
+      # Terrain rewards read contact regions directly from the contact buffer.
+      if kind == "contact" and has_terrain:
+        continue
       spec.add_sensor(
         name=f"walking_{kind}_{foot}",
         type=mujoco.mjtSensor.mjSENS_CONTACT,
         objtype=mujoco.mjtObj.mjOBJ_GEOM,
-        objname=foot if terrain or scene_name else "floor",
-        reftype=(mujoco.mjtObj.mjOBJ_UNKNOWN if terrain or scene_name else mujoco.mjtObj.mjOBJ_GEOM),
-        refname="" if terrain or scene_name else foot,
+        objname=foot if has_terrain else "floor",
+        reftype=mujoco.mjtObj.mjOBJ_UNKNOWN if has_terrain else mujoco.mjtObj.mjOBJ_GEOM,
+        refname="" if has_terrain else foot,
         intprm=parameters,
       )
   return spec

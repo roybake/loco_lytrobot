@@ -54,11 +54,11 @@ uv run --locked --project supermimic_training python supermimic_training/evaluat
 
 ```bash 复杂地形
 cd /home/yeah/code/loco-mujoco/supermimic_training
-uv run --locked python evaluate.py "terrain_runs/1208-12:12/latest.pt" --keyboard
+uv run --locked python evaluate.py "terrain_runs/1214-17:04/best.pt" --keyboard
 ```
 ```bash 在不同地形上测试
 cd /home/yeah/code/loco-mujoco/supermimic_training
-uv run --locked python evaluate.py "terrain_runs/1208-12:12/latest.pt" --keyboard --rough --domain-randomization
+uv run --locked python evaluate.py "terrain_runs/1214-17:04/best.pt" --keyboard --slop --domain-randomization
 ```
 ## 转身、变速与停车站立：0–1.0 m/s
 

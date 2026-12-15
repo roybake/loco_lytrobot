@@ -108,6 +108,9 @@ class RandomizationConfig:
         if any(int(x) != x for x in bounds):
           raise ValueError(f"{name} requires integer bounds")
 
+  def action_delay_ticks(self, timestep):
+    return tuple(round(ms / (1000 * timestep)) for ms in self.action_delay_ms_range)
+
   def intensity(self, steps):
     return (
       min(1.0, max(0.0, (steps - self.start_steps) / self.ramp_steps))

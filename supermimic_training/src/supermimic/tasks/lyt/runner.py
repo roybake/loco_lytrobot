@@ -1,7 +1,6 @@
 import copy
 import json
 import math
-import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
@@ -27,6 +26,8 @@ from supermimic.tasks.lyt.config import (
 )
 from supermimic.tasks.lyt.environment import LytEnv, environment_config
 from supermimic.tasks.lyt.evaluation import (
+  MAX_STAND_RMS_MPS,
+  MAX_STOP_DRIFT_M,
   SinglePolicy,
   evaluate_commands,
   gait_metrics,
@@ -40,7 +41,7 @@ from supermimic.tasks.task_spec import build_actor_obs_td
 
 
 def gait_objective(terrain):
-  return "B3_supported_start" if terrain is None else "B3_terrain_stationary_hold"
+  return "B3_symmetric" if terrain is None else "B3_terrain_symmetric"
 
 
 def run_directory(parent):
@@ -85,17 +86,17 @@ def export_policy(directory, actor, robot):
   command = torch.zeros(1, 3)
   input_names = ["sensor_history", "command"]
   policy = copy.deepcopy(SinglePolicy(actor)).cpu().eval()
+  path = Path(directory) / "best.tmp.onnx"
   torch.onnx.export(
     policy,
     (history, command),
-    str(Path(directory) / "best.onnx"),
+    str(path),
     input_names=input_names,
     output_names=["action"],
     opset_version=18,
     dynamo=False,
     dynamic_axes={name: {0: "batch"} for name in (*input_names, "action")},
   )
-  path = Path(directory) / "best.onnx"
   model = onnx.load(path)
   onnx.helper.set_model_props(
     model,
@@ -110,6 +111,7 @@ def export_policy(directory, actor, robot):
     },
   )
   onnx.save(model, path)
+  path.replace(Path(directory) / "best.onnx")
 
 
 class LytRunner(SuperMimicRunner):
@@ -136,7 +138,6 @@ class LytRunner(SuperMimicRunner):
     self.iteration = self.updates = 0
     self.credit = 0.0
     self.best_score = None
-    self.gait_qualified = False
     self.gait_job = None
     self.gait_pool = ThreadPoolExecutor(max_workers=1)
     self.policy_totals = {
@@ -273,34 +274,37 @@ class LytRunner(SuperMimicRunner):
     threads = torch.get_num_threads()
     try:
       torch.set_num_threads(1)
-      metrics = evaluate_commands(robot, actor.act, actor.policy_format)
+      metrics = evaluate_commands(
+        robot, actor.act, actor.policy_format, domain_randomization=True
+      )
       if not all(
         math.isfinite(value) for value in metrics.values() if value is not None
       ):
         raise FloatingPointError(metrics)
     finally:
       torch.set_num_threads(threads)
-    export_policy(self.output, actor, robot)
     return {"eval/iteration": iteration, **{f"eval/{k}": v for k, v in metrics.items()}}
 
   def gait_check(self, path):
-    """Evaluate the saved policy in nominal MuJoCo, off the training thread."""
+    """Compare all candidates on the same full-range randomized trials."""
     robot, actor = build_evaluation_policy(read_checkpoint(path), "cpu")
     return gait_metrics(
       robot,
       actor.act,
-      knee_target=self.motion_cmd.reward.midstance_knee.tolist()
-      if self.style
-      else None,
+      knee_target=self.motion_cmd.reward.midstance_knee.tolist(),
       policy_format=actor.policy_format,
-      preferred=self.motion_cmd.reward.preferred if self.style else None,
-      gait=self.motion_cmd.reward.gait if self.style else None,
+      preferred=self.motion_cmd.reward.preferred,
+      gait=self.motion_cmd.reward.gait,
+      randomization_seed=self.training.seed,
     )
 
-  def promote(self, source, name):
-    temporary = self.output / f"{name}.tmp"
-    shutil.copy2(source, temporary)
-    temporary.replace(self.output / f"{name}.pt")
+  def save_best(self, checkpoint):
+    robot, actor = build_evaluation_policy(checkpoint, "cpu")
+    temporary = self.output / "best.tmp"
+    torch.save(checkpoint, temporary)
+    export_policy(self.output, actor, robot)
+    temporary.replace(self.output / "best.pt")
+    self.best_score = checkpoint["full_domain_score"]
 
   def poll_gait(self, wait=False):
     """Promote the candidate to best.pt once its gait check has finished."""
@@ -313,71 +317,43 @@ class LytRunner(SuperMimicRunner):
     except Exception as error:
       print(f"[步态检查失败] 第 {job['iteration']:,} 轮 | {error!r}", flush=True)
       return {"gait/iteration": job["iteration"], "gait/check_failed": 1}
-    score = job["score"]
     ok = gait_ok(gait)
-    if self.style:
-      # Rank deployable policies by physical command and gait errors, never by training return.
-      if not gait["gait/min_complete_cycles"]:
-        return {"gait/iteration": job["iteration"], "gait/qualified": 0, **gait}
-      score = -sum(
-        gait[key] / scale
-        for key, scale in (
-          ("gait/max_speed_error", 0.10),
-          ("gait/max_heading_error_deg", 10.0),
-          ("gait/max_reach_error_m", 0.10),
-          ("gait/max_reach_asymmetry_error_m", 0.10),
-          ("gait/max_cycle_joint_rmse_deg", 10.0),
-          ("gait/max_midstance_knee_error_deg", MIDSTANCE_KNEE_TOL_DEG),
-          ("gait/max_cycle_foot_rmse_m", 0.05),
-          ("gait/max_cycle_period_relative_error", 1.0),
-          ("gait/start_path_error_m", 0.10),
-          ("gait/brake_path_error_m", 0.10),
-          ("gait/peak_transition_knee_cost", 1.0),
-        )
-      )
-      if self.robot.terrain is not None:
-        score += gait["gait/route_fraction"]
-      if ok and (self.best_score is None or score > self.best_score):
-        best = read_checkpoint(job["path"])
-        best["gait_score"] = float(score)
-        temporary = self.output / "best.tmp"
-        torch.save(best, temporary)
-        temporary.replace(self.output / "best.pt")
-        self.best_score, self.gait_qualified = score, True
-        print(
-          f"[最佳模型] 第 {job['iteration']:,} 轮 | 步态与指令评分 {score:.3f}",
-          flush=True,
-        )
-      return {
-        "gait/iteration": job["iteration"],
-        "gait/qualified": int(ok),
-        "gait/score": score,
-        **gait,
-      }
-    if ok and score is not None and not self.gait_qualified:
-      # A gait-qualified checkpoint supersedes any best.pt chosen by return alone.
-      self.gait_qualified = True
-      self.best_score = None
+    metrics = {"gait/iteration": job["iteration"], "gait/qualified": int(ok), **gait}
     if not ok:
+      return metrics
+    score = -sum(
+      gait[key] / scale
+      for key, scale in (
+        ("gait/stand_drift_m", MAX_STOP_DRIFT_M),
+        ("gait/stop_drift_m", MAX_STOP_DRIFT_M),
+        ("gait/stand_rms_mps", MAX_STAND_RMS_MPS),
+        ("gait/max_speed_error", 0.10),
+        ("gait/max_heading_error_deg", 10.0),
+        ("gait/max_reach_error_m", 0.10),
+        ("gait/max_reach_asymmetry_error_m", 0.10),
+        ("gait/max_asymmetry_m", self.robot.reward.step_length_sigma_m),
+        ("gait/max_cycle_joint_rmse_deg", 10.0),
+        ("gait/max_midstance_knee_error_deg", MIDSTANCE_KNEE_TOL_DEG),
+        ("gait/max_cycle_foot_rmse_m", 0.05),
+        ("gait/max_cycle_period_relative_error", 1.0),
+        ("gait/start_path_error_m", 0.10),
+        ("gait/brake_path_error_m", 0.10),
+        ("gait/peak_transition_knee_cost", 1.0),
+      )
+    )
+    if self.robot.terrain is not None:
+      score += gait["gait/route_fraction"]
+    metrics["gait/score"] = float(score)
+    if self.best_score is None or score > self.best_score:
+      best = read_checkpoint(job["path"])
+      best["full_domain_score"] = float(score)
+      self.save_best(best)
       print(
-        f"[步态不合格] 第 {job['iteration']:,} 轮 | 评分 {score}"
-        f" | 落脚过短比例 {gait['gait/max_short_fraction']:.0%}"
-        f" | 最小步幅 {gait['gait/min_stride_m']:.2f} m"
-        f" | 最大速度误差 {gait['gait/max_speed_error']:.2f} m/s"
-        f" | 最大航向误差 {gait['gait/max_heading_error_deg']:.1f}°",
+        f"[最佳模型] 第 {job['iteration']:,} 轮 | 满域随机化评分 {score:.3f}"
+        " | 已保存 best.pt 和 best.onnx",
         flush=True,
       )
-    # Until one qualifies, best.pt tracks the highest return so it always exists.
-    if (
-      score is not None
-      and (ok or not self.gait_qualified)
-      and (self.best_score is None or score > self.best_score)
-    ):
-      self.promote(job["path"], "best")
-      self.best_score = score
-      label = "最佳模型" if ok else "最佳模型（步态未达标，暂按回报）"
-      print(f"[{label}] 第 {job['iteration']:,} 轮 | 本轮评分 {score}", flush=True)
-    return {"gait/iteration": job["iteration"], "gait/qualified": int(ok), **gait}
+    return metrics
 
   def log_gait(self, wait=False):
     metrics = self.poll_gait(wait)
@@ -524,8 +500,10 @@ class LytRunner(SuperMimicRunner):
     print(f"[运行] {run_name}", flush=True)
     if tracking.url:
       print(f"[W&B] {tracking.url}", flush=True)
+    env = self.env.unwrapped
     print(
-      f"[计划] {self.training.num_envs:,} 个环境 | {1 / self.robot.dt:g} Hz"
+      f"[计划] {self.training.num_envs:,} 个环境 | 控制 {1 / env.step_dt:g} Hz"
+      f" | 物理仿真 {1 / env.physics_dt:g} Hz（每步 {env.cfg.decimation} 个子步）"
       f" | {self.cfg.max_iterations:,} 轮 | {self.training.total_steps:,} 步预算\n"
       f"       每 {self.training.log_interval} 轮日志"
       f" | 每 {self.training.checkpoint_interval:,} 轮保存续训检查点",
@@ -597,27 +575,23 @@ class LytRunner(SuperMimicRunner):
             math.isfinite(value) for value in metrics.values() if value is not None
           ):
             raise FloatingPointError(metrics)
+          # Finish scoring latest.pt before the next checkpoint replaces it.
           self.log_gait(wait=save_due)
           if save_due:
             score = metrics.get("train/episode_return_smoothed")
             self.save("latest", score)
-            candidate = self.output / "candidate.pt"
-            shutil.copy2(self.output / "latest.pt", candidate)
-            self.gait_job = dict(
-              future=self.gait_pool.submit(self.gait_check, candidate),
-              path=candidate,
-              score=score,
-              iteration=self.iteration,
-            )
+            if intensity == 1.0:
+              candidate = self.output / "latest.pt"
+              self.gait_job = dict(
+                future=self.gait_pool.submit(self.gait_check, candidate),
+                path=candidate,
+                iteration=self.iteration,
+              )
           if final:
             self.log_gait(wait=True)
-            if self.best_score is not None and not self.gait_qualified:
-              print(
-                "[警告] 没有步态合格的检查点，best.pt 是回报最高的版本。", flush=True
-              )
             if self.best_score is None:
               print(
-                "[评估] 没有达标的检查点；已保存 latest.pt，未导出 best.onnx。",
+                "[评估] 没有通过满域随机化评估的模型，仅保留 latest.pt 供续训。",
                 flush=True,
               )
             else:

@@ -8,6 +8,7 @@ from torch import nn
 
 from .amp_equations import reward_components, style_reward, task_reward
 from .amp_samples import expert_windows
+from .contact import FOOT_ARCH_X, SoleContacts
 from .episode import ground_height, yaw_rotation
 from .gait_cycle import (
   MIDSTANCE_WIDTH,
@@ -154,8 +155,8 @@ class StyleLearner:
 class CommandReward:
   """Inputs used by both MuJoCo transitions and differentiable world-model transitions."""
 
-  state_dim = 12 + 14 + 6
-  measurement_dim = 14 + 4 + 2
+  state_dim = 12 + 14 + 12
+  measurement_dim = 14 + 8 + 2
 
   def __init__(self, cfg, env, motion, terrain=None):
     self.cfg, self.dt = cfg, cfg.dt
@@ -171,13 +172,21 @@ class CommandReward:
     )
     # Mesh vertices are relative to the geom center; express them in the body axes.
     sole_from_geom = []
-    for geom in self.geoms:
+    foot_pads = []
+    for i, geom in enumerate(self.geoms):
       mesh = model.geom_dataid[geom]
       start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
       rotation = np.empty(9)
       mujoco.mju_quat2Mat(rotation, model.geom_quat[geom])
       vertices = model.mesh_vert[start : start + count] @ rotation.reshape(3, 3).T
       sole_from_geom.append(vertices[vertices[:, 2].argmin()])
+      if terrain is not None and i % 2 == 0:  # Skip the separate toe meshes.
+        local = vertices + model.geom_pos[geom]
+        heel = local[:, 0] < FOOT_ARCH_X
+        for pad in (local[heel], local[~heel]):
+          foot_pads.append(pad[pad[:, 2].argmin()])
+    if terrain is not None:
+      self.foot_pads = self.offsets.new_tensor(np.stack(foot_pads).reshape(2, 2, 3))
     self.sole_from_geom = self.offsets.new_tensor(np.stack(sole_from_geom))
     self.distal = [i for i in range(model.nu) if "ankle" in model.actuator(i).name]
     self.limits = torch.as_tensor(
@@ -193,14 +202,11 @@ class CommandReward:
       model.qpos0[[joint.qposadr.item() for joint in joints]]
     )
 
-    def addresses(kind):
-      result = []
-      for foot in foot_names:
-        sensor = model.sensor(f"robot/walking_{kind}_{foot}")
-        result.extend(range(int(sensor.adr[0]), int(sensor.adr[0] + sensor.dim[0])))
-      return result
-
-    self.contacts, self.forces = addresses("contact"), addresses("force")
+    self.sole_contacts = SoleContacts(env, self.geoms)
+    self.forces = []
+    for name in foot_names:
+      sensor = model.sensor(f"robot/walking_force_{name}")
+      self.forces.extend(range(int(sensor.adr[0]), int(sensor.adr[0] + sensor.dim[0])))
     self.offset = max(1, round(0.1 / cfg.dt))
     self.prior = MotionPrior().to(device).requires_grad_(False)
     self.expert, self.preferred, self.midstance_knee, self.gait = self.expert_data(
@@ -232,6 +238,8 @@ class CommandReward:
     poses = torch.cat((pose, motion.joint_pos), -1).cpu().numpy()
     recordings, standing, preferred = [], [], None
     geoms = [model.geom(name).id for name in ("foot_r", "foot_l")]
+    mujoco.mj_forward(model, data)
+    self.standing_y = xy.new_tensor(data.geom_xpos[geoms, 1] - data.qpos[1])
     start = 0
     for name, end in zip(motion.motion_names, motion.motion_ends.tolist(), strict=True):
       clip = table[start:end]
@@ -317,10 +325,6 @@ class CommandReward:
       gait,
     )
 
-  def geom_contacts(self, env):
-    values = env.sim.data.sensordata[:, self.contacts].reshape(env.num_envs, 4, -1, 2)
-    return ((values[..., 0] > 0) & (values[..., 1] <= 0)).any(-1).float()
-
   def measure(self, env):
     data = env.sim.data
     force = data.sensordata[:, self.forces].reshape(-1, 2, 2, 3).sum(-2).norm(dim=-1)
@@ -329,7 +333,7 @@ class CommandReward:
     return torch.cat(
       (
         data.actuator_force / self.limits,
-        self.geom_contacts(env),
+        self.sole_contacts(),
         force / weight[:, None],
       ),
       -1,
@@ -346,17 +350,43 @@ class CommandReward:
       pose, joints, velocities, linear, angular, feet, self.root_height(pose)
     )
 
-  def ramp_stance_cost(self, world, foot_rotations, target, foot_x, load, toe_contact):
+  def ramp_stance_cost(self, world, foot_rotations, target, foot_x, load, regions):
     sole = world + (foot_rotations @ self.sole_from_geom[..., None]).squeeze(-1)
     ground, face = self.terrain.ramp_surface(sole[..., :2])
     same_ramp = (face[:, ::2] >= 0) & (face[:, ::2] == face[:, 1::2])
     rise = ground[:, 1::2] - ground[:, ::2]
     gap = (sole[..., 2] - ground - 0.01).clamp_min(0) / 0.01
-    # A rolling toe mesh can touch on its edge while its sampled sole point is clear.
-    heel = (rise > 0.002) * gap[:, ::2]
-    toe = (rise < -0.002) * (1 - toe_contact.detach()) * gap[:, 1::2]
-    active = (target[:, None] > 0) & same_ramp
-    return (active * midstance_weight(foot_x, load) * (heel + toe)).sum(-1)
+    heel, forefoot, toe, inclined = regions.unbind(-1)
+    uphill = rise > 0.002
+    downhill = rise < -0.002
+    # On descent, allow heel strike but bring the front of the foot down under load.
+    heel_only = heel * (1 - forefoot) * (1 - toe)
+    clearance = uphill * gap[:, ::2] + downhill * heel_only * gap[:, 1::2]
+    midstance = same_ramp * midstance_weight(foot_x, load) * clearance
+    # A toe can carry the whole load before the heel reaches the ramp.
+    toe_only = toe * (1 - heel) * (1 - forefoot)
+    toe_cost = uphill * inclined.detach() * toe_only * (1 + load)
+    return (target > 0) * (midstance + toe_cost).sum(-1)
+
+  def landing_cost(self, regions, phase, air, target):
+    heel, forefoot, toe, slope = regions.unbind(-1)
+    supported = torch.maximum(torch.maximum(heel, forefoot), toe)
+    # Only a swing of at least 40 ms starts a new contact sequence.
+    phase = torch.where(air >= 0.04, 0.0, phase)
+    # On inclines, accept sole support without forcing a flat-ground roll.
+    phase = torch.where((slope > 0) & ((heel + forefoot) > 0), 3.0, phase)
+    early_forefoot = (phase == 0) * forefoot
+    wrong_toe = (phase < 2) * toe
+    # One control frame can establish only one new contact in the sequence.
+    strike = (phase == 0) * heel * (1 - forefoot) * (1 - toe)
+    roll = (phase == 1) * forefoot * (1 - toe)
+    finish = (phase == 2) * toe
+    phase = phase + strike + roll + finish
+    # Score omitted regions once at lift-off; short breaks in contact do not count.
+    lift = (supported == 0) & (air < 0.04) & (air + self.dt >= 0.04)
+    walking = target[:, None] > 0
+    cost = torch.maximum(early_forefoot, wrong_toe) + lift * (3 - phase)
+    return (walking * cost).sum(-1), torch.where(walking, phase, 3.0)
 
   def sim_inputs(self, env):
     d, origins = env.scene["robot"].data, env.scene.env_origins
@@ -373,14 +403,33 @@ class CommandReward:
     world = env.sim.data.geom_xpos[:, self.geoms] - origins[:, None]
     return pose, d.root_link_lin_vel_w, d.root_link_ang_vel_w, world, style
 
+  def standing_reward(self, pose, yaw, origin, world, linear, support):
+    # Use horizontal distances so different ground heights do not skew symmetry.
+    forward = torch.stack((yaw.cos(), yaw.sin()), -1)
+    lateral = torch.stack((-yaw.sin(), yaw.cos()), -1)
+    feet = world[:, ::2, :2] - pose[:, None, :2]
+    stagger = ((feet[:, 0] - feet[:, 1]) * forward).sum(-1)
+    offset = (feet * lateral[:, None]).sum(-1) - self.standing_y
+    symmetry = (stagger.square() + offset.square().sum(-1)) / 0.03**2
+    drift = (pose[:, :2] - origin).square().sum(-1) / 0.05**2
+    speed = linear[:, :2].norm(dim=-1)
+    return (
+      support.amin(-1)
+      - speed / self.cfg.reward.standing_velocity_tracking_sigma
+      - symmetry / (1 + symmetry)
+      - drift / (1 + drift)
+    )
+
   def reset(self, env, ids):
     if ids is None:
       ids = slice(None)
-    _, _, _, world, frame = self.sim_inputs(env)
+    pose, _, _, world, frame = self.sim_inputs(env)
     state = env.command_manager.get_term("motion").reward_state
     state[ids] = 0
     state[ids, :12] = world[ids].flatten(1)
-    state[ids, -2:] = 100
+    state[ids, -6:-4] = pose[ids, :2]
+    state[ids, -4:-2] = 100
+    state[ids, -2:] = 3  # The reset stance is already grounded.
     self.history[ids] = frame[ids, None]
 
   def score(
@@ -399,8 +448,12 @@ class CommandReward:
     valid,
   ):
     target, course, turn = targets
-    forces, contact, ratio = measure.split((14, 4, 2), -1)
-    old_world, old_action, air, lead, age = previous.split((12, 14, 2, 2, 2), -1)
+    forces, regions, ratio = measure.split((14, 8, 2), -1)
+    regions = regions.reshape(-1, 2, 4)  # heel, forefoot, toe, inclined support
+    contact = torch.stack((regions[..., :2].amax(-1), regions[..., 2]), -1).flatten(1)
+    old_world, old_action, air, lead, speed_history, origin, age, phase = previous.split(
+      (12, 14, 2, 2, 2, 2, 2, 2), -1
+    )
     upright = 1 - 2 * pose[:, 4:6].square().sum(-1)
     height = self.root_height(pose)
     fallen = (height < 0.45) | (height > 1.55) | (upright < 0.45)
@@ -415,10 +468,14 @@ class CommandReward:
       self.standing_knee,
       self.midstance_knee,
     )
+    landing, phase = self.landing_cost(regions, phase, air, target)
+    stance_cost = stance_cost + landing
     if self.terrain is not None:
       stance_cost = stance_cost + self.ramp_stance_cost(
-        world, foot_rotations, target, frame[:, FOOT_X_COLUMNS], load, contact[:, 1::2]
+        world, foot_rotations, target, frame[:, FOOT_X_COLUMNS], load, regions
       )
+    yaw = heading(pose[:, 3:7])
+    stride_scale = self.gait.stride_scale(target)
     val, state = task_reward(
       self.cfg.reward,
       torch,
@@ -430,7 +487,7 @@ class CommandReward:
       walking_min=self.cfg.walking_speed[0],
       stance_cost=stance_cost,
       max_yaw_rate=self.cfg.yaw_rate,
-      pelvis_yaw=heading(pose[:, 3:7]),
+      pelvis_yaw=yaw,
       upright=upright,
       velocity_xy=linear[:, :2],
       angular_z=angular[:, 2],
@@ -442,7 +499,7 @@ class CommandReward:
       stalled=stalled,
       fallen=fallen,
       valid=valid,
-      preferred=torch.full_like(target, self.preferred),
+      preferred=self.preferred * stride_scale,
       cycle_similarity=self.gait.similarity(
         pair,
         target,
@@ -450,21 +507,21 @@ class CommandReward:
         support,
         self.midstance_knee,
         self.cfg.walking_speed[0],
+        stride_scale,
       ),
       distal=self.distal,
-      previous=(old_world.reshape(-1, 4, 3), old_action, air, lead, age),
+      previous=(old_world.reshape(-1, 4, 3), old_action, air, lead, age, speed_history),
     )
-    style = self.prior(pair)
-    if self.terrain is not None:
-      # At zero command, reward stationary double support instead of plausible walking.
-      ground_speed = linear[:, :2].norm(dim=-1)
-      stand = (
-        support.amin(-1)
-        - ground_speed / self.cfg.reward.standing_velocity_tracking_sigma
-      )
-      style = torch.where(target == 0, stand, style)
+    # The last moving frame fixes the origin for the entire stationary hold.
+    origin = torch.where(target[:, None] > 0, pose[:, :2], origin)
+    stand = self.standing_reward(pose, yaw, origin, world, linear, support)
+    style = torch.where(target == 0, stand, self.prior(pair))
     task, style = reward_components(val, style, TASK_SCALE, STYLE_WEIGHT)
-    return task, style, torch.cat((state[0].flatten(1), *state[1:]), -1)
+    world, action, air, lead, age, speed_history = state
+    next_state = torch.cat(
+      (world.flatten(1), action, air, lead, speed_history, origin, age, phase), -1
+    )
+    return task, style, next_state
 
   def sim_score(self, env, motion):
     pose, linear, angular, world, frame = self.sim_inputs(env)

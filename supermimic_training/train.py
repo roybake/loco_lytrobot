@@ -1,8 +1,8 @@
 import argparse
 import math
 import os
-import shutil
-from dataclasses import replace
+import tomllib
+from dataclasses import asdict, replace
 from pathlib import Path
 
 os.environ.setdefault("MJLAB_WARP_QUIET", "1")
@@ -23,9 +23,12 @@ def main(*, terrain=False):
   parser = argparse.ArgumentParser(
     description="Train official SuperMimic on the LYT tendon robot."
   )
-  source = parser.add_mutually_exclusive_group()
-  source.add_argument("--config", type=Path)
-  source.add_argument("--resume", type=Path)
+  parser.add_argument(
+    "--config",
+    type=Path,
+    help="With --resume, override only randomization.start_steps and ramp_steps.",
+  )
+  parser.add_argument("--resume", type=Path)
   parser.add_argument("--total-steps", type=int)
   if terrain:
     parser.add_argument(
@@ -46,14 +49,20 @@ def main(*, terrain=False):
     parser.error(
       "This checkpoint predates the aligned training recipe; start a new run."
     )
-  robot, training = (
-    (
-      RobotConfig.from_saved(checkpoint["robot"]),
-      TrainingConfig(**checkpoint["training"]),
-    )
-    if checkpoint
-    else load_config(args.config or ROOT / "config.toml", terrain=terrain)
-  )
+  if checkpoint:
+    robot = RobotConfig.from_saved(checkpoint["robot"])
+    training = TrainingConfig(**checkpoint["training"])
+    if args.config:
+      with args.config.open("rb") as stream:
+        schedule = tomllib.load(stream)["randomization"]
+      randomization = replace(
+        robot.randomization,
+        start_steps=schedule["start_steps"],
+        ramp_steps=schedule["ramp_steps"],
+      )
+      robot = replace(robot, randomization=randomization)
+  else:
+    robot, training = load_config(args.config or ROOT / "config.toml", terrain=terrain)
   if checkpoint and (robot.terrain is not None) != terrain:
     parser.error(
       "Resume terrain runs with train_terrain.py and flat runs with train.py"
@@ -80,23 +89,21 @@ def main(*, terrain=False):
     runner.restore(checkpoint)
     source = args.resume / "latest.pt" if args.resume.is_dir() else args.resume
     previous_best = source.parent / "best.pt"
-    score_key = "gait_score" if runner.style else "episode_return_smoothed"
-    best_score = checkpoint.get(score_key)
+    settings = asdict(robot)
+    best = checkpoint if checkpoint["robot"] == settings else {}
     if previous_best.is_file() and previous_best != source:
-      best = read_checkpoint(previous_best, for_resume=True)
-      score = best.get(score_key)
+      previous = read_checkpoint(previous_best, for_resume=True)
+      score = previous.get("full_domain_score", -math.inf)
       if (
-        score is not None
-        and best["iteration"] <= runner.iteration
-        and (best_score is None or score >= best_score)
+        previous["iteration"] <= runner.iteration
+        and previous["robot"] == settings
+        and score > best.get("full_domain_score", -math.inf)
       ):
-        source, best_score = previous_best, score
-      del best
-    if best_score is not None:
-      shutil.copy2(source, output / "best.pt")
-      runner.best_score = best_score
-      runner.gait_qualified = runner.style is not None
-    del checkpoint
+        best = previous
+      del previous
+    if "full_domain_score" in best:
+      runner.save_best(best)
+    del best, checkpoint
   runner.run()
 
 

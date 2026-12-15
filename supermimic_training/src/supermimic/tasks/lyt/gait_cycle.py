@@ -4,6 +4,8 @@ import numpy as np
 import torch
 from torch.nn.functional import smooth_l1_loss
 
+from .config import step_length
+
 # Both training and playback use twelve leg joint angles, velocities, then
 # the two foot positions in the pelvis frame (radians, rad/s, metres).
 JOINTS = slice(0, 12)
@@ -69,12 +71,17 @@ class StraightGait:
     self.keys = keys.T.contiguous()
     self.key_norm = keys.square().sum(-1)
 
-  def similarity(self, pair, speed, interval, support, knee_target, walking_min):
+  def stride_scale(self, speed):
+    # Preserve the measured B3 stride at its recorded speed.
+    return step_length(speed) / step_length(self.speed)
+
+  def similarity(
+    self, pair, speed, interval, support, knee_target, walking_min, stride_scale
+  ):
     past, present = (gait_features(frame) for frame in pair.chunk(2, dim=-1))
-    # Below cruise speed shorten the stride about the recorded standing pose.
-    # At cruise keep the full stride and vary cadence as in B3.
-    amplitude = (speed / walking_min).clamp(0, 1)[:, None]
-    rate = speed.clamp_min(walking_min) / self.speed
+    fraction = (speed / walking_min).clamp(0, 1)[:, None]
+    amplitude = fraction * stride_scale[:, None]
+    rate = speed.clamp_min(walking_min) / (self.speed * stride_scale)
     # Phase comes only from the earlier physical pose. The policy must produce
     # its successor after the elapsed 100 ms, including the correct swing leg.
     with torch.no_grad():
@@ -103,7 +110,7 @@ class StraightGait:
     # Use contact and the measured foot position, so a swing knee stays free.
     foot_x = present[:, 24:30:3]
     midstance = midstance_weight(foot_x, support)
-    knee_target = torch.lerp(self.standing[3:12:6], knee_target, amplitude)
+    knee_target = torch.lerp(self.standing[3:12:6], knee_target, fraction)
     knee_error = (present[:, 3:12:6] - knee_target) / np.deg2rad(MIDSTANCE_KNEE_TOL_DEG)
     knee_cost = (
       midstance

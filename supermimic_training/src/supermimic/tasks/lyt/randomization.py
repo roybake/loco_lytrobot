@@ -5,6 +5,7 @@ import warp as wp
 from mjlab.managers.event_manager import requires_model_fields
 
 from supermimic.sim_context import SimContextSpec
+from supermimic.tasks.lyt.robot import TERRAIN_PREFIX
 from supermimic.tasks.lyt.sheath import SheathFriction
 
 MODEL_FIELDS = (
@@ -29,9 +30,11 @@ class LytRandomization:
     model = env.sim.mj_model
     self.baseline = {name: env.sim.get_default_field(name) for name in MODEL_FIELDS}
     self.root = model.body("robot/pelvis").id
-    self.floor = model.geom("robot/floor").id
+    terrain = env.cfg.commands["motion"].robot.terrain
+    prefix = TERRAIN_PREFIX if terrain is not None else ""
+    self.floor = model.geom(f"robot/{prefix}floor").id
     self.ground = None
-    if env.cfg.commands["motion"].robot.terrain is not None:
+    if terrain is not None:
       self.ground = torch.tensor(
         [
           i
@@ -64,6 +67,8 @@ class LytRandomization:
     )
     self.gravity = torch.full_like(self.friction, -model.opt.gravity[2])
     self.delay_ms = torch.zeros_like(self.friction)
+    self.delay_range = cfg.action_delay_ticks(env.physics_dt)
+    self.delay_ticks = torch.zeros_like(self.env_ids)
     self.episode_intensity = torch.zeros_like(self.friction)
     self.push_wait = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
     self.push_remaining = torch.zeros_like(self.push_wait)
@@ -74,8 +79,10 @@ class LytRandomization:
       [tuple(model.opt.gravity)] * env.num_envs, dtype=wp.vec3, device=env.device
     )
     self.gravity_vector = wp.to_torch(env.sim.wp_model.opt.gravity)
-    self.history_size = (
-      math.ceil(cfg.action_delay_ms_range[1] / 1000 / env.physics_dt) + 1
+    self.history_size = self.delay_range[1] + 1
+    self.history_offsets = (
+      torch.arange(1, self.control_history_steps + 1, device=env.device)
+      * env.cfg.decimation
     )
     self.control_history = torch.zeros(
       (self.history_size, env.num_envs, model.nu), device=env.device
@@ -124,9 +131,9 @@ class LytRandomization:
       values[env_ids] = nominal + intensity * (
         self.uniform(bounds, (n, values.shape[1])) - nominal
       )
-    self.delay_ms[env_ids, 0] = (
-      self.integer(self.cfg.action_delay_ms_range, n) * intensity
-    ).round()
+    ticks = (self.integer(self.delay_range, n) * intensity).round().long()
+    self.delay_ticks[env_ids] = ticks
+    self.delay_ms[env_ids, 0] = ticks * (1000 * self.env.physics_dt)
     model = self.env.sim.model
     # A positive limit allocates the solver rows. The callback tightens each row
     # to its current path- and load-dependent bound before the solve.
@@ -164,8 +171,7 @@ class LytRandomization:
 
   def delayed(self, controls):
     self.control_history[self.history_index] = controls
-    ticks = (self.delay_ms[:, 0] / (1000 * self.env.physics_dt)).round().long()
-    indices = (self.history_index - ticks) % self.history_size
+    indices = (self.history_index - self.delay_ticks) % self.history_size
     delayed = self.control_history[indices, self.env_ids]
     self.history_index = (self.history_index + 1) % self.history_size
     return delayed
@@ -178,11 +184,7 @@ class LytRandomization:
     )
 
   def previous_controls(self):
-    offsets = (
-      torch.arange(1, self.control_history_steps + 1, device=self.env.device)
-      * self.env.cfg.decimation
-    )
-    indices = (self.history_index - 1 - offsets) % self.history_size
+    indices = (self.history_index - 1 - self.history_offsets) % self.history_size
     return self.control_history[indices].transpose(0, 1).flatten(1)
 
   def push(self):

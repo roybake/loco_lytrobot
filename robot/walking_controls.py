@@ -1,193 +1,206 @@
-import math
-
-import mujoco
+import glfw
 import numpy as np
 
 
 class VelocityPanel:
-    """Mouse controls in window coordinates; drawing uses framebuffer coordinates."""
+    def __init__(self, drive, speed_range, angle_range=None):
+        import tkinter as tk
 
-    def __init__(self, drive, speed_range, angle_range=(-90.0, 90.0)):
         self.drive = drive
         self.speed_range = speed_range
         self.angle_range = angle_range
-        self.angle = 0
+        self.angle = 0.0
         self.running = False
-        self.active = None
-        self.captured = False
+        self.closed = False
+        self.window = None
+        self.keys = {}
+        self.root = tk.Tk()
+        self.root.title("Walking controls")
+        self.root.protocol("WM_DELETE_WINDOW", self.stop)
+        self.root.bind("<KeyPress>", self.press)
+        self.root.bind("<KeyRelease>", lambda event: self.keys.pop(event.keycode, None))
+        self.root.bind("<FocusOut>", lambda event: self.keys.clear())
+        self.root.configure(bg="#14191f")
+        self.root.resizable(False, False)
+        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
+        if angle_range is not None:
+            from subprocess import check_output
+            from PIL import ImageFont
 
-    def resize(self, width, height):
-        self.width, self.height = width, height
-        self.left = max(24, (width - 1040) / 2)
-        self.bottom = 24
-        self.panel_width = width - 2 * self.left
-        self.card_width = (self.panel_width - 52) / 2
+            font_path = check_output(["fc-match", "-f", "%{file}", "sans-serif"], text=True)
+            self.font = ImageFont.truetype(font_path, 12 * 4)
+            self.speed = tk.DoubleVar(self.root, drive.walk_speed)
+            self.turn = tk.DoubleVar(self.root, 0.0)
+            self.add_slider("Walking speed", self.speed, *speed_range, 2, "#62e3c0")
+            tk.Frame(self.root, bg="#2b333d", height=1).pack(fill="x", padx=round(20 * self.scale))
+            self.add_slider("Turn angle", self.turn, *reversed(angle_range), 0, "#ffbc70")
 
-    def contains(self, x, y):
-        y = self.height - y
-        return (
-            self.left <= x <= self.left + self.panel_width
-            and self.bottom <= y <= self.bottom + 206
-        )
+        self.status = tk.Label(self.root, bg="#0e1217", fg="#b4c0ce",
+                               font=("sans-serif", -round(12 * self.scale)),
+                               wraplength=round(348 * self.scale),
+                               padx=round(16 * self.scale), pady=round(12 * self.scale))
+        self.status.pack(fill="x")
 
-    def track(self, index):
-        x = self.left + 36 + index * (self.card_width + 12)
-        return x, self.bottom + 83, self.card_width - 32
+    def add_slider(self, title, variable, start, end, decimals, accent):
+        import tkinter as tk
+        from PIL import Image, ImageDraw, ImageTk
 
-    def cancel(self):
-        self.active = None
-        self.captured = False
+        # Draw in logical pixels at 4x, then sample at the display's pixel density.
+        def point(x, y):
+            return round(4 * x), round(4 * y)
 
-    def mouse_button(self, x, y, pressed):
-        if not pressed:
-            self.cancel()
-            return
-        self.captured = self.contains(x, y)
-        if not self.captured:
-            return
-        for index in range(2):
-            left, bottom, width = self.track(index)
-            if (
-                left - 12 <= x <= left + width + 12
-                and abs(self.height - y - bottom) <= 18
-            ):
-                self.active = index
-                self.move(x, y)
-                break
+        turning = variable is self.turn
+        bg = self.root["bg"]
+        base = Image.new("RGB", point(380, 112), bg)
+        pen = ImageDraw.Draw(base)
+        if turning:
+            pen.arc([point(21, 19), point(39, 37)], 60, 330, accent, width=8)
+            pen.polygon([point(33, 24), point(41, 27), point(39, 19)], accent)
+        else:
+            for x in (22, 30):
+                pen.line([point(x, 22), point(x + 6, 28), point(x, 34)],
+                         accent, width=9, joint="curve")
+            pen.text(point(360, 35), "m/s", "#b4c0ce", self.font, anchor="rs")
+        pen.text(point(50, 28), title, "#edf2f7", self.font.font_variant(size=16 * 4),
+                 anchor="lm")
+        value_font = self.font.font_variant(size=23 * 4)
 
-    def move(self, x, y):
-        if self.active is not None:
-            left, _, width = self.track(self.active)
-            fraction = float(np.clip((x - left) / width, 0, 1))
-            if self.active == 0:
-                low, high = self.speed_range
-                self.drive.walk_speed = low + fraction * (high - low)
+        stop_x, right = 24, 356
+        left = 24 if turning else 88
+        divider = (stop_x + left) / 2
+
+        def position(number):
+            return left + (right - left) * (number - start) / (end - start)
+
+        origin = position(0) if turning else left
+        pen.rounded_rectangle([point(left - 3, 59), point(right + 3, 65)], 12, "#36414e")
+        divisions = 12 if turning else 20
+        for i in range(divisions + 1):
+            x = left + (right - left) * i / divisions
+            major = i % (divisions // 4) == 0
+            pen.line([point(x, 76), point(x, 83 if major else 79)],
+                     "#8493a5" if major else "#485463", width=4)
+
+        def label(x, text, anchor="mm", color="#afbdcd"):
+            pen.text(point(x, 93), text, color, self.font, anchor=anchor)
+
+        if turning:
+            pen.line([point(origin, 75), point(origin, 83)], accent, width=6)
+            label(left, f"L  {start:g}°", "lm")
+            label(origin, "0°")
+            label(right, f"{end:g}°  R", "rm")
+        else:
+            pen.circle(point(stop_x, 62), 24, outline="#8493a5", width=7)
+            label(stop_x, "0")
+            pen.line([point(divider, 54), point(divider, 100)], "#36414e", width=4)
+            pen.circle(point(left, 62), 20, accent)
+            pen.rounded_rectangle([point(left - 21, 84), point(left + 21, 103)], 38, "#20453f")
+            label(left, f"{start:.2f}", color=accent)
+            label((left + right) / 2, f"{(start + end) / 2:.2f}")
+            label(right, f"{end:.2f}", "rm")
+
+        width = round(380 * self.scale)
+        split = round(46 * self.scale)
+        height = round(112 * self.scale)
+        header_image = ImageTk.PhotoImage("RGB", (width, split), master=self.root)
+        bar_image = ImageTk.PhotoImage("RGB", (width, height - split), master=self.root)
+        tk.Label(self.root, image=header_image, bd=0, highlightthickness=0).pack()
+        bar = tk.Label(self.root, image=bar_image, bd=0, highlightthickness=0, cursor="hand2")
+        bar.pack()
+        hovered = False
+
+        def draw(*_):
+            number = variable.get()
+            stopped = not turning and number == 0
+            x = stop_x if stopped else position(number)
+            frame = base.copy()
+            ink = ImageDraw.Draw(frame)
+            text = f"{number:.{decimals}f}" + ("°" if turning else "")
+            ink.text(point(360 if turning else 332, 35), text, accent, value_font, anchor="rs")
+            if not stopped:
+                ink.line([point(origin, 62), point(x, 62)], accent, width=24)
+                ink.circle(point(origin, 62), 12, accent)
+            if hovered:
+                ink.circle(point(x, 62), 56, "#48382b" if turning else "#20453f")
+            ink.circle(point(x, 62), 40, accent, outline=bg, width=7)
+            ink.circle(point(x, 62), 15, bg)
+            frame = frame.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=2)
+            header_image.paste(frame.crop((0, 0, width, split)))
+            bar_image.paste(frame.crop((0, split, width, height)))
+
+        def select(event):
+            x, y = event.x / self.scale, event.y / self.scale
+            if not turning and x < divider:
+                number = 0.0
+            elif not turning and y >= 38 and x <= left + 21:
+                number = start
             else:
-                low, high = self.angle_range
-                self.angle = high - (high - low) * fraction
-            self.running = True
-        return self.captured
+                fraction = min(1, max(0, (x - left) / (right - left)))
+                number = round(start + fraction * (end - start), decimals)
+            if number != variable.get():
+                variable.set(number)
+            self.drive.walk_speed = self.speed.get()
+            self.angle = self.turn.get()
+            self.running = self.drive.walk_speed > 0
 
-    def draw(self, viewport, context, command_speed, ground_speed):
-        sx, sy = viewport.width / self.width, viewport.height / self.height
-        ink = (0.89, 0.93, 0.98)
-        muted = (0.53, 0.61, 0.72)
-        background = (0.035, 0.051, 0.078)
-        card = (0.065, 0.086, 0.12)
-        track_color = (0.15, 0.19, 0.25)
+        def hover(active):
+            nonlocal hovered
+            hovered = active
+            draw()
 
-        def rect(x, y, width, height, color):
-            area = mujoco.MjrRect(
-                round(x * sx),
-                round(y * sy),
-                max(1, round(width * sx)),
-                max(1, round(height * sy)),
-            )
-            mujoco.mjr_rectangle(area, *color, 1)
+        variable.trace_add("write", draw)
+        bar.bind("<Enter>", lambda _: hover(True))
+        bar.bind("<Leave>", lambda _: hover(False))
+        bar.bind("<Button-1>", select)
+        bar.bind("<B1-Motion>", select)
+        draw()
 
-        def rounded(x, y, width, height, radius, color):
-            rect(x + radius, y, width - 2 * radius, height, color)
-            rect(x, y + radius, width, height - 2 * radius, color)
-            for step in range(radius):
-                inset = radius - math.sqrt(radius**2 - (radius - step - 0.5) ** 2)
-                rect(x + inset, y + step, width - 2 * inset, 1, color)
-                rect(x + inset, y + height - step - 1, width - 2 * inset, 1, color)
+    def stop(self):
+        self.closed = True
 
-        def text(x, y, value, color=ink, fill=background, align="left"):
-            # Explicit text rectangles also restore the viewport after shape drawing.
-            width = sum(context.charWidth[ord(char)] for char in value)
-            if align == "right":
-                x -= (width + 2) / sx
-            area = mujoco.MjrRect(
-                round(x * sx), round(y * sy), int(width) + 2, context.charHeight + 2
-            )
-            mujoco.mjr_label(
-                area, mujoco.mjtFont.mjFONT_NORMAL, value, *fill, 1, *color, context
-            )
+    def press(self, event):
+        if event.keysym == "Escape":
+            self.stop()
+        self.keys[event.keycode] = event.keysym
 
-        x, y = self.left, self.bottom
-        rounded(x, y - 3, self.panel_width, 206, 14, (0.015, 0.023, 0.039))
-        rounded(x, y, self.panel_width, 206, 14, background)
-        rect(x + 22, y + 174, 4, 13, (0.22, 0.83, 0.70))
-        text(x + 36, y + 174, "MOTION CONTROL")
-        text(
-            x + self.panel_width - 20,
-            y + 174,
-            "Drag to drive   /   SPACE to stop",
-            muted,
-            align="right",
-        )
+    def viewer_key(self, key):
+        # MuJoCo calls this on the rendering thread with its GLFW context current.
+        self.window = glfw.get_current_context()
+        if key == glfw.KEY_ESCAPE:
+            self.stop()
 
-        for index, (title, unit, color) in enumerate(
-            (
-                ("FORWARD SPEED", "m/s", (0.22, 0.83, 0.70)),
-                ("TURN ANGLE", "deg", (0.98, 0.72, 0.34)),
-            )
-        ):
-            left = x + 20 + index * (self.card_width + 12)
-            rounded(left, y + 20, self.card_width, 138, 10, card)
-            text(left + 16, y + 130, title, muted, card)
-            low, high = self.speed_range
-            value_text = (
-                f"{self.drive.walk_speed:.2f}" if index == 0 else f"{self.angle:+.1f}"
-            )
-            text(
-                left + self.card_width - 16,
-                y + 130,
-                f"{value_text} {unit}",
-                color,
-                card,
-                align="right",
-            )
+    def held(self, name):
+        if name in self.keys.values():
+            return True
+        key = getattr(glfw, "KEY_" + name.upper())
+        return bool(self.window) and glfw.get_key(self.window, key) == glfw.PRESS
 
-            track_x, track_y, width = self.track(index)
-            if index == 0:
-                fraction = (
-                    (self.drive.walk_speed - low) / (high - low) if high > low else 0
-                )
-            else:
-                low, high = self.angle_range
-                fraction = (high - self.angle) / (high - low)
-            knob = track_x + fraction * width
-            rect(track_x, track_y - 3, width, 6, track_color)
-            origin = track_x if index == 0 else track_x + high / (high - low) * width
-            if knob != origin:
-                rect(min(origin, knob), track_y - 3, abs(knob - origin), 6, color)
-            if index == 1:
-                rect(origin - 1, track_y - 9, 2, 18, muted)
-            radius = 10 if self.active == index else 8
-            rounded(
-                knob - radius, track_y - radius, 2 * radius, 2 * radius, radius, color
-            )
-            rounded(knob - 3, track_y - 3, 6, 6, 3, background)
+    def update(self, acceleration, dt):
+        held = self.held
+        turn = held("Left") - held("Right")
+        up, down = held("Up"), held("Down")
+        if self.angle_range is None:
+            return up, down, turn
+        stop = down or held("space")
+        if up or turn or stop:
+            self.running = False
+        if not self.running:
+            large = ("Shift_L" in self.keys.values() or "Shift_R" in self.keys.values()
+                     or self.held("left_shift") or self.held("right_shift"))
+            self.angle = float(np.clip(turn * (90 if large else 45), *self.angle_range))
+            if self.turn.get() != self.angle:
+                self.turn.set(self.angle)
+        change = (held("equal") or "plus" in self.keys.values()) - held("minus")
+        if self.drive.walk_speed == 0:
+            if change > 0 or ((up or turn) and not stop):
+                self.drive.walk_speed = self.speed_range[0]
+        else:
+            self.drive.walk_speed = float(np.clip(
+                self.drive.walk_speed + change * acceleration * dt, *self.speed_range))
+        if self.speed.get() != self.drive.walk_speed:
+            self.speed.set(self.drive.walk_speed)
+        moving = (self.running or up or bool(turn)) and not stop
+        return (self.drive.walk_speed, self.angle) if moving else (0.0, 0.0)
 
-            if index == 0:
-                text(track_x, y + 102, f"{low:.2f}", muted, card)
-                text(
-                    track_x + width,
-                    y + 102,
-                    f"{high:.2f} m/s",
-                    muted,
-                    card,
-                    align="right",
-                )
-            else:
-                low, high = self.angle_range
-                text(track_x, y + 102, f"LEFT {high:g}", muted, card)
-                text(
-                    track_x + width,
-                    y + 102,
-                    f"RIGHT {abs(low):g}",
-                    muted,
-                    card,
-                    align="right",
-                )
-            text(
-                left + 16,
-                y + 39,
-                f"Target {command_speed:.2f}   /   Ground {ground_speed:.2f} m/s"
-                if index == 0
-                else "Drag to select any turn angle",
-                muted,
-                card,
-            )
+    def close(self):
+        self.root.destroy()

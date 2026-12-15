@@ -1813,6 +1813,7 @@ source = { editable = "." }
 dependencies = [
     { name = "mjlab" },
     { name = "onnxruntime" },
+    { name = "pillow" },
     { name = "ruff" },
     { name = "viser" },
 ]
@@ -1829,6 +1830,7 @@ dev = [
 requires-dist = [
     { name = "mjlab", git = "https://github.com/HybridRobotics/mjlab_research.git?rev=379c55e88b1dec73f93943e524a879b2ebbf45c5" },
     { name = "onnxruntime", specifier = ">=1.20" },
+    { name = "pillow", specifier = ">=10.4" },
     { name = "ruff", specifier = ">=0.14.10" },
     { name = "viser", specifier = ">=1.0.24" },
 ]

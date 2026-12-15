@@ -94,6 +94,7 @@ def _set_solver_limits(
 
 class SheathFriction:
   def __init__(self, model, data, coefficients, cap):
+    wp.init()
     n = coefficients.shape[0]
     device = str(coefficients.device)
     self.mu = wp.from_torch(coefficients)
