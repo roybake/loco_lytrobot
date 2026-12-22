@@ -19,10 +19,11 @@ config = OmegaConf.create(json.loads(metadata["config"]))
 
 print("=== Configuration ===")
 print(f"Task: {config.environment.task}")
-print(f"Collision: {config.environment.get('collision', 'box')}")
+print(f"Collision: {config.environment.collision}")
 print(f"Control smoothing: {config.environment.control.get('smoothing', 0.5)}")
 
 # Create an actual environment
+from loco_mujoco.lytrobot.components import standing_tendon_lengths
 from loco_mujoco.lytrobot.env import LYTRobot
 env_config = OmegaConf.to_container(config.environment, resolve=True)
 env_config["fixed_start"] = True
@@ -65,7 +66,7 @@ print(f"Normalized actions (from ONNX): {normalized_actions}")
 print(f"Min: {normalized_actions.min():.4f}, Max: {normalized_actions.max():.4f}")
 
 # Denormalize using control function's parameters
-denormalized = ctrl.norm_act_mean + np.clip(normalized_actions, -1, 1) * ctrl.norm_act_delta
+denormalized = standing_tendon_lengths(np.clip(normalized_actions, -1, 1), ctrl.action_offset, ctrl.action_scale)
 print(f"\n=== Denormalized Actions ===")
 print(f"Actions: {denormalized}")
 print(f"Min: {denormalized.min():.4f}, Max: {denormalized.max():.4f}")

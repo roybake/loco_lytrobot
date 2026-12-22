@@ -10,6 +10,8 @@ from scipy.spatial.transform import Rotation, Slerp
 import jax.numpy as jnp
 
 from loco_mujoco.trajectory import Trajectory, TrajectoryData, TrajectoryInfo, TrajectoryModel
+from .contacts import FOOT_GEOM_NAMES
+from .footsteps import mesh_vertices, stair_surfaces
 from .model import ROBOT_ROOT
 
 
@@ -78,6 +80,28 @@ def couple_reference_joints(model, poses):
                 poses[..., model.jnt_qposadr[parent]], coefficients[:5])
 
 
+def align_reference_height(model, poses):
+    """Place the lowest supporting foot or toe on the recorded floor or stair tread."""
+    data = mujoco.MjData(model)
+    feet = [model.geom(name).id for name in FOOT_GEOM_NAMES]
+    vertices = {foot: mesh_vertices(model, foot) for foot in feet}
+    steps = stair_surfaces(model)
+    if steps:
+        # Adjacent treads span the entire width of the fixed route.
+        edges = np.array([start for start, _, _ in steps] + [steps[-1][1]])
+        heights = np.array([0.0] + [top for _, _, top in steps] + [0.0])
+    for pose in poses:
+        data.qpos[:] = pose
+        mujoco.mj_kinematics(model, data)
+        clearance = np.inf
+        for foot, points in vertices.items():
+            world = points @ data.geom_xmat[foot].reshape(3, 3).T + data.geom_xpos[foot]
+            surface = heights[np.searchsorted(edges, world[:, 0], side="right")] if steps else 0.0
+            clearance = min(clearance, np.min(world[:, 2] - surface))
+        # Stair labels require actual contact at zero margin. Walking uses signed distances.
+        pose[2] -= clearance + (0.0005 if steps else 0.0)
+
+
 def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
               preserve_root_xy_velocity=False, knee_flexion_slowdown=None, loop=False,
               clip_index=0):
@@ -111,6 +135,10 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
     unsupported_missing = [name for name in missing if not name.startswith("mtp_angle_")]
     if unsupported_missing:
         raise ValueError(f"{path}: missing required joints {unsupported_missing}")
+    # The recordings stand at hip=-0.08 and ankle=0.028. Plan1_Hip55 stands at zero.
+    for side in ("r", "l"):
+        q[:, model.joint(f"hip_flexion_{side}").qposadr[0]] += 0.08
+        q[:, model.joint(f"ankle_angle_{side}").qposadr[0]] -= 0.028
     translation = np.zeros(3)
     if loop:
         translation[:2] = q[-1, :2]-q[0, :2]
@@ -153,6 +181,7 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
     rotations = Rotation.from_quat((quaternion / norm)[:, [1, 2, 3, 0]])
     resampled[:, 3:7] = Slerp(times, rotations)(target).as_quat()[:, [3, 0, 1, 2]]
     q = resampled
+    couple_reference_joints(model, q)
     violations = {}
     for jid in range(1, model.njnt):
         if not model.jnt_limited[jid]:
@@ -171,10 +200,11 @@ def load_clip(path, model, dt, clip_to_joint_limits=False, offset=(0, 0, 0),
         raise ValueError(f"{path}: motion exceeds physical joint limits: {list(violations)}. "
                          "Use reference.clip_to_joint_limits=true to explicitly project the reference; "
                          "review the audit before long training.")
-    couple_reference_joints(model, q)
-    # Servo ctrlrange bounds target lengths, not reference poses. Keep the
-    # gait geometry intact; the controller clips and rate-limits commands.
-    q[:, :3] += np.asarray(offset)
+    if clip_to_joint_limits:
+        couple_reference_joints(model, q)
+    q[:, :2] += offset[:2]
+    align_reference_height(model, q)
+    q[:, 2] += offset[2]
     # Recompute tangent velocities after interpolation/projection; copying the
     # source velocities would disagree with the resampled reference.
     source_velocity = interp1d(times, v, axis=0)(target)
@@ -216,15 +246,12 @@ def make_trajectory(model, task, dt, reference=None):
         raise ValueError("Global reference.time_scale was replaced by reference.knee_flexion_slowdown")
     root = Path(reference.get("directory", ROBOT_ROOT / "reference_data" / "multimotion"))
     kinds = ["flat"] if task == "amp" else ["stairs"]
-    # The stair clip was solved for a staircase 0.39 m further along x than the
-    # raw qpos origin; the authoring project applies that shift when loading.
-    # Without it the stance foot lands inside the step blocks (up to 131 mm).
     root_x_offset = float(reference.get("root_x_offset", 0.0))
     qs, vs, split, reports = [], [], [0], []
     for kind in kinds:
         default_path = ROBOT_ROOT / "reference_data" / "prepared" / "walking_cycle.npz" if task == "amp" else root / "stairs_supported.npz"
         path = Path(reference.get("path", default_path))
-        q, v, report = load_clip(path, model, dt, reference.get("clip_to_joint_limits", False),
+        q, v, report = load_clip(path, model, dt, reference.get("clip_to_joint_limits", task == "deepmimic"),
                                   offset=(root_x_offset, 0.0, 0.0),
                                   preserve_root_xy_velocity=(task == "amp"),
                                   knee_flexion_slowdown=reference.get("knee_flexion_slowdown"),

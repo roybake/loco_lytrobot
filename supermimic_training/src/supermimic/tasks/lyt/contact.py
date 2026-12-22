@@ -17,13 +17,13 @@ def material_velocity(spatial, offset):
 @wp.kernel
 def _sole_contacts(
   count: wp.array[int], worlds: wp.array[int], pairs: wp.array[wp.vec2i],
-  dist: wp.array[float], dim: wp.array[int], point: wp.array[wp.vec3],
+  dist: wp.array[float], margin: wp.array[float], dim: wp.array[int], point: wp.array[wp.vec3],
   frame: wp.array[wp.mat33], body_id: wp.array[int], region_id: wp.array[int],
   xpos: wp.array2d[wp.vec3], xmat: wp.array2d[wp.mat33],
   flat_normal_z: float, result: wp.array2d[float],
 ):
   i = wp.tid()
-  if i >= count[0] or dist[i] > 0.0 or dim[i] <= 0:
+  if i >= count[0] or dist[i] >= margin[i] or dim[i] <= 0:
     return
   world = worlds[i]
   a, b = pairs[i][0], pairs[i][1]
@@ -64,7 +64,7 @@ class SoleContacts:
     result = torch.zeros((self.num_envs, 8), device=self.device)
     wp.launch(
       _sole_contacts, dim=c.worldid.shape[0],
-      inputs=[d.nacon, c.worldid, c.geom, c.dist, c.dim, c.pos, c.frame,
+      inputs=[d.nacon, c.worldid, c.geom, c.dist, c.includemargin, c.dim, c.pos, c.frame,
               self.body, self.region, d.xpos, d.xmat, math.cos(math.radians(1))],
       outputs=[wp.from_torch(result)], device=self.region.device,
       stream=(wp.stream_from_torch(torch.cuda.current_stream(self.device))
@@ -92,6 +92,7 @@ class ContactSlip:
     self.world = wp.to_torch(data.contact.worldid)
     self.dimension = wp.to_torch(data.contact.dim)
     self.distance = wp.to_torch(data.contact.dist)
+    self.margin = wp.to_torch(data.contact.includemargin)
     self.count = wp.to_torch(data.nacon)
     self.spatial = wp.to_torch(data.cvel)
     self.subtree_com = wp.to_torch(data.subtree_com)
@@ -102,7 +103,7 @@ class ContactSlip:
     valid = (
       (self.slots < self.count[0])
       & (self.dimension > 0)
-      & (self.distance <= 0)
+      & (self.distance < self.margin)
       & (self.world >= 0)
       & (self.world < self.num_envs)
     )

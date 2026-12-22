@@ -2,7 +2,10 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from math import gcd
 
+import mujoco
+import mujoco_warp as mjwarp
 import torch
+import warp as wp
 from mjlab.actuator import XmlActuatorCfg
 from mjlab.actuator.actuator import TransmissionType
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
@@ -16,6 +19,7 @@ from mjlab.managers import (
   TerminationTermCfg,
 )
 from mjlab.managers.termination_manager import TerminationManager
+from mjlab.sim.sim import _suspend_gc
 from mjlab.tasks.tracking.mdp.commands import MotionCommand, MotionCommandCfg
 
 from supermimic.tasks.env_cfgs import gencoord_env_cfg
@@ -45,6 +49,7 @@ def standing_pose(cfg):
 
 @dataclass(kw_only=True)
 class TendonActionCfg(TendonLengthActionCfg):
+  standing_ctrl: tuple[float, ...]
   robot: RobotConfig = field(default_factory=RobotConfig)
   randomization_enabled: bool = True
   external_control: bool = False
@@ -56,25 +61,9 @@ class TendonActionCfg(TendonLengthActionCfg):
 class TendonAction(TendonLengthAction):
   def __init__(self, cfg, env):
     super().__init__(cfg, env)
-    model = build_model(cfg.robot)
-    self.io = TendonSensors(model, cfg.robot).to(env.device)
-    # Scene sensor addresses include the entity prefix; actuator/tendon order
-    # stays in the XML's 14-channel order.
-    addresses = []
-    for body in (
-      "root",
-      "femur_r",
-      "tibia_r",
-      "foot_r",
-      "femur_l",
-      "tibia_l",
-      "foot_l",
-    ):
-      for kind in ("acc", "gyro"):
-        sensor = env.sim.mj_model.sensor(f"robot/{body}{kind}")
-        addresses.extend(range(int(sensor.adr[0]), int(sensor.adr[0] + sensor.dim[0])))
-    self.io.imu.copy_(torch.tensor(addresses, device=env.device))
-    self.global_tendons = self._entity.indexing.tendon_ids[self.target_ids]
+    self.io = TendonSensors(
+      env.sim.mj_model, cfg.robot, prefix="robot/", standing_ctrl=cfg.standing_ctrl
+    ).to(env.device)
     self._scale = torch.ones_like(self.io.half_range)
     self._offset = torch.zeros_like(self.io.mid)
     self.applied = torch.zeros_like(self._raw_actions)
@@ -82,6 +71,7 @@ class TendonAction(TendonLengthAction):
     self.sensor_reset = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
     self.sensor_tick = -1
     self.sensor_reset_pending = True
+    self.substep_targets = None
     self.randomization = LytRandomization(
       env, cfg.robot.randomization, cfg.randomization_enabled
     )
@@ -96,22 +86,30 @@ class TendonAction(TendonLengthAction):
       )
     self.applied = self.io.applied(noisy, self.applied, randomization.tendon_scale)
     self._processed_actions = self.io.lengths(self.applied)
+    if not self.cfg.external_control:
+      self.substep_targets = randomization.substep_controls(self._processed_actions)
+      self.substep = 0
     randomization.push()
 
   def apply_actions(self):
     controls = self._processed_actions
-    if not self.cfg.external_control:
-      controls = self.randomization.delayed(controls)
+    if self.substep_targets is not None:
+      controls = self.substep_targets[self.substep]
+      self.substep += 1
     self._entity.set_tendon_len_target(controls, tendon_ids=self.target_ids)
 
-  def seed(self, env_ids):
-    lengths = self._env.sim.data.ten_length[:, self.global_tendons]
+  def seed(self, env_ids, motion):
+    lengths = self._env.sim.data.ten_length[env_ids][:, self.io.tendons]
     initial = self.io.normalize_lengths(lengths).clamp(-1, 1)
-    self.applied[env_ids] = initial[env_ids]
-    self._processed_actions[env_ids] = self.io.lengths(initial[env_ids])
-    self.randomization.seed(env_ids, self._processed_actions)
+    if motion.command_amp:
+      # Moving reference frames have no XML control keyframe.
+      initial = torch.where(motion.standing_start(env_ids), self.io.rest_length, initial)
+    controls = self.io.lengths(initial)
+    self.applied[env_ids] = initial
+    self._processed_actions[env_ids] = controls
+    self.randomization.seed(env_ids, controls)
     self._entity.set_tendon_len_target(
-      self._processed_actions, tendon_ids=self.target_ids
+      controls, tendon_ids=self.target_ids, env_ids=env_ids
     )
     self.sensor_reset[env_ids] = True
     self.sensor_reset_pending = True
@@ -123,9 +121,7 @@ def sensor_frame(env):
   if same_tick and not action.sensor_reset_pending:
     return action.frame
   io = action.io
-  imu = env.sim.data.sensordata[:, io.imu] / io.imu_scale
-  lengths = io.normalize_lengths(env.sim.data.ten_length[:, action.global_tendons])
-  measurement = torch.cat((imu, lengths), -1)
+  measurement = io.measure(env.sim.data.sensordata, env.sim.data.ten_length)
   frame = io.frame(measurement, action.applied, action.frame, action.sensor_reset)
   if same_tick:
     # A partial reset must not advance the other robots' velocity filters.
@@ -296,50 +292,55 @@ class LytMotionCommand(MotionCommand):
       :, 0
     ]
 
+  def standing_start(self, env_ids):
+    start = self.episode.starts[self.episode.start_clip]
+    return (self.time_steps[env_ids] == start)[:, None]
+
   def _resample_command(self, env_ids):
     if self.cfg.tracking:
-      self.state[env_ids] = self.episode.sample(
+      state = self.episode.sample(
         len(env_ids),
         clip=self.cfg.motion_clip,
         walk_speed=None if self.walk_speeds is None else self.walk_speeds[env_ids],
         random_start=self.cfg.sampling_mode == "uniform",
       )
     else:
-      self.state[env_ids] = self.episode.sample(len(env_ids))
-    self._refresh_reference()
-    pos = self.body_pos_w[env_ids, 0]
-    quat = self.body_quat_w[env_ids, 0]
-    lin = self.body_lin_vel_w[env_ids, 0]
-    ang = self.body_ang_vel_w[env_ids, 0]
-    joints, velocities = self.joint_pos[env_ids], self.joint_vel[env_ids]
+      state = self.episode.sample(len(env_ids))
+    self.state[env_ids] = state
+    if self.command_amp and self.cfg.tracking and not self.cfg.debug_vis:
+      # AMP only needs the floating base and joints at the sampled frame.
+      self.time_steps[env_ids] = self.episode.frames(state)
+      pos, quat, joints, lin, ang, velocities = (
+        value[:, 0] for value in self.episode.reference(state, state.new_zeros(1))
+      )
+      quat = torch.nn.functional.normalize(quat, dim=-1)
+    else:
+      self._refresh_reference()
+      pos = self._body_pos_w[env_ids, 0]
+      quat = self.body_quat_w[env_ids, 0]
+      lin = self.body_lin_vel_w[env_ids, 0]
+      ang = self.body_ang_vel_w[env_ids, 0]
+      joints, velocities = self.joint_pos[env_ids], self.joint_vel[env_ids]
     if self.command_amp:
       # Exactly the model standing pose and zero velocity used by CommandSimulation.
-      launch = (
-        self.episode.frames(self.state[env_ids])
-        == self.episode.starts[self.episode.start_clip]
-      )[:, None]
+      launch = self.standing_start(env_ids)
       default = self.robot.data.default_root_state[env_ids]
       if self.cfg.robot.terrain is not None:
-        xy = pos[:, :2] - self._env.scene.env_origins[env_ids, :2]
-        target, _ = self.episode.route(self.state[env_ids])
-        default = self.episode.terrain.spawn_pose(default[:, :7], xy, target)
-      pos = torch.where(
-        launch, default[:, :3] + self._env.scene.env_origins[env_ids], pos
-      )
+        target, _ = self.episode.route(state)
+        default = self.episode.terrain.spawn_pose(default[:, :7], pos[:, :2], target)
+      pos = torch.where(launch, default[:, :3], pos)
       quat = torch.where(launch, default[:, 3:7], quat)
       lin, ang = torch.where(launch, 0.0, lin), torch.where(launch, 0.0, ang)
       joints = torch.where(launch, self.robot.data.default_joint_pos[env_ids], joints)
       velocities = torch.where(launch, 0.0, velocities)
+    pos = pos + self._env.scene.env_origins[env_ids]
     self._write_reference_state_to_sim(env_ids, pos, quat, lin, ang, joints, velocities)
 
   def _update_command(self, env_ids=None):
-    ids = (
-      torch.arange(self.num_envs, device=self.device) if env_ids is None else env_ids
-    )
-    advance = self.episode.age(self.state[ids]) < self._env.episode_length_buf[ids]
-    self.state[ids] = torch.where(
-      advance[:, None], self.episode.advance(self.state[ids]), self.state[ids]
-    )
+    ids = slice(None) if env_ids is None else env_ids
+    state = self.state[ids]
+    advance = self.episode.age(state) < self._env.episode_length_buf[ids]
+    self.state[ids] = torch.where(advance[:, None], self.episode.advance(state), state)
     if not self.cfg.external_control and not self.command_amp:
       self._refresh_reference()
       self.update_relative_body_poses()
@@ -433,6 +434,26 @@ class LytEnv(ManagerBasedRlEnv):
     # The per-world gravity array is allocated while the action term is built.
     self.sim.model.clear_cache()
     self.sim.create_graph()
+    self.reset_kinematics = None
+    motion = cfg.commands["motion"]
+    if self.sim.use_cuda_graph and motion.tracking and motion.command_amp:
+      self._capture_training_graphs()
+
+  def _capture_training_graphs(self):
+    sim = self.sim
+    model, data = sim.wp_model, sim.wp_data
+    # Only the post-integration forward graph supplies IMU and contact readings.
+    flags = model.opt.disableflags | int(mjwarp.DisableBit.SENSOR)
+    options = replace(model.opt, disableflags=flags)
+    with _suspend_gc(), wp.ScopedDevice(sim.wp_device):
+      with wp.ScopedCapture() as step:
+        mjwarp.step(replace(model, opt=options), data)
+      sim.step_graph = step.graph
+      # Seed tendon targets and reward history before solving with the new controls.
+      with wp.ScopedCapture() as reset:
+        mjwarp.fwd_kinematics(model, data)
+        mjwarp.com_vel(model, data)
+      self.reset_kinematics = reset.graph
 
   def step(self, action):
     motion = self.command_manager.get_term("motion")
@@ -445,9 +466,9 @@ class LytEnv(ManagerBasedRlEnv):
 
     self.extras["log"] = {}
     self.action_manager.process_action(action.to(self.device))
+    targets = self.action_manager.get_term("tendons").substep_targets
     for substep in range(self.cfg.decimation):
-      # Only training has a delay queue that advances on each physics tick.
-      if substep == 0 or not motion.cfg.external_control:
+      if substep == 0 or targets is not None:
         self.action_manager.apply_action()
         self.scene.write_data_to_sim()
       self.sim.step()
@@ -479,27 +500,21 @@ class LytEnv(ManagerBasedRlEnv):
 
   def _reset_idx(self, env_ids=None):
     super()._reset_idx(env_ids)
-    self.sim.forward()
+    if self.reset_kinematics is None:
+      self.sim.forward()
+    else:
+      with wp.ScopedDevice(self.sim.wp_device):
+        wp.capture_launch(self.reset_kinematics)
     motion = self.command_manager.get_term("motion")
+    self.action_manager.get_term("tendons").seed(env_ids, motion)
     motion.reward.reset(self, env_ids)
-    self.action_manager.get_term("tendons").seed(env_ids)
-
-
-def solver_options(robot_cfg, options):
-  # Resolve integer-millisecond control delays without rounding to control steps.
-  physics_dt = gcd(round(robot_cfg.timestep * 1_000_000), 1000) / 1_000_000
-  options.timestep = physics_dt
-  options.integrator = "implicitfast"
-  options.iterations = 100
-  options.ls_iterations = 50
-  return round(robot_cfg.dt / physics_dt)
 
 
 def configure_physics(robot_cfg, model):
-  options = gencoord_env_cfg(play=True).sim.mujoco
-  substeps = solver_options(robot_cfg, options)
-  options.apply(model)
-  return substeps
+  # Resolve integer-millisecond control delays without rounding to control steps.
+  physics_dt = gcd(round(robot_cfg.timestep * 1_000_000), 1000) / 1_000_000
+  model.opt.timestep = physics_dt
+  return round(robot_cfg.dt / physics_dt)
 
 
 def environment_config(
@@ -515,11 +530,7 @@ def environment_config(
   cfg.scene.sensors = ()
   cfg.scene.entities = {
     "robot": EntityCfg(
-      spec_fn=(
-        robot_spec
-        if robot_cfg.terrain is None
-        else partial(robot_spec, terrain=robot_cfg.terrain)
-      ),
+      spec_fn=partial(robot_spec, terrain=robot_cfg.terrain, detailed=play),
       articulation=EntityArticulationInfoCfg(
         actuators=(
           XmlActuatorCfg(
@@ -532,10 +543,7 @@ def environment_config(
       init_state=EntityCfg.InitialStateCfg(
         pos=tuple(pose[:3]),
         rot=tuple(pose[3:7]),
-        joint_pos={
-          model.joint(i).name: float(pose[model.jnt_qposadr[i]])
-          for i in range(1, model.njnt)
-        },
+        joint_pos=None,
       ),
     )
   }
@@ -544,6 +552,8 @@ def environment_config(
       entity_name="robot",
       actuator_names=tendon_names,
       preserve_order=True,
+      # Read the robot key before scene assembly, which can zero init_state.ctrl.
+      standing_ctrl=tuple(model.key("feet_down").ctrl),
       robot=robot_cfg,
       randomization_enabled=not play,
       external_control=external_control,
@@ -612,7 +622,16 @@ def environment_config(
     cfg.terminations["motion_end"] = TerminationTermCfg(
       func=motion_finished, time_out=True
     )
-  cfg.decimation = solver_options(robot_cfg, cfg.sim.mujoco)
+  # mjlab attaches the robot to a parent scene with its own solver defaults.
+  cfg.decimation = configure_physics(robot_cfg, model)
+  options = cfg.sim.mujoco
+  options.timestep = model.opt.timestep
+  integrator = mujoco.mjtIntegrator(model.opt.integrator).name
+  options.integrator = integrator.removeprefix("mjINT_").lower()
+  options.iterations = model.opt.iterations
+  options.ls_iterations = model.opt.ls_iterations
+  options.ccd_iterations = model.opt.ccd_iterations
+  options.gravity = tuple(model.opt.gravity)
   cfg.sim.nconmax, cfg.sim.njmax = 32, 128
   if robot_cfg.terrain is not None:
     cfg.terminations["route_complete"] = TerminationTermCfg(func=terrain_route_complete)

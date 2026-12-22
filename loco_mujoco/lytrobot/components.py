@@ -14,7 +14,6 @@ from loco_mujoco.core.reward import Reward
 from .model import IMU_NAMES
 from .contacts import contact_geometry, foot_force_ratio, foot_impact_penalty
 from .footsteps import footstep_overlap
-from .motion import couple_reference_joints
 from .sheath import TendonSheath
 
 
@@ -55,6 +54,11 @@ def reference_at_phase(table, phase, backend=np):
 def tendon_velocity_from_lengths(lengths, previous, velocity, initialized, dt, scale, alpha, backend=np):
     derivative = backend.clip((lengths-previous)/dt, -20*scale, 20*scale)
     return backend.where(initialized, alpha*derivative+(1-alpha)*velocity, backend.zeros_like(lengths))
+
+
+def standing_tendon_lengths(action, rest, scale, backend=np):
+    shorten, extend = scale
+    return rest + action * backend.where(action > 0, extend, shorten)
 
 
 def filter_tendon_action(requested, applied, smoothing, max_length_rate, dt, half_range, backend=np):
@@ -141,11 +145,11 @@ class LYTSensorHistory(StatefulObservation):
         bias, carry = random_uniform(carry, (self.measurement_dim,), -1, 1, backend)
         delay, carry = random_uniform(carry, (), 0, self.delay_max_steps+1, backend)
         speed, carry = random_uniform(carry, (), *self.speed_range, backend)
-        randomized = env._domain_randomizer.enabled
+        intensity = carry.domain_randomizer_state.episode_intensity
         if env.task == "deepmimic":
             speed = backend.asarray(env.target_speed)
-        state = state.replace(bias=bias*backend.asarray(bias_scale)*randomized,
-                             delay=(delay*randomized).astype(int), target_speed=speed,
+        state = state.replace(bias=bias*backend.asarray(bias_scale)*intensity,
+                             delay=(delay*intensity).astype(int), target_speed=speed,
                              previous_lengths=backend.zeros(model.nu), tendon_velocity=backend.zeros(model.nu))
         states = carry.observation_states.replace(**{self.name: state})
         return data, carry.replace(observation_states=states)
@@ -155,8 +159,9 @@ class LYTSensorHistory(StatefulObservation):
         measurement = backend.concatenate((data.sensordata[self.sensor_ids], data.ten_length[self.tendon_ids]))
         key, subkey = jax.random.split(carry.key)
         randomizer = env._domain_randomizer
-        if randomizer.ramp_steps is None:
-            scale = backend.asarray(self.measurement_noise_std)*randomizer.enabled
+        noise_on_frame = randomizer.ramp_steps is not None and self.normalized_noise_std > 0
+        if not noise_on_frame:
+            scale = backend.asarray(self.measurement_noise_std)*carry.domain_randomizer_state.episode_intensity
             measurement = measurement + state.bias + backend.asarray(jax.random.normal(subkey, measurement.shape))*scale
         pipeline = backend.concatenate((measurement[None], state.pipeline[:-1]), axis=0)
         pipeline = backend.where(state.initialized, pipeline, backend.broadcast_to(measurement, pipeline.shape))
@@ -176,7 +181,7 @@ class LYTSensorHistory(StatefulObservation):
                              measured[len(self.sensor_ids):], carry.control_func_state.applied,
                              command, backend.asarray(self.low), backend.asarray(self.high), backend,
                              tendon_velocity=tendon_velocity)
-        if randomizer.ramp_steps is not None and randomizer.enabled:
+        if noise_on_frame and randomizer.enabled:
             # Noise the normalized actor readings, including velocity and last control.
             # Keep commands and the length samples used for differentiation clean.
             proprio = frame[:-command.size]
@@ -216,20 +221,19 @@ class LYTTendonControl(DefaultControl):
         if not 0 < smoothing <= 1 or max_length_rate <= 0 or not 0 <= delay_max_steps <= 2:
             raise ValueError("Invalid tendon smoothing/rate/delay configuration")
         self.smoothing, self.max_length_rate, self.delay_max_steps = smoothing, max_length_rate, delay_max_steps
+        self.length_rates = np.asarray(max_length_rate)
+        if env.model.nuser_actuator:
+            # MJCF user[0] is the module's rated speed in m/s. Zero keeps the global limit.
+            rated = env.model.actuator_user[:, 0]
+            self.length_rates = np.where(rated > 0, np.minimum(rated, max_length_rate), max_length_rate)
         self.tendon_ids = env.model.actuator_trnid[:, 0].copy()
         if env.reference_control:
             self.mode = "reference_length_residual"
-        elif env.walking_commands is not None:
-            self.mode = "standing_length_offset"
         else:
-            self.mode = "absolute_length"
-        if self.mode == "standing_length_offset":
-            data = mujoco.MjData(env.model)
-            couple_reference_joints(env.model, data.qpos)
-            mujoco.mj_forward(env.model, data)
+            self.mode = "standing_length_offset"
             low, high = env.model.actuator_ctrlrange.T
-            self.action_offset = np.clip(data.actuator_length, low, high)
-            self.action_scale = np.maximum(self.action_offset-low, high-self.action_offset)
+            self.action_offset = env.model.key("feet_down").ctrl.copy()
+            self.action_scale = np.stack((self.action_offset-low, high-self.action_offset))
         self.residual_scale = -env.model.actuator_forcerange[:, 0]/env.model.actuator_gainprm[:, 0]
         super().__init__(env)
 
@@ -241,7 +245,7 @@ class LYTTendonControl(DefaultControl):
         # Initialize to measured length, avoiding a force impulse at RSI reset.
         initial = backend.clip((data.ten_length[self.tendon_ids]-self.norm_act_mean)/self.norm_act_delta, -1, 1)
         delay, carry = random_uniform(carry, (), 0, self.delay_max_steps+1, backend)
-        delay = (delay*env._domain_randomizer.enabled).astype(int)
+        delay = (delay*carry.domain_randomizer_state.episode_intensity).astype(int)
         state = TendonControlState(initial, initial, backend.tile(initial, (3, 1)), delay)
         ctrl = self.norm_act_mean + initial*self.norm_act_delta
         if backend == np:
@@ -258,7 +262,7 @@ class LYTTendonControl(DefaultControl):
         state = carry.control_func_state
         requested = backend.clip(action, -1, 1)
         if self.mode == "standing_length_offset":
-            lengths = backend.asarray(self.action_offset)+requested*backend.asarray(self.action_scale)
+            lengths = standing_tendon_lengths(requested, self.action_offset, self.action_scale, backend)
             requested = backend.clip((lengths-self.norm_act_mean)/self.norm_act_delta, -1, 1)
         elif self.mode == "reference_length_residual":
             if env.walking_commands is not None:
@@ -274,7 +278,7 @@ class LYTTendonControl(DefaultControl):
         # reference. Sensor history always records that absolute command.
         queue = backend.concatenate((requested[None], state.queue[:-1]), axis=0)
         requested = queue[state.delay]
-        applied = filter_tendon_action(requested, state.applied, self.smoothing, self.max_length_rate,
+        applied = filter_tendon_action(requested, state.applied, self.smoothing, backend.asarray(self.length_rates),
                                       env.dt, backend.asarray(self.norm_act_delta), backend)
         state = state.replace(applied=applied, previous=state.applied, queue=queue)
         return self.norm_act_mean+applied*self.norm_act_delta, carry.replace(control_func_state=state)

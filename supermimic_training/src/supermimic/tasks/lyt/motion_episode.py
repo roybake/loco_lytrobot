@@ -88,7 +88,7 @@ class MotionEpisode(ReferenceEpisode):
     )
     model = build_model(cfg)
     data = mujoco.MjData(model)
-    points = [model.body_geomadr[model.body(name).id] for foot in FEET for name in foot]
+    points = [model.geom(name).id for foot in FEET for name in foot]
     feet, contacts, marker_heights = [], [], []
     poses = (
       torch.cat((motion.root_pos_w, motion.root_quat_w, motion.joint_pos), -1)

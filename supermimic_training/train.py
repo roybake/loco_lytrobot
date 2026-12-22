@@ -82,29 +82,56 @@ def main(*, terrain=False):
   ):
     parser.error("Total steps must allow at least one further collection iteration")
   torch.manual_seed(training.seed)
-  output = run_directory(args.output)
+  run_id = None
+  if args.resume and args.resume.is_dir():
+    output = args.resume.resolve()
+    wandb_run = (output / "wandb" / "latest-run").resolve(strict=True)
+    run_id = wandb_run.name.rsplit("-", 1)[1]
+  else:
+    output = run_directory(args.output)
   print(f"[训练目录] {output}", flush=True)
   runner = LytRunner(robot, training, output, device)
   if checkpoint:
     runner.restore(checkpoint)
     source = args.resume / "latest.pt" if args.resume.is_dir() else args.resume
-    previous_best = source.parent / "best.pt"
     settings = asdict(robot)
-    best = checkpoint if checkpoint["robot"] == settings else {}
-    if previous_best.is_file() and previous_best != source:
-      previous = read_checkpoint(previous_best, for_resume=True)
-      score = previous.get("full_domain_score", -math.inf)
+    steps = runner.iteration * training.num_envs
+    stage = runner.stage(robot.randomization.intensity(steps))
+    candidates = [source.parent / "best.pt"]
+    if terrain:
+      candidates.extend(source.parent / f"best_{s}.pt" for s in ("off", "ramp", "full"))
+    candidates.append(source)
+    ranked = set()
+    for path in candidates:
+      if not path.is_file():
+        continue
+      previous = checkpoint if path == source else read_checkpoint(path, for_resume=True)
+      iteration = previous["iteration"]
       if (
-        previous["iteration"] <= runner.iteration
-        and previous["robot"] == settings
-        and score > best.get("full_domain_score", -math.inf)
+        iteration > runner.iteration
+        or iteration in ranked
+        or previous["robot"] != settings
       ):
-        best = previous
-      del previous
-    if "full_domain_score" in best:
-      runner.save_best(best)
-    del best, checkpoint
-  runner.run()
+        continue
+      saved_stage = previous.get("randomization_stage")
+      if terrain:
+        # Re-rank the saved policies together using the current start criteria.
+        if saved_stage is None:
+          last_step = (iteration - 1) * training.num_envs
+          saved_stage = runner.stage(robot.randomization.intensity(last_step))
+          previous["randomization_stage"] = saved_stage
+        print(f"[续训] 重新评选第 {iteration:,} 轮（{path.name}）", flush=True)
+        previous["gait_rank"] = runner.gait_rank(runner.evaluate_gait(previous))
+      elif saved_stage != stage:
+        continue
+      ranked.add(iteration)
+      if previous["gait_rank"] > runner.best_ranks.get(saved_stage, ()):
+        if run_id and not terrain:
+          runner.best_ranks[saved_stage] = previous["gait_rank"]
+        else:
+          runner.save_best(previous)
+    del previous, checkpoint
+  runner.run(run_id=run_id)
 
 
 if __name__ == "__main__":

@@ -78,7 +78,7 @@ class WalkingPolicy(nn.Module):
       nn.init.zeros_(self.mlp[-1].weight)
     nn.init.zeros_(self.mlp[-1].bias)
 
-  def act(self, sensor_history, command, exploration_std=0.0):
+  def act(self, sensor_history, command, exploration_std=None):
     command = policy_command(command, self.free_turn_speed)
     history = self.obs_normalizer(sensor_history).flatten(1)
     inputs = torch.cat((history, command), -1)
@@ -90,9 +90,9 @@ class WalkingPolicy(nn.Module):
     if self.policy_format in (V20_FORMAT, FORMAT):
       rest = self.rest_length.clamp(-1, 1)
       offset = logits.tanh()
-      if exploration_std:
+      if exploration_std is not None:
         offset = (offset + torch.randn_like(offset) * exploration_std).clamp(-1, 1)
-      return (rest + offset * (1 + rest.abs())).clamp(-1, 1)
+      return rest + offset * torch.where(offset > 0, 1 - rest, 1 + rest)
     n = self.action_dim
     length = sensor_history[:, -1, -3 * n : -2 * n]
     velocity = sensor_history[:, -1, -2 * n : -n]
@@ -105,7 +105,9 @@ class WalkingPolicy(nn.Module):
     )
 
   def collect(self, obs):
-    return self.act(obs["history"], obs["goal_command"], exploration_std=0.075)
+    return self.act(
+      obs["history"], obs["goal_command"], exploration_std=0.075 * obs["explore"]
+    )
 
   def forward(self, obs):
     return self.act(obs["history"], obs["goal_command"])

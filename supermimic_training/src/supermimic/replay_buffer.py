@@ -95,7 +95,7 @@ class ReplayBuffer:
     slot = (base + torch.where(reachable, ages, first_age)) % T
     return self._storage[env_idx[:, None], slot], ~reachable
 
-  def sample(self, sequence_length: int, batch_size: int) -> TensorDict:
+  def sample(self, sequence_length: int, batch_size: int, *fields: str) -> TensorDict:
     L, B, E, T = sequence_length, batch_size, self.num_envs, self.buffer_size
     dev, n = self.device, self.num_transitions
     if L > T:
@@ -122,4 +122,5 @@ class ReplayBuffer:
     u = (torch.rand(B, device=dev) * total[env_idx].float()).long()
     age_start = torch.searchsorted(csum[env_idx], u[:, None], right=True).squeeze(-1)
     storage_idx = (base + age_start[:, None] + torch.arange(L, device=dev)) % T
-    return self._storage[env_idx[:, None], storage_idx]
+    storage = self._storage.select(*fields) if fields else self._storage
+    return storage[env_idx[:, None], storage_idx]

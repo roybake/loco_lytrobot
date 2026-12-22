@@ -27,9 +27,7 @@ class TendonController(nn.Module):
       -1, self.cfg.history, f
     )
     applied = torch.where(
-      reset[:, None],
-      self.io.normalize_lengths(tendon_lengths_m).clamp(-1, 1),
-      previous[:, -self.io.actuators :],
+      reset[:, None], self.io.rest_length, previous[:, -self.io.actuators :]
     )
     measurement = torch.cat(
       (imu.flatten(1) / self.io.imu_scale, self.io.normalize_lengths(tendon_lengths_m)),
@@ -55,10 +53,10 @@ class TendonController(nn.Module):
 
 def export_controller(directory, actor, robot):
   directory = Path(directory)
-  model = build_model(robot)
+  model = build_model(robot, detailed=True)
   io = TendonSensors(model, robot)
   controller = TendonController(copy.deepcopy(actor).cpu().eval(), robot, io).eval()
-  lengths = io.mid[None]
+  lengths = io.lengths(io.rest_length)[None]
   inputs = (
     torch.zeros(1, len(IMUS), 6),
     lengths,
@@ -87,6 +85,7 @@ def export_controller(directory, actor, robot):
     "state_width": controller.state_width,
     "imu_names": list(IMUS),
     "actuator_names": [model.actuator(i).name for i in range(model.nu)],
+    "tendon_names": list(io.tendon_names),
     "imu_units": ["m/s^2", "rad/s"],
     "imu_acceleration": "specific force including gravity, in each sensor's model frame",
     "command": ["walking_speed_mps", "turn_mode", "heading_error_rad"],

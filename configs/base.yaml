@@ -18,7 +18,7 @@ environment:
   timestep: 0.002
   n_substeps: 5
   horizon: 1000
-  collision: box
+  collision: mesh
   target_speed: 1.28
   reward:
     foot_impact_penalty_coef: 0.05 # 每只脚超过 1.5 倍体重的归一化超额平方惩罚

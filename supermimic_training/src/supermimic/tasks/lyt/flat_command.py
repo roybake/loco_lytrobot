@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from .episode import ReferenceEpisode, slew_velocity
+from .episode import ReferenceEpisode, launch_steps, slew_velocity
 from .policy import flat_policy_command, heading
 
 FRAME, AGE, SPEED, TURN, COURSE, GOAL, INDEX, HOLD, WAIT = range(9)
@@ -37,8 +37,9 @@ class FlatCommandEpisode(ReferenceEpisode):
       (motion.motion_ends.new_zeros((1,)), motion.motion_ends[:-1])
     )
     self.start_clip = motion.motion_names.index("B1_stand_to_walk")
-    self.walk_clip = motion.motion_names.index("B3_walk")
-    start, end = self.starts[self.walk_clip], motion.motion_ends[self.walk_clip] - 1
+    walk = motion.motion_names.index("B3_walk")
+    start, end = int(self.starts[walk]), int(motion.motion_ends[walk]) - 1
+    self.walk_frames = (start, end)
     self.reference_speed = (
       motion.root_pos_w[end, :2] - motion.root_pos_w[start, :2]
     ).norm() / ((end - start) * cfg.dt)
@@ -73,13 +74,7 @@ class FlatCommandEpisode(ReferenceEpisode):
   def sample_start(self, speed):
     count = len(speed)
     s = speed.new_zeros((count, self.state_dim))
-    walk = self.walk_clip
-    frame = torch.randint(
-      int(self.starts[walk]),
-      int(self.motion.motion_ends[walk]) - 1,
-      (count,),
-      device=self.device,
-    )
+    frame = torch.randint(*self.walk_frames, (count,), device=self.device)
     moving = torch.rand(count, device=self.device) < 0.5
     frame = torch.where(moving, frame, self.starts[self.start_clip])
     s[:, FRAME] = frame
@@ -149,9 +144,9 @@ class FlatCommandEpisode(ReferenceEpisode):
     cfg = self.cfg
     speed = s[:, SPEED]
     target = self.requested_speed(s)
-    active = (
-      (s[:, WAIT] <= 0) & (target > 0) & (speed > 0) & (speed >= cfg.walking_speed[0])
-    )
+    active = (s[:, WAIT] <= 0) & (target > 0) & (speed > 0)
+    if cfg.terrain is None:
+      active &= speed >= cfg.walking_speed[0]
     angle = s[:, COURSE] + 0.5 * s[:, TURN] * cfg.dt
     direction = torch.stack((angle.cos(), angle.sin()), -1)
     distance = torch.where(
@@ -161,6 +156,8 @@ class FlatCommandEpisode(ReferenceEpisode):
     ticks = torch.where(active, s[:, TICKS] + 1, 0.0)
     elapsed = ticks.clamp_min(1) * cfg.dt
     complete = ticks >= cfg.forward_progress_window_steps
+    if cfg.terrain is not None:
+      complete &= (speed >= cfg.walking_speed[0]) | (ticks >= launch_steps(cfg))
     err = (0.5 * required / elapsed).clamp_max(
       cfg.min_forward_progress_speed
     ) - distance / elapsed

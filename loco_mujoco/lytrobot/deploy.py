@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .components import (sensor_frame, reference_at_phase, tendon_velocity_from_lengths,
-                         filter_tendon_action)
+                         standing_tendon_lengths, filter_tendon_action)
 from .walking import (walking_policy_command, slew_walking_command, walking_turn_rate,
                       STANDING_TRANSITION_SPEED, walking_weight, walking_gait_speed,
                       walking_phase_rate, walking_reference_command)
@@ -58,7 +58,7 @@ def export_actor(checkpoint, output, numpy_runtime=False):
         "control_ranges": contract["control_ranges"], "residual_scale_m": contract["residual_scale_m"],
         "reference_commands_sha256": contract["reference_commands_sha256"],
         "walking_commands": contract.get("walking_commands"),
-        "control": OmegaConf.to_container(config.environment.control, resolve=True),
+        "control": dict(config.environment.control, max_length_rate=contract["max_length_rate_m_s"]),
         **({key: contract[key] for key in ("action_offset_m", "action_scale_m")}
            if contract["control_mode"] == "standing_length_offset" else {}),
     }, indent=2)+"\n")
@@ -102,7 +102,6 @@ def _export_numpy_actor(checkpoint, output):
 
 
 def _write_sensor_runtime(output, conf, state, config, env, contract):
-    from omegaconf import OmegaConf
     from .checkpoints import actor_arrays
 
     recurrent = bool(config.environment.get("student_policy", False))
@@ -125,7 +124,7 @@ def _write_sensor_runtime(output, conf, state, config, env, contract):
                      "residual_connections": bool(config.experiment.get("residual_connections", False)),
                      "history_order": "oldest_to_newest", "imu_units": ["m/s^2", "rad/s"],
                      "length_units": "m", "command": "target_speed/3, sin(2*pi*route_phase), cos(2*pi*route_phase); phase terms zero for AMP",
-                     "control": OmegaConf.to_container(config.environment.control, resolve=True),
+                     "control": dict(config.environment.control, max_length_rate=contract["max_length_rate_m_s"]),
                      "default_target_speed": 0.0 if env.walking_commands is not None else float(config.environment.target_speed),
                      "route_duration": float((env.th.len_trajectory(0)-1)*env.dt) if env.task == "deepmimic" else None,
                      "reference_source": env.reference_audit["clips"][0]["source"],
@@ -139,7 +138,7 @@ def _write_sensor_runtime(output, conf, state, config, env, contract):
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     runtime_functions = (
         sensor_frame, reference_at_phase, tendon_velocity_from_lengths,
-        filter_tendon_action, walking_policy_command, walking_turn_rate, slew_walking_command)
+        standing_tendon_lengths, filter_tendon_action, walking_policy_command, walking_turn_rate, slew_walking_command)
     if env.walking_commands is not None and env.reference_control:
         runtime_functions += (walking_weight, walking_gait_speed, walking_phase_rate,
                               walking_reference_command, walking_phase_step, reference_walking_policy_command)
@@ -167,6 +166,7 @@ class SensorPolicy:
             self.weights = {name: data[name].copy() for name in data.files}
         self.low, self.high = np.asarray(self.manifest["control_ranges"], dtype=np.float32).T
         self.mid, self.half = (self.high+self.low)/2, (self.high-self.low)/2
+        self.length_rates = np.asarray(self.manifest["control"]["max_length_rate"], dtype=np.float32)
         self.control_mode = self.manifest["control_mode"]
         self.walking = self.manifest.get("walking_commands")
         self.reference = self.weights.get("reference_commands_m")
@@ -346,7 +346,7 @@ class SensorPolicy:
         if self.manifest.get("recurrent", False):
             self.previous_action = requested.copy()
         if self.control_mode == "standing_length_offset":
-            lengths = self.action_offset+requested*self.action_scale
+            lengths = standing_tendon_lengths(requested, self.action_offset, self.action_scale)
             requested = np.clip((lengths-self.mid)/self.half, -1, 1)
         elif self.control_mode == "reference_length_residual":
             if self.walking:
@@ -359,9 +359,8 @@ class SensorPolicy:
                 base = self.reference[step]
             lengths = base+requested*self.residual_scale
             requested = np.clip((lengths-self.mid)/self.half, -1, 1)
-        control = self.manifest["control"]
-        self.applied = filter_tendon_action(requested, self.applied, control["smoothing"],
-            control["max_length_rate"], self.manifest["dt"], self.half)
+        self.applied = filter_tendon_action(requested, self.applied, self.manifest["control"]["smoothing"],
+            self.length_rates, self.manifest["dt"], self.half)
         if self.walking:
             if self.control_mode == "reference_length_residual":
                 self.phase = next_phase % self.walking["gait_frames"]

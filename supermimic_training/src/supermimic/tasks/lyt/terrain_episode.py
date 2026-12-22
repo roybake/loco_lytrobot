@@ -17,6 +17,7 @@ from .flat_command import (
   Y,
 )
 from .policy import heading
+from .robot import build_model
 from .terrain import TerrainGeometry
 
 
@@ -25,7 +26,7 @@ class TerrainEpisode(FlatCommandEpisode):
 
   def __init__(self, cfg, motion):
     super().__init__(cfg, motion)
-    self.terrain = TerrainGeometry(cfg.terrain, self.device)
+    self.terrain = TerrainGeometry(cfg.terrain, self.device, build_model(cfg))
     self.speed_offset = PLAN + self.terrain.goal_count
     self.state_dim = self.speed_offset + self.terrain.goal_count
     self.stop_ticks = math.ceil(
@@ -37,11 +38,15 @@ class TerrainEpisode(FlatCommandEpisode):
     speeds = torch.empty((count, goals), device=self.device).uniform_(
       *self.cfg.walking_speed
     )
+    # Include the exact speed selected by the keyboard on a fresh start.
+    slow = torch.rand_like(speeds[:, 0]) < 0.25
+    speeds[:, 0] = torch.where(slow, self.cfg.walking_speed[0], speeds[:, 0])
     state, moving = self.sample_start(speeds[:, 0])
-    # Give standing starts the same stationary hold as a completed stop.
-    state[:, WAIT] = (~moving) * math.ceil(
-      self.cfg.command_hold_seconds[0] / self.cfg.dt
+    # Practice both immediate commands after settling and longer stationary holds.
+    hold = torch.empty_like(speeds[:, 0]).uniform_(
+      self.cfg.stand_seconds, max(self.cfg.stand_seconds, self.cfg.command_hold_seconds[0])
     )
+    state[:, WAIT] = (~moving) * (hold / self.cfg.dt).round()
     # Balance uninterrupted routes with braking, holding zero speed, and restarting.
     practice_stop = torch.rand_like(speeds[:, 0]) < 0.5
     stop_at = torch.empty_like(speeds[:, 0]).uniform_(*self.cfg.command_hold_seconds)
@@ -50,7 +55,7 @@ class TerrainEpisode(FlatCommandEpisode):
     )
     state[:, PLAN : self.speed_offset] = self.terrain.sample_route(count)
     state[:, self.speed_offset :] = speeds
-    xy = self.terrain.sample_start(count)
+    xy = self.terrain.sample_start(count, moving)
     target, _ = self.route(state)
     bearing = self.terrain.bearing(xy, target)
     state[:, X : Y + 1] = xy

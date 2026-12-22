@@ -10,7 +10,7 @@ from .contacts import FOOT_GEOM_NAMES, add_contact_sensors
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ROBOT_ROOT = PROJECT_ROOT / "robot"
-MODEL_FILES = {"amp": "MJCFmodelfinal.xml", "deepmimic": "MJCFmodel_stair.xml"}
+STAIR_SCENE = "MJCFmodel_stair.xml"
 IMU_NAMES = ("root", "femur_r", "tibia_r", "foot_r", "femur_l", "tibia_l", "foot_l")
 LANE_Y = {"flat": 0.0, "rough": 60.0, "slope_up": 120.0, "slope_down": 140.0}
 TERRAIN_FILES = {"rough": "rough.xml", "slope_up": "slope.xml", "slope_down": "slope.xml",
@@ -53,38 +53,29 @@ def import_terrain(spec, path, prefix, y_offset=0.0):
     return str(path)
 
 
-def build_spec(task="amp", collision="box", terrain=None, robot_dir=None):
-    if task not in MODEL_FILES:
+def build_spec(task="amp", collision="mesh", terrain=None, robot_dir=None, *, training=False):
+    if task not in ("amp", "deepmimic"):
         raise ValueError("task must be amp or deepmimic")
     root = Path(robot_dir).resolve() if robot_dir else ROBOT_ROOT
-    spec = mujoco.MjSpec.from_file(str(root / MODEL_FILES[task]))
+    robot = root / ("train.xml" if training else "MJCFmodelfinal.xml")
+    if task == "deepmimic":
+        # Keep one staircase and solver configuration for both robot meshes.
+        scene = ET.parse(root / STAIR_SCENE).getroot()
+        scene.find("include").set("file", str(robot))
+        spec = mujoco.MjSpec.from_string(ET.tostring(scene, encoding="unicode"))
+    else:
+        spec = mujoco.MjSpec.from_file(str(robot))
     # Always resolve assets independently of the working directory.
     for mesh in spec.meshes:
-        mesh.file = str(root / Path(mesh.file).name)
+        mesh.file = str(root / mesh.file)
     # Use the foot mesh names for collision lookup and contact sensors.
     for geom in spec.geoms:
         if geom.type == mujoco.mjtGeom.mjGEOM_MESH and geom.meshname in FOOT_GEOM_NAMES:
             geom.name = geom.meshname
     for geom in spec.worldbody.geoms:
         geom.group = 2
-    if collision not in ("box", "mesh"):
-        raise ValueError("collision must be box or mesh")
-    if collision == "box":
-        # Match the foot collision proxies in the supplied stair scene while
-        # retaining the original meshes and their mass/inertia contributions.
-        for geom in spec.geoms:
-            if geom.name in ("foot_r", "foot_l", "toe_r", "toe_l"):
-                geom.contype = geom.conaffinity = 0
-                geom.name = "visual_" + geom.name
-        for side, quat in (("r", [0.996877, 0.00187305, -0.0249271, -0.0749063]),
-                           ("l", [0.996877, -0.00187305, -0.0249271, 0.0749063])):
-            spec.body("foot_" + side).add_geom(
-                name="foot_" + side, type=mujoco.mjtGeom.mjGEOM_BOX,
-                size=[0.102, 0.035, 0.02],
-                pos=[0.06163, -0.002783 if side == "r" else 0.002783, -0.00899],
-                quat=quat, mass=0, contype=1, conaffinity=1, condim=3,
-                margin=0.0, gap=0.0,
-                friction=[1, 0.01, 0.001], rgba=[0.8, 0.5, 0.1, 0.0])
+    if collision != "mesh":
+        raise ValueError("Plan1_Hip55 uses its foot and toe collision meshes")
     floor = spec.geom("floor")
     floor.condim = 3
     floor.friction = [1.0, 0.01, 0.001]

@@ -1,13 +1,46 @@
 """Labelled reference landing regions and sole overlap, shared by CPU and MJX."""
+import mujoco
 import numpy as np
 
 from .contacts import contact_geometry
 
 
+def stair_surfaces(model):
+    steps = [model.geom(i) for i in range(model.ngeom)
+             if model.geom(i).name.startswith(("stair_up_", "top_platform", "stair_down_"))]
+    return sorted((g.pos[0]-g.size[0], g.pos[0]+g.size[0], g.pos[2]+g.size[2]) for g in steps)
+
+
+def mesh_vertices(model, geom):
+    mesh = model.geom_dataid[geom]
+    start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+    return model.mesh_vert[start:start+count]
+
+
+def sole_offsets(model, foot_geoms):
+    """Express the rear corners in the foot frame and the front corners in the toe frame."""
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("feet_down").id)
+    mujoco.mj_kinematics(model, data)
+    offsets = []
+    for foot, toe in foot_geoms:
+        edges = []
+        for geom, front in ((foot, False), (toe, True)):
+            rotation = data.geom_xmat[geom].reshape(3, 3)
+            vertices = mesh_vertices(model, geom) @ rotation.T + data.geom_xpos[geom]
+            lo, hi = vertices.min(axis=0), vertices.max(axis=0)
+            x = hi[0] if front else lo[0]
+            edge = np.array([[x, lo[1], lo[2]], [x, hi[1], lo[2]]])
+            edges.append(((edge[::-1] if front else edge) - data.geom_xpos[geom]) @ rotation)
+        offsets.append(edges)
+    return np.asarray(offsets)
+
+
 def sole_corners(env, data, backend):
-    rotation = data.geom_xmat[env.foot_geom_ids].reshape((2, 3, 3))
-    return (data.geom_xpos[env.foot_geom_ids, None]
-            + backend.einsum("fij,fkj->fki", rotation, backend.asarray(env.foot_sole_corners)))
+    rotation = data.geom_xmat[env.foot_geom_ids].reshape((2, 2, 3, 3))
+    offsets = backend.asarray(env.foot_sole_corners)
+    corners = data.geom_xpos[env.foot_geom_ids, None] + backend.einsum("fpij,fpkj->fpki", rotation, offsets)
+    return corners.reshape((2, 4, 3))
 
 
 def polygon_area(vertices, backend):
@@ -74,7 +107,7 @@ def tread_contacts(env, data, backend):
     # normal so that touching a stair riser does not count as a landing.
     normal_z = backend.where(ground[:, 0], normal_z, -normal_z)
     active = backend.any(ground, axis=-1) & (distances <= 0.001) & (normal_z > 0.5)
-    feet = backend.any(pairs[:, :, None] == backend.asarray(env.foot_geom_ids)[None, None, :], axis=1)
+    feet = backend.any(pairs[:, :, None, None] == backend.asarray(env.foot_geom_ids), axis=(1, 3))
     return feet & active[:, None], ground_ids
 
 

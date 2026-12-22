@@ -12,7 +12,7 @@ DT = 0.01
 
 
 def build_model():
-    spec = mujoco.MjSpec.from_file(str(ROOT / "robot/MJCFmodelfinal.xml"))
+    spec = mujoco.MjSpec.from_file(str(ROOT / "robot/train.xml"))
     feet = {f"{part}_{side}" for side in ("r", "l") for part in ("foot", "toe")}
     for geom in spec.geoms:
         if geom.meshname in feet:

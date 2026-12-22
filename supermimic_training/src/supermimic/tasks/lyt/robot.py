@@ -23,20 +23,20 @@ FEET = (("foot_r", "toe_r"), ("foot_l", "toe_l"))
 TERRAIN_PREFIX = "terrain/"
 
 
-def robot_spec(terrain=None, *, scene_name=None):
-  spec = mujoco.MjSpec.from_file(str(ROOT / "robot/MJCFmodelfinal.xml"))
+def robot_spec(terrain=None, *, scene_name=None, detailed=False):
+  filename = "MJCFmodelfinal.xml" if detailed else "train.xml"
+  path = (ROOT / "robot" / filename).resolve()
+  spec = mujoco.MjSpec.from_file(str(path))
+  for mesh in spec.meshes:
+    mesh.file = str(path.parent / mesh.file)
+  spec.delete(spec.key("assembly"))
   feet = set(sum(FEET, ()))
   for geom in spec.geoms:
     if geom.meshname in feet:
       geom.name = geom.meshname
-    elif geom.parent.name != "world":
-      geom.contype = geom.conaffinity = 0
-    if geom.contype or geom.conaffinity:
-      geom.margin = geom.gap = 0
-  floor = spec.geom("floor")
   has_terrain = terrain is not None or bool(scene_name)
   if has_terrain:
-    spec.delete(floor)
+    spec.delete(spec.geom("floor"))
     for light in list(spec.lights):
       spec.delete(light)
     for texture in list(spec.textures):
@@ -49,15 +49,12 @@ def robot_spec(terrain=None, *, scene_name=None):
         xml.find(parent).remove(xml.find(f"{parent}/{child}"))
       scene = mujoco.MjSpec.from_string(ElementTree.tostring(xml, encoding="unicode"))
     else:
-      scene = mujoco.MjSpec.from_file(str(ROOT / terrain.scene_path))
+      scene_path = ROOT / terrain.scene_path
+      scene = mujoco.MjSpec.from_file(str(scene_path))
+      for field in scene.hfields:
+        field.file = str(scene_path.parent / field.file)
     spec.attach(scene, prefix=TERRAIN_PREFIX, frame=spec.worldbody.add_frame())
     spec.visual.headlight = scene.visual.headlight
-    floor = spec.geom(f"{TERRAIN_PREFIX}floor")
-    for geom in spec.geoms:
-      if geom.parent.name == "world" and (geom.contype or geom.conaffinity):
-        geom.priority = 1
-  floor.friction = (1.0, 0.01, 0.001)
-  floor.priority = 1
   contact_fields = sum(
     1 << int(field)
     for field in (
@@ -85,8 +82,8 @@ def robot_spec(terrain=None, *, scene_name=None):
   return spec
 
 
-def build_model(cfg):
-  model = robot_spec().compile()
+def build_model(cfg, *, detailed=False):
+  model = robot_spec(detailed=detailed).compile()
   model.opt.timestep = cfg.timestep
   return model
 
@@ -96,8 +93,16 @@ def sensor_addresses(model, name):
   return range(int(sensor.adr[0]), int(sensor.adr[0] + sensor.dim[0]))
 
 
+def tendon_length_rates(model, cfg):
+  if not model.nuser_actuator:
+    return cfg.length_rate
+  # MJCF user[0] is the module's rated speed in m/s. Zero keeps the global limit.
+  rated = model.actuator_user[:, 0]
+  return np.where(rated > 0, np.minimum(rated, cfg.length_rate), cfg.length_rate)
+
+
 class TendonSensors(nn.Module):
-  def __init__(self, model, cfg):
+  def __init__(self, model, cfg, *, prefix="", standing_ctrl=None):
     super().__init__()
     self.cfg, self.nq, self.actuators = cfg, model.nq, model.nu
     self.imu_dim = 6 * len(IMUS)
@@ -106,7 +111,6 @@ class TendonSensors(nn.Module):
     self.tendon_names = tuple(
       model.tendon(int(i)).name for i in model.actuator_trnid[:, 0]
     )
-    low, high = model.actuator_ctrlrange.T
     for name, value in (
       (
         "imu",
@@ -114,31 +118,34 @@ class TendonSensors(nn.Module):
           i
           for body in IMUS
           for kind in ("acc", "gyro")
-          for i in sensor_addresses(model, body + kind)
+          for i in sensor_addresses(model, prefix + body + kind)
         ],
       ),
       ("tendons", model.actuator_trnid[:, 0].copy()),
     ):
       self.register_buffer(name, torch.as_tensor(value, dtype=torch.long))
-    from .episode import standing_configuration
-
-    rest = mujoco.MjData(model)
-    rest.qpos[:] = standing_configuration(model)
-    mujoco.mj_forward(model, rest)
-    half = (high - low) / 2
+    if standing_ctrl is None:
+      standing_ctrl = model.key("feet_down").ctrl
+    low, high = model.actuator_ctrlrange.T
+    mid, half = (low + high) / 2, (high - low) / 2
     kp = model.actuator_gainprm[:, 0]
     for name, value in (
-      ("mid", (low + high) / 2),
+      ("mid", mid),
       ("half_range", half),
-      (
-        "rest_length",
-        (rest.ten_length[model.actuator_trnid[:, 0]] - (low + high) / 2) / half,
-      ),
+      ("max_delta", tendon_length_rates(model, cfg) * cfg.dt / half),
+      ("rest_length", (np.asarray(standing_ctrl) - mid) / half),
       ("pull_range", -model.actuator_forcerange[:, 0] / (kp * half)),
       ("damping_offset", -model.actuator_biasprm[:, 2] / (kp * half)),
       ("imu_scale", np.tile((9.81, 9.81, 9.81, 10, 10, 10), len(IMUS))),
     ):
       self.register_buffer(name, torch.as_tensor(value.copy(), dtype=torch.float32))
+
+  def policy_buffers(self):
+    return {
+      "rest_length": self.rest_length,
+      "pull_range": self.pull_range,
+      "damping_offset": self.damping_offset,
+    }
 
   def normalize_lengths(self, length):
     return (length - self.mid) / self.half_range
@@ -149,11 +156,8 @@ class TendonSensors(nn.Module):
   def applied(self, action, previous, tendon_scale=1.0):
     # Bound the requested tendon lengths and the rate at which they can change.
     requested = (action.clamp(-1, 1) * tendon_scale).clamp(-1, 1)
-    delta = self.cfg.length_rate * self.cfg.dt / self.half_range
-    return (
-      previous
-      + (self.cfg.control_smoothing * (requested - previous)).clamp(-delta, delta)
-    ).clamp(-1, 1)
+    change = self.cfg.control_smoothing * (requested - previous)
+    return (previous + change.clamp(-self.max_delta, self.max_delta)).clamp(-1, 1)
 
   def measure(self, sensordata, tendon_length):
     imu = sensordata[..., self.imu] / self.imu_scale

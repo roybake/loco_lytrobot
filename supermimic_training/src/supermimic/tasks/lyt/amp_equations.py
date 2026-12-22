@@ -37,6 +37,8 @@ def task_reward(
   distal,
   walking_min=0.6,
   stance_cost=0.0,
+  starting=None,
+  first_step=None,
 ):
   """All vectors have trailing feature axes; world and previous feet are in metres."""
   old_world, old_action, old_air, old_lead, old_age, speed_history = previous
@@ -46,9 +48,11 @@ def task_reward(
   sigma = cfg.standing_velocity_tracking_sigma + weight * (
     cfg.forward_velocity_tracking_sigma - cfg.standing_velocity_tracking_sigma
   )
-  speed = xp.exp(
-    -((velocity_xy - target[..., None] * direction) ** 2).sum(axis=-1) / sigma**2
-  )
+  speed_error = ((velocity_xy - target[..., None] * direction) ** 2).sum(axis=-1)
+  if starting is not None:
+    # The first step tracks the recorded lateral transfer separately.
+    speed_error = xp.where(starting, (forward - target) ** 2, speed_error)
+  speed = xp.exp(-speed_error / sigma**2)
   progress = xp.where(
     target > 0,
     xp.clip(
@@ -89,7 +93,9 @@ def task_reward(
   support = stance_scores * contact
   support = xp.maximum(support[..., ::2], support[..., 1::2])
   if cycle_similarity is not None:
-    stance = weight * stance + (1 - weight) * xp.minimum(
+    # Keep the stance foot still without requiring both feet to stay planted at lift-off.
+    stance_weight = weight if starting is None else xp.where(starting, 1.0, weight)
+    stance = stance_weight * stance + (1 - stance_weight) * xp.minimum(
       support[..., 0], support[..., 1]
     )
     # At least one foot must support a walking robot, including on its first step.
@@ -124,6 +130,8 @@ def task_reward(
       step = weight * stability * xp.where(
         paired, 0.25 * landed + 0.25 * pair_score + 0.5 * gait_score, gait_score
       )
+      if starting is not None:
+        step = xp.where(starting, stability * first_step, step)
   delta = (applied - old_action) ** 2
   reward = (
     0.05

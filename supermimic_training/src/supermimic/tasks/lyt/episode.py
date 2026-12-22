@@ -14,6 +14,7 @@ PREVIOUS_X, PREVIOUS_Y, DISTANCE, TARGET_DISTANCE, PROGRESS_STEPS, STALLED = ran
   11, 17
 )
 SCHEDULE = 17
+TERRAIN_LAUNCH_SECONDS = 3.0
 
 
 def yaw_rotation(angle):
@@ -60,10 +61,26 @@ def limit_velocity(target, cfg):
   return torch.stack((speed, torch.zeros_like(speed), turn.clamp(-limit, limit)), -1)
 
 
+def launch_steps(cfg):
+  return math.ceil(TERRAIN_LAUNCH_SECONDS / cfg.dt)
+
+
 def slew_speed(speed, target, cfg):
   delta = cfg.acceleration * cfg.dt
   error = target - speed
-  return torch.where(error.abs() <= delta, target, speed + error.clamp(-delta, delta))
+  next_speed = torch.where(
+    error.abs() <= delta, target, speed + error.clamp(-delta, delta)
+  )
+  if cfg.terrain is None:
+    return next_speed
+  minimum = cfg.walking_speed[0]
+  # Command timing is external to the policy. acos has singular gradients at both ends.
+  phase = torch.acos(1 - 2 * (speed.detach() / minimum).clamp(0, 1)) / math.pi
+  phase = phase + 1 / launch_steps(cfg)
+  launch = 0.5 * minimum * (1 - torch.cos(math.pi * phase.clamp_max(1)))
+  return torch.where(
+    (speed < minimum) & (target > speed), torch.minimum(launch, target), next_speed
+  )
 
 
 def slew_velocity(current, target, cfg):
@@ -99,16 +116,7 @@ def ground_height(model, data, pose):
 
 
 def standing_configuration(model):
-  pose = model.qpos0.copy()
-  for kind, child, parent, coefficients in zip(
-    model.eq_type, model.eq_obj1id, model.eq_obj2id, model.eq_data, strict=True
-  ):
-    if kind == mujoco.mjtEq.mjEQ_JOINT and parent >= 0:
-      pose[model.jnt_qposadr[child]] = np.polynomial.polynomial.polyval(
-        pose[model.jnt_qposadr[parent]], coefficients[:5]
-      )
-  pose[2], _ = ground_height(model, mujoco.MjData(model), pose)
-  return pose
+  return model.key("feet_down").qpos.copy()
 
 
 class ReferenceEpisode:
@@ -242,8 +250,7 @@ class WalkingEpisode(ReferenceEpisode):
     self.standing = torch.tensor(standing, device=self.device, dtype=torch.float32)
     data = mujoco.MjData(model)
     root = model.body("pelvis").id
-    foot_bodies = [model.body(name).id for foot in FEET for name in foot]
-    points = model.body_geomadr[foot_bodies]
+    points = [model.geom(name).id for foot in FEET for name in foot]
     joints, rotations = self.cycle_joints.cpu().numpy(), self.cycle_quat.cpu().numpy()
     heights, feet, contacts, tendon_lengths = [], [], [], []
     for blend in np.linspace(0, 1, 61):

@@ -37,8 +37,7 @@ class WalkingReward(nn.Module):
       )
     ]
     foot_names = [name for foot in FEET for name in foot]
-    foot_bodies = [model.body(f"robot/{name}").id for name in foot_names]
-    points = model.body_geomadr[foot_bodies]
+    points = [model.geom(f"robot/{name}").id for name in foot_names]
     self.contact_slip = ContactSlip(env, points, terrain=terrain is not None)
     contact_addresses, force_addresses = [], []
     for name in foot_names:
@@ -80,11 +79,12 @@ class WalkingReward(nn.Module):
       "foot_indices": [TRACKED.index(name) for name in foot_names],
       "point_geoms": points,
       "point_offsets": model.geom_pos[points],
+      "contact_margin": model.geom_margin[points] + model.geom("robot/floor").margin,
       "contact_addresses": contact_addresses,
       "force_addresses": force_addresses,
       "nominal_mass": model.body_mass.copy(),
     }
-    float_fields = {"joint_weights", "point_offsets", "nominal_mass"}
+    float_fields = {"joint_weights", "point_offsets", "contact_margin", "nominal_mass"}
     for name, value in values.items():
       self.register_buffer(
         name,
@@ -111,7 +111,8 @@ class WalkingReward(nn.Module):
     values = env.sim.data.sensordata[:, self.contact_addresses].reshape(
       env.num_envs, 4, -1, 2
     )
-    return ((values[..., 0] > 0) & (values[..., 1] <= 0)).any(-1).float()
+    active = (values[..., 0] > 0) & (values[..., 1] < self.contact_margin[:, None])
+    return active.any(-1).float()
 
   def measure(self, env):
     robot = env.scene["robot"]

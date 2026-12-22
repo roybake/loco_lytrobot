@@ -1,17 +1,41 @@
 import mujoco
 import numpy as np
 import torch
-from mjlab.utils.lab_api.math import quat_mul
+import torch.nn.functional as F
+from mjlab.utils.lab_api.math import quat_apply, quat_mul
 from torch import nn
 
 from .config import ROOT
-from .episode import yaw_rotation
+from .episode import standing_configuration, yaw_rotation
+from .robot import FEET
+
+
+def standing_sole(model, spacing):
+  """Footprint radius and lowest mesh samples in the XML standing pose."""
+  data = mujoco.MjData(model)
+  data.qpos[:] = standing_configuration(model)
+  mujoco.mj_forward(model, data)
+  points = []
+  for name in sum(FEET, ()):
+    geom = model.geom(name).id
+    mesh = model.geom_dataid[geom]
+    start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+    vertices = model.mesh_vert[start : start + count]
+    rotation = data.geom_xmat[geom].reshape(3, 3)
+    points.append(vertices @ rotation.T + data.geom_xpos[geom])
+  points = np.concatenate(points)
+  points[:, :2] -= data.qpos[:2]
+  points[:, 2] -= points[:, 2].min()
+  radius = np.linalg.norm(points[:, :2], axis=1).max()
+  points = points[points[:, 2].argsort()]
+  cells = np.floor(points[:, :2] / spacing).astype(int)
+  return radius, points[np.unique(cells, axis=0, return_index=True)[1]]
 
 
 class TerrainGeometry(nn.Module):
   """The XML's heightfield and six frusta, shared by independent physics worlds."""
 
-  def __init__(self, cfg, device):
+  def __init__(self, cfg, device, robot_model):
     super().__init__()
     model = mujoco.MjModel.from_xml_path(str(ROOT / cfg.scene_path))
     data = mujoco.MjData(model)
@@ -42,7 +66,10 @@ class TerrainGeometry(nn.Module):
     if len(centers) != 6:
       raise ValueError("scene_terrain.xml must contain the six blue target frusta")
     self.goal_count = len(centers)
+    spacing = 2 * size[:2] / np.array([cols - 1, rows - 1])
+    radius, sole = standing_sole(robot_model, spacing / 2)
     for name, value in (
+      ("sole", sole),
       ("origin", model.geom_pos[floor]),
       ("extent", size[:2]),
       (
@@ -60,6 +87,21 @@ class TerrainGeometry(nn.Module):
       )
     if cfg.spawn_inset >= float(size[:2].min()):
       raise ValueError("Terrain spawn inset must fit inside the green rectangle")
+    # A level patch covering both feet permits any initial route heading.
+    x = torch.linspace(-1, 1, cols, device=device)
+    y = torch.linspace(-1, 1, rows, device=device)
+    local = torch.stack(torch.meshgrid(x, y, indexing="xy"), -1) * self.extent
+    xy = self.origin[:2] + local
+    height = self.height(xy)[None, None]
+    pad = tuple(np.ceil(radius / spacing[::-1]).astype(int).tolist())
+    kernel = tuple(2 * p + 1 for p in pad)
+    high = F.max_pool2d(height, kernel, stride=1, padding=pad)
+    low = -F.max_pool2d(-height, kernel, stride=1, padding=pad)
+    inside = (local.abs() <= self.extent - max(self.inset, radius)).all(-1)
+    starts = xy[inside & (high == low)[0, 0]]
+    if not len(starts):
+      raise ValueError("No level terrain patch fits the feet_down footprint")
+    self.register_buffer("standing_starts", starts)
 
   def _surfaces(self, xy):
     xy = torch.nan_to_num(xy, nan=0.0, posinf=1e6, neginf=-1e6)
@@ -111,9 +153,14 @@ class TerrainGeometry(nn.Module):
   def outside(self, xy):
     return ((xy - self.origin[:2]).abs() > self.extent).any(-1)
 
-  def sample_start(self, count):
+  def sample_start(self, count, moving=None):
+    starts = self.standing_starts
+    standing = starts[torch.randint(len(starts), (count,), device=starts.device)]
+    if moving is None:
+      return standing
     xy = 2 * torch.rand((count, 2), device=self.centers.device) - 1
-    return self.origin[:2] + xy * (self.extent - self.inset)
+    walking = self.origin[:2] + xy * (self.extent - self.inset)
+    return torch.where(moving[:, None], walking, standing)
 
   def sample_route(self, count):
     return torch.rand((count, self.goal_count), device=self.centers.device).argsort(-1)
@@ -127,8 +174,11 @@ class TerrainGeometry(nn.Module):
 
   def spawn_pose(self, standing, xy, target):
     pose = standing.expand(len(xy), -1).clone()
-    yaw = self.bearing(xy, target)
+    rotation = yaw_rotation(self.bearing(xy, target))
+    feet = self.sole.expand(len(xy), -1, -1)
+    feet = quat_apply(rotation[:, None].expand(-1, feet.shape[1], -1), feet)
     pose[:, :2] = xy
-    pose[:, 2] += self.height(xy)
-    pose[:, 3:7] = quat_mul(yaw_rotation(yaw), pose[:, 3:7])
+    lift = self.height(xy[:, None] + feet[..., :2]) - feet[..., 2]
+    pose[:, 2] += lift.amax(-1)
+    pose[:, 3:7] = quat_mul(rotation, pose[:, 3:7])
     return pose

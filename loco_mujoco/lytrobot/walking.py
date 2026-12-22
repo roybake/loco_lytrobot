@@ -8,8 +8,8 @@ from loco_mujoco.core.observations import ObservationType
 from loco_mujoco.core.reward import Reward
 from .amp_equations import task_reward
 from .components import LYTSensorHistory, LYTTerminal, SensorState, random_uniform, reference_at_phase
-from .contacts import contact_geometry, foot_force_ratio, foot_impact_penalty, reference_ground_distances
-from .motion import couple_reference_joints
+from .contacts import FOOT_GEOM_NAMES, contact_geometry, foot_force_ratio, foot_impact_penalty, reference_ground_distances
+from .footsteps import mesh_vertices
 
 
 SPEED_RANGE = (0.0, 1.4)
@@ -371,20 +371,17 @@ class WalkingRewardState:
 
 def initialize_walking_experts(env):
     """Prepare standing and speed transforms for AMP samples and episode resets."""
-    env.standing_qpos = env.model.qpos0.copy().astype(np.float32)
-    couple_reference_joints(env.model, env.standing_qpos)
     data = mujoco.MjData(env.model)
-    data.qpos[:] = env.standing_qpos
+    mujoco.mj_resetDataKeyframe(env.model, data, env.model.key("feet_down").id)
+    env.standing_qpos = data.qpos.astype(np.float32)
     mujoco.mj_forward(env.model, data)
     pelvis = env.model.body("pelvis").id
-    bodies = [env.model.body(f"{part}_{side}").id for side in ("r", "l") for part in ("foot", "toe")]
-    feet = (data.geom_xpos[env.model.body_geomadr[bodies]]-data.xpos[pelvis]) @ data.xmat[pelvis].reshape((3, 3))
+    geoms = [env.model.geom(name).id for name in FOOT_GEOM_NAMES]
+    feet = (data.geom_xpos[geoms]-data.xpos[pelvis]) @ data.xmat[pelvis].reshape((3, 3))
     env.turn_radius = float(np.max(np.linalg.norm(feet[:, :2], axis=1)))
     env.reference_audit["clips"][0]["standing_qpos"] = env.standing_qpos.tolist()
     if env.reference_config.get("recorded_commands", False):
         from .command_reference import prepare_command_reference
-        env.standing_qpos[2] -= reference_ground_distances(env, data).min()
-        env.reference_audit["clips"][0]["standing_qpos"] = env.standing_qpos.tolist()
         prepare_command_reference(env)
         return
     env.walking_reference_heights = walking_reference_height_table(env, np.asarray(env.th.traj.data.qpos))
@@ -444,18 +441,16 @@ class LYTWalkingReward(Reward):
         self.pelvis_id = env.model.body("pelvis").id
         self.foot_body_ids = np.asarray([env.model.body(f"{part}_{side}").id
                                          for side in ("r", "l") for part in ("foot", "toe")])
-        self.foot_geom_ids = env.model.body_geomadr[self.foot_body_ids].copy()
+        self.foot_geom_ids = np.array([env.model.geom(name).id for name in FOOT_GEOM_NAMES])
         if env.terrain_types == ["complex"]:
-            # Select the lowest sole vertex in each foot/toe body's axes;
-            # keep its geom-local coordinates for the live world transform.
+            # The standing foot and toe frames are tilted relative to the ground.
+            standing = mujoco.MjData(env.model)
+            mujoco.mj_kinematics(env.model, standing)
             sole_points = []
             for geom in self.foot_geom_ids:
-                mesh = env.model.geom_dataid[geom]
-                start, count = env.model.mesh_vertadr[mesh], env.model.mesh_vertnum[mesh]
-                vertices = env.model.mesh_vert[start:start+count]
-                rotation = np.empty(9)
-                mujoco.mju_quat2Mat(rotation, env.model.geom_quat[geom])
-                sole_points.append(vertices[np.argmin(vertices @ rotation.reshape(3, 3)[2])])
+                vertices = mesh_vertices(env.model, geom)
+                up = standing.geom_xmat[geom].reshape(3, 3)[2]
+                sole_points.append(vertices[np.argmin(vertices @ up)])
             self.sole_points = np.asarray(sole_points)
         self.distal_actions = np.asarray([i for i in range(env.model.nu) if "ankle" in env.model.actuator(i).name])
         # Sum the magnitudes before opposing actuator torques can cancel.

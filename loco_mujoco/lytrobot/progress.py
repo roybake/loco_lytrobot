@@ -10,10 +10,11 @@ import numpy as np
 
 class TrainingProgress:
     def __init__(self, tracker, output, batch, total_updates, interval=10, heartbeat_seconds=30,
-                 timestep_offset=0, average_window=20):
+                 timestep_offset=0, average_window=20, task_name=""):
         if interval < 1 or heartbeat_seconds <= 0 or average_window < 1:
             raise ValueError("Progress intervals must be positive")
         self.tracker, self.output = tracker, Path(output)
+        self.task_name = task_name
         self.batch, self.total_updates, self.interval = batch, total_updates, interval
         self.timestep_offset = int(timestep_offset)
         self.heartbeat_seconds = heartbeat_seconds
@@ -82,6 +83,6 @@ class TrainingProgress:
             total = sum(row[1] for row in self.recent)
             average = sum(row[0] for row in self.recent)/total if total else None
             reward_text = f"{average:.3f}" if average is not None else "等待完整回合"
-            print(f"[训练] PPO 更新 {update:,}/{self.total_updates:,}；"
-                  f"步数 {self.completed_timesteps:,}/{self.total_timesteps:,}；"
-                  f"平均回报 {reward_text}（最近 {len(self.recent)} 次更新）；耗时 {elapsed:.1f}s", flush=True)
+            print(f"[训练] {self.task_name} {update/self.total_updates:.1%} | 轮次 {update:,}/{self.total_updates:,} | "
+                  f"环境步数 {self.completed_timesteps:,}/{self.total_timesteps:,} | "
+                  f"平均回报 {reward_text}（最近 {len(self.recent)} 轮） | 耗时 {elapsed:.1f}s", flush=True)

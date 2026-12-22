@@ -155,7 +155,7 @@ def observation_contract(env):
                            +(["tendon_velocity"] if sensor.include_tendon_velocity else [])
                            +["previous_applied_action", "command"],
             "control_smoothing": controller.smoothing,
-            "max_length_rate_m_s": controller.max_length_rate,
+            "max_length_rate_m_s": controller.length_rates.tolist(),
             "dynamics": {
                 "integrator": int(env.model.opt.integrator),
                 "force_ranges": env.model.actuator_forcerange.tolist(),
@@ -284,6 +284,7 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
     print(f"[设备] JAX backend={jax.default_backend()}；"
           f"{', '.join(device.device_kind for device in devices)}", flush=True)
     env_params = OmegaConf.to_container(config.environment, resolve=True)
+    env_params["training"] = True
     env = (LYTRobot(**env_params, headless=True) if dry_run else
            MjxLYTRobot(**env_params, headless=True, n_envs=int(config.experiment.num_envs)))
     if not dry_run:
@@ -315,7 +316,7 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
             raise ValueError("Checkpoint network observation indices differ from the current environment")
     randomizer = env._domain_randomizer
     completed = int(saved_progress.get("completed_timesteps", 0)) if resume else 0
-    if env.course is not None:
+    if randomizer.ramp_steps is not None:
         randomizer.set_training_progress(completed, int(config.experiment.num_envs))
     OmegaConf.save(config, output / "config.yaml")
     save_audit(env.reference_audit, output / "reference_audit.json")
@@ -331,7 +332,9 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
     if env.student_policy:
         np.savez(output / "control_reference.npz", normalized_commands=env._reward_function.reference_tendon_commands)
     projected = [r["terrain"] for r in env.reference_audit["clips"] if r["projected"]]
-    print(f"{config.algorithm}: {contract['actor_dim']} actor inputs, {len(contract['actuator_names'])} tendon outputs, dt={env.dt}", flush=True)
+    task_name = "DeepMimic 上下楼梯" if config.algorithm == "deepmimic" else "AMP 行走"
+    print(f"[任务] {task_name} | 策略优化 PPO | 观测 {contract['actor_dim']} 维 | "
+          f"肌腱输出 {len(contract['actuator_names'])} 维 | 控制频率 {1/env.dt:g} Hz", flush=True)
     if projected:
         print(f"Reference projected to physical joint limits: {projected}; inspect {output / 'reference_audit.json'}", flush=True)
     if dry_run:
@@ -403,11 +406,12 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
         recent = deque(maxlen=average_window)
         progress = TrainingProgress(tracker, output, batch, total_updates,
                                     int(config.get("console_interval_updates", 10)),
-                                    timestep_offset=timestep_offset, average_window=average_window)
-        print(f"[计划] {config.experiment.num_envs} 个并行环境，每次 PPO 更新 {batch:,} 步；"
-              f"每 {config.checkpoint_updates} 次更新保存检查点", flush=True)
+                                    timestep_offset=timestep_offset, average_window=average_window,
+                                    task_name=task_name)
+        print(f"[计划] 共 {total_updates:,} 轮 | 每轮 {config.experiment.num_envs:,} 个环境 × "
+              f"{config.experiment.num_steps} 步 = {batch:,} 步 | 每 {config.checkpoint_updates} 轮保存检查点", flush=True)
         if tracker.run is not None:
-            print(f"[评估计划] 每 {evaluation_interval} 次 PPO 更新评估并录制 1080p、60 FPS 视频", flush=True)
+            print(f"[评估计划] 每 {evaluation_interval} 轮评估并录制 1080p、60 FPS 视频", flush=True)
         with progress:
             while completed_updates < total_updates:
                 first_update = completed_updates
@@ -457,7 +461,7 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                     executable_slot = slot
                     del function
                     print(f"[编译完成] 本次耗时 {time.monotonic()-compile_started:.1f}s", flush=True)
-                progress.set_phase(f"执行 {chunk} 次 PPO 更新，计算设备 {jax.default_backend()}")
+                progress.set_phase(f"{task_name} | 第 {first_update+1:,} 至 {first_update+chunk:,} 轮")
                 result = executable(*args)
                 state = jax.block_until_ready(result["agent_state"])
                 rollout_state = result["rollout_state"]
@@ -558,9 +562,10 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                             record[name] = weighted_mean(values, metrics.completed_episodes)
                         else:
                             record[name] = float(finite.mean()) if finite.size else None
+                    if randomizer.ramp_steps is not None:
+                        record["randomization_intensity"] = float(randomizer.intensity(completed_timesteps, np))
                     if config.algorithm == "amp":
                         if env.course is not None:
-                            record["randomization_intensity"] = float(randomizer.intensity(completed_timesteps, np))
                             record["route_completion_rate"] = weighted_mean(metrics.route_completion_rate,
                                                                             metrics.completed_episodes)
                         record["discriminator_policy"] = float(np.mean(np.asarray(metrics.discriminator_output_policy)))
@@ -569,7 +574,7 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                         record.update(ppo_breakdown(metrics))
                     stream.write(json.dumps(record) + "\n")
                 tracker.log_checkpoint(path, completed_timesteps)
-                print(f"{completed_timesteps:,}/{timestep_offset+total_updates*batch:,} steps; checkpoint {path}", flush=True)
+                print(f"[检查点] 第 {completed_updates:,} 轮 | 已完成 {completed_timesteps:,} 步 | {path}", flush=True)
                 if check is not None and check.get("passed"):
                     print(f"[课程] 阶段 {int(stage)+1} 达标："
                           f"episode_length={check.get('episode_length')}, "

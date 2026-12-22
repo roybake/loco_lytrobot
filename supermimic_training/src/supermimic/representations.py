@@ -343,7 +343,9 @@ class StateRepresentation(nn.Module, ABC):
       [torch.full((w,), h, device=device) for w, h in zip(widths, halves, strict=True)]
     )
 
-  def add_proprio_noise(self, obs: torch.Tensor) -> torch.Tensor:
+  def add_proprio_noise(
+    self, obs: torch.Tensor, sim_ctx: torch.Tensor | None = None
+  ) -> torch.Tensor:
     """Add per-dim uniform proprio jitter — the single noise site shared by the
     synthesized sensor and the real-sim / imagination history rings."""
     return obs + ((torch.rand_like(obs) * 2 - 1) * self._proprio_noise_bounds).detach()

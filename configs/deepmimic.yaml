@@ -6,13 +6,9 @@ environment:
   task: deepmimic
   reference:
     path: robot/reference_data/multimotion/stairs_supported.npz
-    # The clip's qpos origin sits 0.39 m short of the staircase in
-    # robot/MJCFmodel_stair.xml. The authoring project applies this shift on
-    # load; without it the stance foot lands inside the step blocks.
-    root_x_offset: -0.39
-    # Original clip timing and poses: no retiming, no joint-limit projection
-    # (loading fails instead if the clip ever leaves the model ranges).
-    clip_to_joint_limits: false
+    # Original -0.39 m plus the change in standing sole center (0.10957 - 0.06390 m).
+    root_x_offset: -0.3443
+    clip_to_joint_limits: true
   horizon: 2400         # original route is 22.775 s at 100 Hz
   rsi_probability: 0.9
   terminal: {}          # only falls/invalid physical states end learning episodes
@@ -32,10 +28,18 @@ environment:
       contact: 0.05       # fraction of feet whose ground contact matches the reference
       footstep: 0.05      # same-foot sole/landing intersection area divided by landing area
   randomization:
+    start_steps: 0
+    ramp_steps: 50000000
     mass_range: [0.95, 1.05]
     friction_range: [0.85, 1.15]
     damping_range: [0.95, 1.05]
     strength_range: [0.95, 1.05]
+    payload_mass_range: [0.0, 3.0]
+    gravity_range: [9.75, 9.85]
+    tendon_length_scale_range: [0.95, 1.05]
+    sheath_mu_range: [0.05, 0.10]
+    sheath_friction_limit_n: 10.0
+    action_noise_std: 0.01
     push_force: 10.0
 experiment:
   gamma: 0.99             # was 0.999: 1 s horizon instead of 10 s, keeps returns small
@@ -45,4 +49,4 @@ experiment:
   vf_clip_eps: 0.0        # disable PPO value clipping (0.2 absolute is meaningless at return scale >> 1)
   init_std: 0.1
   ent_coef: 0.0005
-  total_timesteps: 100000000
+  total_timesteps: 300000000

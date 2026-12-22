@@ -118,8 +118,8 @@ class EvaluationEpisode:
                 env, env._data, env._additional_carry, np))
             self.route_failed |= bool(env._terminal_state_handler.route_failed(
                 env, env._data, env._additional_carry, np))
-            self.up_complete |= bool(env._data.qpos[0] >= 3.716708815217782 and not self.absorbing)
-            self.down_complete |= bool(self.up_complete and env._data.qpos[0] >= 6.873168815217782
+            self.up_complete |= bool(env._data.qpos[0] >= env.platform_start and not self.absorbing)
+            self.down_complete |= bool(self.up_complete and env._data.qpos[0] >= env.stairs_end
                                        and not self.absorbing)
 
     def result(self, stop_reason=None):
@@ -274,7 +274,7 @@ def record_best_video(checkpoint, output, episodes=5, training_step=None):
         "LYTWalkingReward", "LYTReferenceWalkingReward")
     output.parent.mkdir(parents=True, exist_ok=True)
     env = LYTRobot(**env_config, policy_contract=saved_contract, headless=True)
-    if env.course is not None and training_step is not None:
+    if training_step is not None:
         env._domain_randomizer.set_training_progress(training_step, 0)
     results, best = [], None
     try:

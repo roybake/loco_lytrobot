@@ -50,6 +50,11 @@ class LytRandomization:
       device=env.device,
     )
     self.env_ids = torch.arange(env.num_envs, device=env.device)
+    # Replay samples environments uniformly. Keep one quarter nominal, one
+    # randomized without pushes, and half exposed to the full disturbance set.
+    group = self.env_ids % 4 if terrain is not None else torch.zeros_like(self.env_ids)
+    self.nominal = group == 3
+    self.allow_push = group < 2
     self.mass = torch.ones((env.num_envs, model.nbody), device=env.device)
     self.damping = torch.ones((env.num_envs, model.nv), device=env.device)
     self.strength = torch.ones((env.num_envs, model.nu), device=env.device)
@@ -68,7 +73,6 @@ class LytRandomization:
     self.gravity = torch.full_like(self.friction, -model.opt.gravity[2])
     self.delay_ms = torch.zeros_like(self.friction)
     self.delay_range = cfg.action_delay_ticks(env.physics_dt)
-    self.delay_ticks = torch.zeros_like(self.env_ids)
     self.episode_intensity = torch.zeros_like(self.friction)
     self.push_wait = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
     self.push_remaining = torch.zeros_like(self.push_wait)
@@ -79,10 +83,14 @@ class LytRandomization:
       [tuple(model.opt.gravity)] * env.num_envs, dtype=wp.vec3, device=env.device
     )
     self.gravity_vector = wp.to_torch(env.sim.wp_model.opt.gravity)
-    self.history_size = self.delay_range[1] + 1
-    self.history_offsets = (
-      torch.arange(1, self.control_history_steps + 1, device=env.device)
-      * env.cfg.decimation
+    substeps = env.cfg.decimation
+    self.history_size = math.ceil(self.delay_range[1] / substeps) + 1
+    self.history_offsets = torch.arange(
+      1, self.control_history_steps + 1, device=env.device
+    )
+    self.remaining_ticks = torch.arange(substeps - 1, -1, -1, device=env.device)[:, None]
+    self.delay_offsets = torch.zeros(
+      (substeps, env.num_envs), dtype=torch.long, device=env.device
     )
     self.control_history = torch.zeros(
       (self.history_size, env.num_envs, model.nu), device=env.device
@@ -100,6 +108,8 @@ class LytRandomization:
       (self.tendon_scale, cfg.tendon_length_scale_range),
       (self.delay_ms, (0.0, cfg.action_delay_ms_range[1])),
     )
+    if terrain is not None:
+      self.context_fields = ((self.episode_intensity, (0.0, 1.0)), *self.context_fields)
 
   def uniform(self, bounds, shape):
     return (
@@ -111,7 +121,8 @@ class LytRandomization:
 
   def reset(self, env_ids):
     n = len(env_ids)
-    intensity = self.intensity if self.enabled else 0.0
+    level = self.intensity if self.enabled else 0.0
+    intensity = level * ~self.nominal[env_ids, None]
     self.episode_intensity[env_ids] = intensity
     for values, bounds, nominal in (
       (self.mass, self.cfg.mass_range, 1.0),
@@ -131,15 +142,18 @@ class LytRandomization:
       values[env_ids] = nominal + intensity * (
         self.uniform(bounds, (n, values.shape[1])) - nominal
       )
-    ticks = (self.integer(self.delay_range, n) * intensity).round().long()
-    self.delay_ticks[env_ids] = ticks
+    ticks = (self.integer(self.delay_range, n) * intensity[:, 0]).round().long()
+    # At tick s of a D-tick command, read ceil((delay - s) / D) commands back.
+    self.delay_offsets[:, env_ids] = (
+      ticks + self.remaining_ticks
+    ) // self.env.cfg.decimation
     self.delay_ms[env_ids, 0] = ticks * (1000 * self.env.physics_dt)
     model = self.env.sim.model
     # A positive limit allocates the solver rows. The callback tightens each row
     # to its current path- and load-dependent bound before the solve.
     model.tendon_frictionloss[env_ids] = (
-      self.cfg.sheath_friction_limit_n
-      if intensity > 0 and self.cfg.sheath_mu_range[1] > 0 else 0.0
+      (intensity > 0) * self.cfg.sheath_friction_limit_n
+      if self.cfg.sheath_mu_range[1] > 0 else 0.0
     )
     model.body_mass[env_ids] = self.baseline["body_mass"] * self.mass[env_ids]
     model.body_mass[env_ids, self.root] += self.payload[env_ids, 0]
@@ -167,14 +181,16 @@ class LytRandomization:
     self.env.sim.data.xfrc_applied[env_ids] = 0
 
   def seed(self, env_ids, controls):
-    self.control_history[:, env_ids] = controls[env_ids]
+    self.control_history[:, env_ids] = controls
 
-  def delayed(self, controls):
-    self.control_history[self.history_index] = controls
-    indices = (self.history_index - self.delay_ticks) % self.history_size
-    delayed = self.control_history[indices, self.env_ids]
-    self.history_index = (self.history_index + 1) % self.history_size
-    return delayed
+  def substep_controls(self, controls):
+    index = self.history_index
+    self.control_history[index] = controls
+    self.history_index = (index + 1) % self.history_size
+    if not self.enabled or self.intensity == 0:
+      return None
+    indices = (index - self.delay_offsets) % self.history_size
+    return self.control_history[indices, self.env_ids]
 
   @property
   def control_history_steps(self):
@@ -191,13 +207,17 @@ class LytRandomization:
     if not self.enabled or self.intensity == 0:
       return
     active = self.push_remaining > 0
-    start = ~active & (self.push_wait <= 1)
+    ready = self.allow_push & ~active
+    if self.ground is not None:
+      ready &= self.episode_intensity[:, 0] > 0
+    start = ready & (self.push_wait <= 1)
     ids = start.nonzero().flatten()
     n = len(ids)
     direction = torch.randn((n, 3), device=self.env.device)
     direction /= direction.norm(dim=-1, keepdim=True).clamp_min(1e-6)
     magnitude = self.integer(self.cfg.push_force_range, n)
-    self.push_vector[ids] = direction * magnitude[:, None] * self.intensity
+    intensity = self.intensity if self.ground is None else self.episode_intensity[ids]
+    self.push_vector[ids] = direction * magnitude[:, None] * intensity
     self.push_body[ids] = self.push_bodies[
       torch.randint(len(self.push_bodies), (n,), device=self.env.device)
     ]
@@ -209,7 +229,7 @@ class LytRandomization:
       (active | start)[:, None], self.push_vector, 0.0
     )
     self.push_remaining.sub_(1).clamp_min_(0)
-    self.push_wait -= (~active & ~start).long()
+    self.push_wait -= (ready & ~start).long()
 
 
 class LytRandomizationSpec(SimContextSpec):

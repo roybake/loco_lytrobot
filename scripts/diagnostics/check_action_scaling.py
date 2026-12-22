@@ -3,7 +3,6 @@
 import json
 import numpy as np
 import onnxruntime as ort
-import mujoco
 from pathlib import Path
 from omegaconf import OmegaConf
 
@@ -16,21 +15,22 @@ metadata = session.get_modelmeta().custom_metadata_map
 config = OmegaConf.create(json.loads(metadata["config"]))
 
 # Load the robot model to get action ranges
+from loco_mujoco.lytrobot.components import standing_tendon_lengths
 from loco_mujoco.lytrobot.model import build_spec, ROBOT_ROOT
 robot_root = Path(config.environment.get("robot_dir", ROBOT_ROOT))
 spec = build_spec(config.environment.task,
-                 config.environment.get("collision", "box"),
+                 config.environment.collision,
                  config.environment.get("terrain"),
                  robot_root)
-model_xml = spec.to_xml()
-temp_model = mujoco.MjModel.from_xml_string(model_xml)
+temp_model = spec.compile()
 
-action_mean = (temp_model.actuator_ctrlrange[:, 0] + temp_model.actuator_ctrlrange[:, 1]) / 2
-action_delta = (temp_model.actuator_ctrlrange[:, 1] - temp_model.actuator_ctrlrange[:, 0]) / 2
+rest = temp_model.key("feet_down").ctrl
+low, high = temp_model.actuator_ctrlrange.T
+scale = np.stack((rest - low, high - rest))
 
 print("Action denormalization parameters:")
-print(f"Mean: {action_mean}")
-print(f"Delta: {action_delta}")
+print(f"Standing lengths: {rest}")
+print(f"Shortening and extension ranges: {scale}")
 print(f"Range: [{temp_model.actuator_ctrlrange[:, 0]}, {temp_model.actuator_ctrlrange[:, 1]}]")
 
 # Test with a dummy observation
@@ -50,7 +50,7 @@ print(f"\nNormalized actions (should be in [-1, 1]): {normalized_actions}")
 print(f"Min: {normalized_actions.min():.4f}, Max: {normalized_actions.max():.4f}")
 
 # Denormalize
-denormalized_actions = action_mean + np.clip(normalized_actions, -1, 1) * action_delta
+denormalized_actions = standing_tendon_lengths(np.clip(normalized_actions, -1, 1), rest, scale)
 
 print(f"\nDenormalized actions: {denormalized_actions}")
 print(f"Min: {denormalized_actions.min():.4f}, Max: {denormalized_actions.max():.4f}")

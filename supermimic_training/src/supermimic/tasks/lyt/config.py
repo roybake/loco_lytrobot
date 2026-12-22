@@ -206,7 +206,7 @@ class CommandRewardConfig:
   torque_penalty_coef: float = 0.0004
   action_rate_penalty_coef: float = 0.02
   distal_action_rate_penalty_coef: float = 0.0
-  foot_impact_penalty_coef: float = 0.0
+  foot_impact_penalty_coef: float = 0.005
   fall_penalty: float = 10.0
   min_landing_fraction: float = 0.7
 
@@ -312,7 +312,10 @@ class RobotConfig:
 
   @classmethod
   def from_saved(cls, settings):
-    return cls(**settings)
+    reward = settings["reward"] | {
+      "foot_impact_penalty_coef": CommandRewardConfig.foot_impact_penalty_coef
+    }
+    return cls(**(settings | {"reward": reward}))
 
   @classmethod
   def for_evaluation(cls, settings):

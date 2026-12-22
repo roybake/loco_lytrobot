@@ -38,7 +38,7 @@ def align_root_to_support(model, poses, dt):
     mujoco.mj_collision(model, data)
     speeds, count_per_geom = np.zeros((4, 2)), np.zeros(4)
     for contact in data.contact:
-      if contact.dist > 0 or floor not in contact.geom:
+      if contact.dist >= contact.includemargin or floor not in contact.geom:
         continue
       geom = int(contact.geom[1] if contact.geom[0] == floor else contact.geom[0])
       if geom not in geoms:
@@ -136,6 +136,9 @@ def resample_clip(model, names, poses, velocities, hz, dt, *, include_endpoint=T
       v[:, model.jnt_dofadr[joint]] = velocities[:, 5 + column]
     elif not name.startswith("mtp_angle_"):
       raise ValueError(f"Reference is missing joint {name}")
+  for side in ("r", "l"):
+    q[:, model.joint(f"hip_flexion_{side}").qposadr[0]] += 0.08
+    q[:, model.joint(f"ankle_angle_{side}").qposadr[0]] -= 0.028
   times = np.arange(len(q)) / hz
   count = (
     np.ceil(times[-1] / dt - 1e-9)
@@ -146,11 +149,6 @@ def resample_clip(model, names, poses, velocities, hz, dt, *, include_endpoint=T
   rotations = Rotation.from_quat(q[:, [4, 5, 6, 3]])
   q = interp1d(times, q, axis=0)(ticks)
   q[:, 3:7] = Slerp(times, rotations)(ticks).as_quat()[:, [3, 0, 1, 2]]
-  for joint in np.flatnonzero(model.jnt_limited):
-    values = q[:, model.jnt_qposadr[joint]]
-    low, high = model.jnt_range[joint]
-    if ((values < low - 1e-5) | (values > high + 1e-5)).any():
-      raise ValueError(f"Reference exceeds physical limits: {model.joint(joint).name}")
   for kind, child, parent, coefficients in zip(
     model.eq_type, model.eq_obj1id, model.eq_obj2id, model.eq_data, strict=True
   ):
@@ -158,6 +156,14 @@ def resample_clip(model, names, poses, velocities, hz, dt, *, include_endpoint=T
       q[:, model.jnt_qposadr[child]] = np.polynomial.polynomial.polyval(
         q[:, model.jnt_qposadr[parent]], coefficients[:5]
       )
+  for joint in np.flatnonzero(model.jnt_limited):
+    values = q[:, model.jnt_qposadr[joint]]
+    low, high = model.jnt_range[joint]
+    if ((values < low - 1e-5) | (values > high + 1e-5)).any():
+      raise ValueError(f"Reference exceeds physical limits: {model.joint(joint).name}")
+  data = mujoco.MjData(model)
+  for pose in q:
+    pose[2], _ = ground_height(model, data, pose)
   source_velocity = interp1d(times, v, axis=0)(ticks)
   v = np.empty((len(q), model.nv))
   for index in range(len(q)):

@@ -4,7 +4,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.signal import savgol_filter
 from scipy.spatial.transform import Rotation
 
-from .robot import FEET
+from .robot import FEET, tendon_length_rates
 
 
 def spans(mask):
@@ -119,7 +119,7 @@ def audit_turn(model, cfg, qpos, qvel, controls, initial_control, warmstart, dir
   weight = -model.opt.gravity[2] * model.body_mass.sum()
   previous = np.vstack((initial_control, controls[:-1]))
   low, high = model.actuator_ctrlrange.T
-  rate = cfg.length_rate * cfg.dt
+  rate = tendon_length_rates(model, cfg) * cfg.dt
   min_control = previous + np.maximum(cfg.control_smoothing * (low - previous), -rate)
   max_control = previous + np.minimum(cfg.control_smoothing * (high - previous), rate)
   control_violation = max(

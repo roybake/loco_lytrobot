@@ -44,7 +44,7 @@ TORCHINDUCTOR_COMPILE_THREADS=4 uv run --locked python train_terrain.py
 cd /home/yeah/code/loco-mujoco/supermimic_training
 # 自动评估
 uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
-  "supermimic_training/runs/1206-23:01/best.onnx" \
+  "supermimic_training/runs/1206-23:01/latest.pt" \
   --viewer
 
 uv run --locked --project supermimic_training python supermimic_training/evaluate.py \
@@ -54,11 +54,11 @@ uv run --locked --project supermimic_training python supermimic_training/evaluat
 
 ```bash 复杂地形
 cd /home/yeah/code/loco-mujoco/supermimic_training
-uv run --locked python evaluate.py "terrain_runs/1214-17:04/best.pt" --keyboard
+uv run --locked python evaluate.py "terrain_runs/1222-09:19/latest.pt" --keyboard --domain-randomization
 ```
 ```bash 在不同地形上测试
 cd /home/yeah/code/loco-mujoco/supermimic_training
-uv run --locked python evaluate.py "terrain_runs/1214-17:04/best.pt" --keyboard --slop --domain-randomization
+uv run --locked python evaluate.py "terrain_runs/1215-15:11/best_full.onnx" --keyboard --rough --domain-randomization
 ```
 ## 转身、变速与停车站立：0–1.0 m/s
 
@@ -218,7 +218,7 @@ cd /home/yeah/code/loco-mujoco
 
 ```bash
 cd /home/yeah/code/loco-mujoco
-.venv/bin/python scripts/train.py
+.venv/bin/python scripts/train.py --config deepmimic
 ```
 
 ### 从最新检查点恢复训练
@@ -230,7 +230,7 @@ cd /home/yeah/code/loco-mujoco
 
 ```bash
 cd /home/yeah/code/loco-mujoco
-JAX_PLATFORMS=cpu .venv/bin/python scripts/evaluate.py runs/stairs/1019-16:13/best.onnx --episodes 3 --output runs/stairs/evaluation.json
+JAX_PLATFORMS=cpu .venv/bin/python scripts/evaluate.py runs/stairs/1218-12:19/best.onnx --episodes 3 --output runs/stairs/evaluation.json
 ```
 ### 随机扰动测试
 

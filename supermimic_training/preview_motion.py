@@ -37,7 +37,7 @@ def load_motions(cfg):
 
 
 def preview(cfg, motions, index):
-  model = build_model(cfg)
+  model = build_model(cfg, detailed=True)
   data = mujoco.MjData(model)
   keys = queue.SimpleQueue()
   elapsed, rate, paused = 0.0, 1.0, False

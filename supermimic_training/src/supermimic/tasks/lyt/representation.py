@@ -76,6 +76,9 @@ class LytRepresentation(GenCoordRepresentation):
     self.sim_context = sim_context
     context = sim_context.find("domain_randomization")
     randomization = env.action_manager.get_term("tendons").randomization
+    if self.episode.cfg.terrain is not None:
+      self.live_intensity = randomization.episode_intensity
+      self.intensity_column = slice(context.start, context.start + 1)
     tendon_offset = sum(
       values.shape[1] for values, _ in randomization.context_fields[:-2]
     )
@@ -166,6 +169,21 @@ class LytRepresentation(GenCoordRepresentation):
   def proprio_noise_bounds(self, num_actions, device):
     return torch.zeros(self.frame_dim, device=device)
 
+  def add_proprio_noise(self, obs, sim_ctx=None):
+    if self.episode.cfg.terrain is None:
+      return super().add_proprio_noise(obs)
+    # Replay batches mix episodes. Use each sample's stored intensity for
+    # both its sensor history and the subsequent world-model rollout.
+    intensity = (
+      self.live_intensity
+      if sim_ctx is None
+      else self.sim_context.denormalize(sim_ctx, self.intensity_column)
+    )
+    if obs.ndim == 3:
+      intensity = intensity[:, None]
+    bound = intensity * self.episode.cfg.normalized_noise_std
+    return obs + (torch.rand_like(obs) * 2 - 1) * bound
+
   def compute_actor_sensor(
     self,
     rep_state,
@@ -179,7 +197,7 @@ class LytRepresentation(GenCoordRepresentation):
     obs = (
       rep_state[..., self.sensor_offset :] if sim_actor_obs is None else sim_actor_obs
     )
-    return self.add_proprio_noise(obs) if noisy else obs
+    return self.add_proprio_noise(obs, sim_ctx) if noisy else obs
 
   def compute_wm_obs(self, rep_state, aux_state, joint_state, sim_ctx):
     return rep_state[..., self.sensor_offset :]

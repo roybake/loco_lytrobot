@@ -38,7 +38,6 @@ class ReferenceWalkingController(nn.Module):
         self.walking = contract["walking_commands"]
         self.dt = contract["dt"]
         self.smoothing = contract["control_smoothing"]
-        self.max_length_rate = contract["max_length_rate_m_s"]
         self.use_tendon_velocity = contract["include_tendon_velocity"]
         self.velocity_scale = contract["tendon_velocity_scale"]
         self.velocity_alpha = contract["tendon_velocity_filter_alpha"]
@@ -49,6 +48,7 @@ class ReferenceWalkingController(nn.Module):
         self.state_dim = 6+3*self.nu+self.history_steps*self.frame_dim
         for name, value in (
                 ("low", low), ("high", high), ("reference", reference),
+                ("length_rates", contract["max_length_rate_m_s"]),
                 ("residual_scale", contract["residual_scale_m"]), ("stop_phases", self.walking["stop_phases"])):
             self.register_buffer(name, torch.tensor(value, dtype=torch.float32))
 
@@ -98,7 +98,7 @@ class ReferenceWalkingController(nn.Module):
         residue = self.actor(history.flatten())
         baseline = command[-self.nu:]*half+mid
         request = torch.clamp((baseline+residue*self.residual_scale-mid)/half, -1, 1)
-        applied = filter_tendon_action(request, applied, self.smoothing, self.max_length_rate, dt, half, _ops)
+        applied = filter_tendon_action(request, applied, self.smoothing, self.length_rates, dt, half, _ops)
 
         phase = (phase+step) % frames
         if walking["walk_transition_enabled"]:

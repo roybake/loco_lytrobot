@@ -4,7 +4,7 @@ import numpy as np
 from flax import struct
 
 from loco_mujoco.core.reward import Reward
-from .contacts import contact_geometry, foot_force_ratio, foot_impact_penalty
+from .contacts import FOOT_GEOM_NAMES, contact_geometry, foot_force_ratio, foot_impact_penalty
 
 
 @struct.dataclass
@@ -79,11 +79,8 @@ class LYTReferenceReward(Reward):
         self.distal_indices = np.asarray([i for i, name in enumerate(names)
                                          if any(part in name for part in ("ankle", "subtalar", "mtp"))])
         self.pelvis_id = env.model.body("pelvis").id
-        self.foot_body_ids = np.asarray([env.model.body(name).id
-                                        for name in ("foot_r", "toe_r", "foot_l", "toe_l")])
-        # Original mesh centers define the same four tracking points as Teacher.
-        # Ground contacts use the actual colliders of those bodies, including boxes.
-        self.point_geom_ids = env.model.body_geomadr[self.foot_body_ids].copy()
+        self.foot_body_ids = np.asarray([env.model.body(name).id for name in FOOT_GEOM_NAMES])
+        self.point_geom_ids = np.asarray([env.model.geom(name).id for name in FOOT_GEOM_NAMES])
         actuator_names = [env.model.actuator(i).name for i in range(env.model.nu)]
         self.side_actions = [np.asarray([i for i, name in enumerate(actuator_names) if f"_{side}" in name])
                              for side in ("r", "l")]

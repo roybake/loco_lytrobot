@@ -12,12 +12,12 @@ from loco_mujoco.core.observations import StatefulObservation, ObservationType
 from loco_mujoco.core.utils import info_property
 from loco_mujoco.trajectory import TrajectoryTransitions
 from .components import LYTSensorHistory, ground_contacts, motion_tracking_errors
-from .contacts import init_contact_indices, reference_ground_contacts, reference_ground_distances
+from .contacts import FOOT_GEOM_NAMES, init_contact_indices, reference_ground_contacts, reference_ground_distances
 from .model import (build_spec, surface_height, heightfield_surfaces, LANE_Y,
-                    MODEL_FILES, TERRAIN_FILES, PROJECT_ROOT, ROBOT_ROOT)
+                    STAIR_SCENE, TERRAIN_FILES, PROJECT_ROOT, ROBOT_ROOT)
 from .motion import make_trajectory, load_clip
 from .command_terrain import TerrainCourse
-from .footsteps import (sole_corners, tread_contacts, reference_footsteps,
+from .footsteps import (stair_surfaces, sole_offsets, sole_corners, tread_contacts, reference_footsteps,
                         footstep_observation)
 from .feasibility import audit_dynamics
 from .reference_reward import LYTReferenceReward
@@ -317,9 +317,9 @@ class LYTRobot(LocoEnv):
 
     def __init__(self, task="amp", reference=None, sensors=None, control=None,
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
-                 fixed_start=False, collision="box", target_speed=0.8, robot_dir=None,
+                 fixed_start=False, collision="mesh", target_speed=0.8, robot_dir=None,
                  timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, terminal=None,
-                 student_policy=False, walking_commands=None, policy_contract=None, **kwargs):
+                 student_policy=False, walking_commands=None, policy_contract=None, training=False, **kwargs):
         self.task, self.target_speed = task, target_speed
         self.reference_walking_contract = None
         if kwargs.get("reward_type") == "LYTReferenceWalkingReward":
@@ -406,12 +406,10 @@ class LYTRobot(LocoEnv):
             float(reference.get("joint_velocity_noise_std", 0.0)))
         if not np.isfinite(self.reference_noise).all() or min(self.reference_noise) < 0:
             raise ValueError("Reference joint position/velocity noise must be finite and nonnegative")
-        if task == "deepmimic" and collision != "box":
-            raise ValueError("Stair landing areas require collision=box to define the robot soles")
         if "path" in reference and not Path(reference["path"]).is_absolute():
             reference["path"] = str(PROJECT_ROOT / reference["path"])
         robot_root = Path(robot_dir).resolve() if robot_dir else ROBOT_ROOT
-        spec = build_spec(task, collision, terrain, robot_root)
+        spec = build_spec(task, collision, terrain, robot_root, training=training)
         sensor_type = (LYTWalkingSensors if self.walking_commands is not None else
                        LYTStudentSensors if student_policy else LYTSensorHistory)
         if self.reference_walking_contract is not None:
@@ -486,11 +484,7 @@ class LYTRobot(LocoEnv):
         self.foot_body_ids = np.array([self.model.body("foot_r").id, self.model.body("foot_l").id])
         self.foot_contact_body_ids = np.array([[self.model.body(f"{part}_{side}").id
                                                 for part in ("foot", "toe")] for side in ("r", "l")])
-        self.foot_geom_ids = np.array([self.model.geom("foot_r").id, self.model.geom("foot_l").id])
         self.ground_geom_ids = np.flatnonzero(self.model.geom_bodyid == 0)
-        self.foot_sole_corners = (np.array([[-1, -1, -1], [1, -1, -1],
-                                           [1, 1, -1], [-1, 1, -1]])[None]
-                                  * self.model.geom_size[self.foot_geom_ids, None])
         self.reference_feet = np.empty((len(trajectory.data.qpos), 2, 3), dtype=np.float32)
         contact_labels = self.reference_audit["clips"][0]["foot_contact"]
         self.reference_contacts = np.asarray(contact_labels, dtype=bool) if contact_labels is not None else None
@@ -510,11 +504,14 @@ class LYTRobot(LocoEnv):
             self.reference_contacts = np.asarray(contacts, dtype=bool)
             self.reference_audit["clips"][0]["foot_contact"] = self.reference_contacts.tolist()
         if task == "deepmimic":
+            self.foot_geom_ids = np.array([self.model.geom(name).id for name in FOOT_GEOM_NAMES]).reshape(2, 2)
+            self.foot_sole_corners = sole_offsets(self.model, self.foot_geom_ids)
             tables = reference_tables(self, np.asarray(trajectory.data.qpos),
                                      np.asarray(trajectory.data.qvel))
             corners = tables["corners"]
             self.reference_feet = tables["feet"]
             self.reference_contacts = tables["contacts"]
+            self.reference_audit["clips"][0]["foot_contact"] = self.reference_contacts.tolist()
             self.reference_tendon_commands = tables["tendon_commands"]
             (self.reference_footsteps, self.reference_footstep_supports,
              self.reference_footstep_frames) = reference_footsteps(corners, tables["supports"],
@@ -538,11 +535,11 @@ class LYTRobot(LocoEnv):
                         f"{self.reference_dynamics['violations']}. Regenerate the clip with "
                         "python -m loco_mujoco.lytrobot.repair, or set "
                         "reference.dynamics_audit.strict=false to train on it knowingly.")
-        self.stair_geoms = [(g.pos[0]-g.size[0], g.pos[0]+g.size[0], g.pos[2]+g.size[2])
-                            for g in spec.worldbody.geoms
-                            if task == "deepmimic" and g.type == mujoco.mjtGeom.mjGEOM_BOX]
+        self.stair_geoms = stair_surfaces(self.model)
         if task == "deepmimic":
-            self.reference_audit["terrain_sources"] = [str(robot_root / MODEL_FILES[task])]
+            self.platform_start = max(self.stair_geoms, key=lambda step: step[2])[0]
+            self.stairs_end = self.stair_geoms[-1][1]
+            self.reference_audit["terrain_sources"] = [str(robot_root / STAIR_SCENE)]
         else:
             self.reference_audit["terrain_sources"] = [str(Path(self.terrain_config.get("files", {}).get(
                 kind, robot_root / "terrains" / TERRAIN_FILES[kind])).resolve())
@@ -575,7 +572,7 @@ class LYTRobot(LocoEnv):
 
     @info_property
     def foot_geom_names(self):
-        return ["foot_r", "foot_l"]
+        return list(FOOT_GEOM_NAMES)
 
     @info_property
     def goal_visualization_arrow_offset(self):

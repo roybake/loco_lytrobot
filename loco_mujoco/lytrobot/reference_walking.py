@@ -6,7 +6,6 @@ from flax import struct
 from loco_mujoco.core.observations import ObservationType
 from .components import reference_at_phase
 from .contacts import reference_ground_distances
-from .motion import couple_reference_joints
 from .reference_reward import LYTReferenceReward, ReferenceRewardState
 from .walking import (LYTWalkingSensors, STANDING_TRANSITION_SPEED, walking_gait_speed,
                       walking_phase_rate, walking_reference_command, walking_reference_pose,
@@ -126,20 +125,15 @@ class LYTReferenceWalkingReward(LYTReferenceReward):
             centers.append((start+(length-1)/2) % len(both))
         env.walking_stop_phases = np.asarray(centers, dtype=np.float32)
         start_phase = int(round(centers[0]))
-        # Start the gait at double support rather than a single-support stride.
-        # The straight-leg model qpos0 remains the standing pose because an
-        # averaged gait frame is toe-down and is not a stable flat-foot stance.
         data = mujoco.MjData(env.model)
-        env.standing_qpos = env.model.qpos0.copy().astype(np.float32)
-        couple_reference_joints(env.model, env.standing_qpos)
+        mujoco.mj_resetDataKeyframe(env.model, data, env.model.key("feet_down").id)
+        env.standing_qpos = data.qpos.astype(np.float32)
         env.walk_transition_enabled = bool(env.reference_walking_contract.get("walk_transition_enabled", True))
-        data.qpos[:] = env.standing_qpos
         mujoco.mj_forward(env.model, data)
         env.walking_start_phase = start_phase
         self.standing_feet, _ = self.foot_positions(data)
         env.turn_radius = float(np.max(np.linalg.norm(self.standing_feet[:, :2], axis=1)))
-        env.standing_tendon_commands = np.clip(
-            data.actuator_length, *env.model.actuator_ctrlrange.T).astype(np.float32)
+        env.standing_tendon_commands = data.ctrl.astype(np.float32)
         env.reference_audit["clips"][0]["walking_start_phase"] = start_phase
         env.reference_audit["clips"][0]["standing_qpos"] = env.standing_qpos.tolist()
         # One pose source for tendon lengths, foot positions and support labels.

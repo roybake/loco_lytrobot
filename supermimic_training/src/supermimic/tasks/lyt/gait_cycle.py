@@ -15,6 +15,11 @@ PHASE_BINS = 100
 MIDSTANCE_WIDTH = 0.05  # metres fore/aft of the pelvis
 MIDSTANCE_KNEE_TOL_DEG = 3.0
 KNEE_RATE_WINDOW_S = 0.1
+START_FOOT_TOLERANCE_M = 0.01
+
+
+def first_step_distance(cfg):
+  return 0.25 * step_length(cfg.walking_speed[0])
 
 
 def midstance_weight(foot_x, support):

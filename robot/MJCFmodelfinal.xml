@@ -1,531 +1,619 @@
-<!--Created by Kaixun Zhu, Pengzhan Zhu, He Li-->
-<mujoco model="Standlet2">
-  <compiler angle="radian"/>
-  <include file="scene.xml"/>
-  <option integrator="implicitfast"/>
+<!-- Plan1 Zero | Based on LYTrobotV2 by Kaixun Zhu, Pengzhan Zhu, He Li. -->
+<mujoco model="Plan1_Zero">
+  <option integrator="implicitfast" />
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0" />
+    <rgba haze="0.871 0.616 0.4 0.5" />
+    <global azimuth="-130" elevation="-20" />
+  </visual>
   <asset>
-    <mesh name="pelvis" file="pelvis.STL"/>
-    <mesh name="femur_r" file="femur_r.STL"/>
-    <mesh name="tibia_r" file="tibia_r.STL"/>
-    <mesh name="patella_r" file="patella_r.STL"/>
-    <mesh name="talus_r" file="talus_r.STL"/>
-    <mesh name="foot_r" file="foot_r.STL"/>
-    <mesh name="toe_r" file="toe_r.STL"/>
-    <mesh name="femur_l" file="femur_l.STL"/>
-    <mesh name="tibia_l" file="tibia_l.STL"/>
-    <mesh name="patella_l" file="patella_l.STL"/>
-    <mesh name="talus_l" file="talus_l.STL"/>
-    <mesh name="foot_l" file="foot_l.STL"/>
-    <mesh name="toe_l" file="toe_l.STL"/>
+    <texture builtin="gradient" height="3072" rgb1="0.5 0.72 0.95" rgb2="0.85 0.92 1" type="skybox" width="512" />
+    <texture name="texplane" type="2d" builtin="checker" rgb1="0.2 0.19 0.2" rgb2="0.1 0.11 0.11" width="50" height="50" />
+    <material name="MatPlane" reflectance="0.75" texture="texplane" texrepeat="4 4" texuniform="true" />
+    <mesh name="part_003" file="visual/part_003.stl" inertia="shell" />
+    <mesh name="part_007" file="visual/part_007.stl" inertia="shell" />
+    <mesh name="part_009" file="visual/part_009.stl" inertia="shell" />
+    <mesh name="part_013" file="visual/part_013.stl" inertia="shell" />
+    <mesh name="part_014" file="visual/part_014.stl" inertia="shell" />
+    <mesh name="part_015" file="visual/part_015.stl" inertia="shell" />
+    <mesh name="part_016" file="visual/part_016.obj" inertia="shell" />
+    <mesh name="part_017" file="visual/part_017.obj" inertia="shell" />
+    <mesh name="part_018" file="visual/part_018.stl" inertia="shell" />
+    <mesh name="part_020" file="visual/part_020.stl" inertia="shell" />
+    <mesh name="part_021" file="visual/part_021.stl" inertia="shell" />
+    <mesh name="part_022" file="visual/part_022.stl" inertia="shell" />
+    <mesh name="part_023" file="visual/part_023.obj" inertia="shell" />
+    <mesh name="part_024" file="visual/part_024.obj" inertia="shell" />
+    <mesh name="part_027" file="visual/part_027.stl" inertia="shell" />
+    <mesh name="part_028" file="visual/part_028.stl" inertia="shell" />
+    <mesh name="part_029" file="visual/part_029.stl" inertia="shell" />
+    <mesh name="part_030" file="visual/part_030.stl" inertia="shell" />
+    <mesh name="part_031" file="visual/part_031.stl" inertia="shell" />
+    <mesh name="part_032" file="visual/part_032.stl" inertia="shell" />
+    <mesh name="part_033" file="visual/part_033.stl" inertia="shell" />
+    <mesh name="part_034" file="visual/part_034.stl" inertia="shell" />
+    <mesh name="part_036" file="visual/part_036.stl" inertia="shell" />
+    <mesh name="part_038" file="visual/part_038.stl" inertia="shell" />
+    <mesh name="part_039" file="visual/part_039.stl" inertia="shell" />
+    <mesh name="part_041" file="visual/part_041.stl" inertia="shell" />
+    <mesh name="part_042" file="visual/part_042.stl" inertia="shell" />
+    <mesh name="part_043" file="visual/part_043.stl" inertia="shell" />
+    <mesh name="part_046" file="visual/part_046.stl" inertia="shell" />
+    <mesh name="part_047" file="visual/part_047.stl" inertia="shell" />
+    <mesh name="part_048" file="visual/part_048.stl" inertia="shell" />
+    <mesh name="part_049" file="visual/part_049.stl" inertia="shell" />
+    <mesh name="part_117" file="visual/part_117.stl" inertia="shell" />
+    <mesh name="part_118" file="visual/part_118.obj" inertia="shell" />
+    <mesh name="part_126" file="visual/part_126.stl" inertia="shell" />
+    <mesh name="part_127" file="visual/part_127.stl" inertia="shell" />
+    <mesh name="part_129" file="visual/part_129.stl" inertia="shell" />
+    <mesh name="part_130" file="visual/part_130.stl" inertia="shell" />
+    <mesh name="part_132" file="visual/part_132.stl" inertia="shell" />
+    <mesh name="pelvis" file="collision/pelvis.stl" inertia="convex" />
+    <mesh name="femur_r" file="collision/femur_r.stl" inertia="convex" />
+    <mesh name="femur_l" file="collision/femur_l.stl" inertia="convex" />
+    <mesh name="tibia_r" file="collision/tibia_r.stl" inertia="convex" />
+    <mesh name="tibia_l" file="collision/tibia_l.stl" inertia="convex" />
+    <mesh name="patella_r" file="collision/patella_r.stl" inertia="convex" />
+    <mesh name="patella_l" file="collision/patella_l.stl" inertia="convex" />
+    <mesh name="talus_r" file="collision/talus_r.stl" inertia="convex" />
+    <mesh name="talus_l" file="collision/talus_l.stl" inertia="convex" />
+    <mesh name="foot_r" file="collision/foot_r.stl" inertia="convex" />
+    <mesh name="foot_l" file="collision/foot_l.stl" inertia="convex" />
+    <mesh name="toe_r" file="collision/toe_r.stl" inertia="convex" />
+    <mesh name="toe_l" file="collision/toe_l.stl" inertia="convex" />
   </asset>
-  <compiler inertiafromgeom="true" angle="radian" balanceinertia="true" >
-    <lengthrange inttotal="50" useexisting="true"></lengthrange>
+  <compiler inertiafromgeom="false" angle="radian" balanceinertia="false">
+    <lengthrange inttotal="50" useexisting="true" />
   </compiler>
   <default>
-    <joint limited="true" damping="1" armature="0.01" stiffness="1.5"></joint>
-    <geom rgba="0.8 0.6 .4 1" margin="0.001" condim="1" group="0"></geom>
-    <site size="0.003" rgba="1 0 0 0.2"></site>
-    <tendon width="0.003" rgba=".95 .3 .3 1" limited="false"></tendon>
-    <motor ctrllimited="true" ctrlrange="-1.0 1.0"/>
+    <joint limited="true" damping="1" armature="0.01" stiffness="1.5" />
+    <geom rgba="0.8 0.6 .4 1" margin="0.001" condim="1" group="0" />
+    <site size=".002" rgba=".95 .23 .09 0" />
+    <tendon width=".0018" rgba=".91 .22 .09 1" limited="false" />
+    <motor ctrllimited="true" ctrlrange="-1.0 1.0" />
   </default>
   <contact>
-    <exclude body1="patella_r" body2="femur_r"/>
-    <exclude body1="patella_l" body2="femur_l"/>
-    <exclude body1="pelvis" body2="femur_l"/>
-    <exclude body1="pelvis" body2="femur_r"/>
+    <exclude body1="patella_r" body2="femur_r" />
+    <exclude body1="patella_l" body2="femur_l" />
+    <exclude body1="pelvis" body2="femur_l" />
+    <exclude body1="pelvis" body2="femur_r" />
   </contact>
   <worldbody>
-    <body name="pelvis" pos="       0 0      0.875" >
-      <geom type="mesh" rgba="1 1 1 1" mesh="pelvis" density="3325.68"/>
-      <light name="spotlight" mode="trackcom" pos="0 50 2" dir="0 -1 0"/>
-      <camera name="track" mode="trackcom" pos="0 -4 0" xyaxes="1 0 0 0 0 1"/>
-      <site name="root" pos="0 0 0" size="0.003" rgba="1 0 0 1"/>
-      <!-- SMPL/AMASS motion-retargeting landmarks. -->
-      <site name="pelvis_mimic" pos="0 0 0" size="0.015" rgba="0 0.7 1 1" group="1"/>
-      <!-- This model has no independent torso body, so this is a virtual upper-body landmark. -->
-      <site name="upper_body_mimic" pos="0 0 0.35" size="0.015" rgba="0 0.7 1 1" group="1"/>
-      <site name="rootIMU" pos="0 0 -0.081"/>
-      <site name="l0" pos="0.04069601 0.111423496 -0.038410968"/>
-      <site name="l2" pos="0.011689741 0.106131105 0.037416225"/>
-      <site name="l3" pos="0.007243956 0.061002872 0.029083317"/>
-      <site name="l5" pos="-0.053761765 0.037340905 0.016150144"/>
-      <site name="l6" pos="-0.010153812 0.058422016 -0.121618086"/>
-      <site name="l26" pos="0.018046129 0.061068057 0.027789941"/>
-      <site name="l27" pos="0.053522636 0.073482447 0.013070811"/>
-      <site name="l28" pos="0.066110469 0.079690134 -0.001449261"/>
-      <site name="l29" pos="0.0366988 0.06722924 0.022590773"/>
-      <site name="l30" pos="0.069930596 0.085273086 -0.020309725"/>
-      <site name="l31" pos="0.064620705 0.091437017 -0.038883702"/>
-      <site name="l92" pos="-0.056054093 0.046378065 0.005212975"/>
-      <site name="l93" pos="-0.055709181 0.05013776 -0.000602529"/>
-      <site name="l94" pos="-0.053760626 0.052085853 -0.007042884"/>
-      <site name="l95" pos="-0.051655684 0.05382534 -0.013500445"/>
-      <site name="l96" pos="-0.03619943 0.071209309 -0.062923286"/>
-      <site name="l97" pos="-0.033517273 0.074577463 -0.072079718"/>
-      <site name="l98" pos="-0.030835116 0.077945616 -0.08123615"/>
-      <!-- 右侧肌肉点 -->
-      <site name="r0" pos="0.04069601 -0.111423496 -0.038410968"/>
-      <site name="r2" pos="0.011689741 -0.106131105 0.037416225"/>
-      <site name="r3" pos="0.007243956 -0.061002872 0.029083317"/>
-      <site name="r5" pos="-0.053761765 -0.037340905 0.016150144"/>
-      <site name="r6" pos="-0.010153812 -0.058422016 -0.121618086"/>
-      <site name="r26" pos="0.018046129 -0.061068057 0.027789941"/>
-      <site name="r27" pos="0.053522636 -0.073482447 0.013070811"/>
-      <site name="r28" pos="0.066110469 -0.079690134 -0.001449261"/>
-      <site name="r29" pos="0.0366988 -0.06722924 0.022590773"/>
-      <site name="r30" pos="0.069930596 -0.085273086 -0.020309725"/>
-      <site name="r31" pos="0.064620705 -0.091437017 -0.038883702"/>
-      <site name="r92" pos="-0.056054093 -0.046378065 0.005212975"/>
-      <site name="r93" pos="-0.055709181 -0.05013776 -0.000602529"/>
-      <site name="r94" pos="-0.053760626 -0.052085853 -0.007042884"/>
-      <site name="r95" pos="-0.051655684 -0.05382534 -0.013500445"/>
-      <site name="r96" pos="-0.03619943 -0.071209309 -0.062923286"/>
-      <site name="r97" pos="-0.033517273 -0.074577463 -0.072079718"/>
-      <site name="r98" pos="-0.030835116 -0.077945616 -0.08123615"/>
-      <joint name="root" type="free" damping="0" stiffness="0" armature="0" frictionloss="0"/>
-      <body name="femur_r" pos="0.012032 -0.082674 -0.074584">
-        <!-- <inertial pos="0.0156247 -0.00487359 -0.189091" quat="0.993704 0.0428057 -0.0542725 -0.0881704" mass="0.427701" diaginertia="0.0067199 0.00667435 0.000132055"/> -->
-        <joint name="hip_flexion_r" damping="3" stiffness="10" pos="0 0 0" axis="0 -1 0" range="-1 1" ref="-0.08"/>
-        <joint name="hip_adduction_r" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       1        0        0" limited="true" range=" -0.524   0.2" ref="0"></joint>
-        <joint name="hip_rotation_r" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       0        0        1" limited="true" range=" -2.0944   2.0944" ref="0"></joint>
-        <site name="right_hip_mimic" pos="0 0 0" size="0.015" rgba="0 0.7 1 1" group="1"/>
-        <geom type="mesh" rgba="1 1 1 1" mesh="femur_r" density="2718.16"/>
-        <geom name="knee_r" type="cylinder" rgba="1 0 0 0"  size="0.02 0.001" fromto=" 0.038 0.01 -0.358 0.038 -0.01 -0.358 " density="0"/>
-        <site name="femur_r_IMU" pos="0.02363458 -0.01066639 -0.18988659"/>
-        <site name="s9r" pos="-0.0040350 -0.0587266144 -0.00678609131"/>      
-        <site name="s10r" pos="-0.0037152581 -0.05999001547 -0.01612632103"/>
-        <site name="s11r" pos="-0.00269918438 -0.05901704596 -0.02545036609"/>
-        <site name="s12r" pos="-0.00125415289 -0.05659497696 -0.03447494584"/>
-        <site name="s13r" pos="-0.00024947419 -0.05396844916 -0.04343205242"/>
-        <site name="s14r" pos="0.00160162426 -0.05186669334 -0.05254816344"/>
-        <site name="s15r" pos="0.00157290346 -0.04879432967 -0.08292773839"/>
-        <site name="s16r" pos="0.02249228146 -0.0187034834 -0.049343067"/>
-        <site name="s17r" pos="0.0091105206 -0.01335239502 -0.05174467996"/>
-        <site name="s18r" pos="0.02608820518 -0.01665934696 -0.07399848741"/>
-        <site name="s19r" pos="0.02968412889 -0.0146149458 -0.09865390782"/>
-        <site name="s20r" pos="0.00035059346 0.01003319167 -0.09059964871"/>
-        <site name="s21r" pos="0.0025455312 0.0075663426 -0.09826987824"/>
-        <site name="s22r" pos="0.00453467783 0.00593795385 -0.10621479574"/>
-        <site name="s23r" pos="0.00628284781 0.00520882575 -0.1143484185"/>
-        <site name="s24r" pos="0.00776751148 0.00538973106 -0.12256165965"/>
-        <site name="s25r" pos="0.00898182582 0.00643917994 -0.13075665193"/>
-        <site name="s26r" pos="-0.0176807948 -0.01807198457 -0.08141915075"/>
-        <site name="s27r" pos="-0.01629051476 -0.0225306083 -0.0885484648"/>
-        <site name="s28r" pos="-0.0148757494 -0.02520150207 -0.09651438163"/>
-        <site name="s29r" pos="-0.01346734226 -0.02639275021 -0.10484979152"/>
-        <site name="s30r" pos="-0.01204765596 -0.02698332446 -0.11324667473"/>
-        <site name="s31r" pos="-0.01046723227 -0.02754276325 -0.12162723091"/>
-        <site name="s32r" pos="-0.00951529597 -0.02819492788 -0.14662423967"/>
-        <site name="r120" pos="0.023534159 0.022515159 -0.235165427"/>
-        <site name="r121" pos="0.025927472 0.025462922 -0.256285234"/>
-        <site name="r122" pos="0.025174488 0.027193667 -0.277661018"/>
-        <site name="r123" pos="0.02200132 0.027136247 -0.298892542"/>
-        <site name="r124" pos="0.017715207 0.02432216 -0.319728942"/>
-        <site name="r125" pos="0.013352985 0.018059673 -0.339780802"/>
-        <site name="r126" pos="0.055412913 -0.000036486 -0.275048177"/>
-        <site name="r127" pos="0.059008837 0.002007915 -0.299703598"/>
-        <site name="r128" pos="0.062604761 0.004052316 -0.324359018"/>
-        <site name="r10" pos="-0.002964795 0.010378355 -0.310482445"/>
-        <body name="tibia_r" pos="0.021988 0.0085393 -0.3638">
-          <!-- <inertial pos="0.0182825 -0.00561623 -0.154954" quat="0.974418 -0.00394412 -0.00906098 0.224528" mass="0.92" diaginertia="0.00282482 0.00281814 3.5167e-05"/> -->
-          <joint name="knee_angle_r" pos="0 0 0" axis="-0.0270811 -0.997283 0.0685032" range="-2 0"/>
-          <site name="right_knee_mimic" pos="0 0 0" size="0.015" rgba="0 0.7 1 1" group="1"/>
-          <geom type="mesh" rgba="1 1 1 1" mesh="tibia_r" density="3292.03"/>
-          <site name="tibia_r_IMU" pos=" 0.01875673 -0.00702121 -0.19114679" />
-          <site name="r12" pos="-0.001497374 -0.005591954 -0.047868267 "/>
-          <site name="r129" pos="-0.011100629 0.00301946 -0.069848273 "/>
-          <site name="r130" pos="-0.007925331 0.002535638 -0.08351852 "/>
-          <site name="r131" pos="-0.005693905 0.00233758 -0.097381199 "/>
-          <site name="r132" pos="-0.004266391 0.00238107 -0.111352527 "/>
-          <site name="r133" pos="-0.003310273 0.002565423 -0.125364361 "/>
-          <site name="r134" pos="-0.002532498 0.002802898 -0.13938634 "/>
-          <site name="r15" pos="0.033619043 -0.032246515 -0.2618778 "/>
-          <site name="r135" pos="0.035997969 -0.029150043 -0.283828455 "/>
-          <site name="r136" pos="0.037778869 -0.024587428 -0.298151064 "/>
-          <site name="r137" pos="0.03900388 -0.017651578 -0.311559387 "/>
-          <site name="r138" pos="0.040591179 -0.009819398 -0.324441 "/>
-          <site name="r139" pos="0.0439738 -0.003153937 -0.33759566 "/>
-          <site name="r140" pos="0.049903036 0.000901669 -0.350931419 "/>
-          <site name="r141" pos="0.000524697 0.001726796 -0.289621273 "/>
-          <site name="r142" pos="-0.002911196 0.000577956 -0.302080661 "/>
-          <site name="r143" pos="-0.006273892 -0.000875442 -0.314528419 "/>
-          <site name="r144" pos="-0.009692875 -0.002291368 -0.326965721 "/>
-          <site name="r145" pos="-0.013407176 -0.003022548 -0.339372031 "/>
-          <site name="r146" pos="-0.017575795 -0.002565886 -0.351645031 "/>
-          <body name="patella_r">
-            <!-- <inertial pos="0.044245 -0.00305174 0.00824649" quat="0.995598 0.0387343 -0.0131474 0.0843295" mass="0.00862614" diaginertia="8.33606e-07 5.601e-07 5.08522e-07"/> -->
-            <!-- <joint name="patella_r_j" pos="0 0 0" axis="0 0 1" type="slide" range="-0.01 0.01"/> -->
-            <joint name="patella_r_j1" pos="0 0 0" axis="1 0 0" type="slide" range="-0.015 0.005" damping="10" stiffness="10" margin="0.001" solimplimit="0.9 0.99 0.001" solreflimit="0.02 1"/>
-            <geom type="mesh" rgba="1 1 1 1" mesh="patella_r" density="2732.66"/>
-            <site name="r11" pos="0.039227663 -0.003129321 0.021813731"/>
+    <geom name="floor" friction="1 .1 .1" pos="0 0 0" size="0 0 0.125" type="plane" material="MatPlane" condim="3" conaffinity="1" contype="1" group="2" rgba="0.8 0.9 0.8 1" margin="0" />
+    <light cutoff="1000" diffuse="1.5 1.5 1.5" dir="-0 0 -1.3" directional="true" exponent="10" pos="0 0 10.3" specular=".1 .1 .1" castshadow="false" />
+    <body name="pelvis" pos="0 0 0.879752579313">
+      <inertial mass="3.89943140086" pos="0.00641179653007 6.02557332549e-06 -0.0381733783162" fullinertia="0.0299638093628 0.0137479773377 0.0223810307265 -6.0346893872e-07 0.0026111866573 7.08759598504e-08" />
+      <geom type="mesh" rgba="0 0 0 0" mesh="pelvis" group="3" condim="1" name="pelvis_collision" />
+      <light name="spotlight" mode="trackcom" pos="0 50 2" dir="0 -1 0" />
+      <camera name="track" mode="trackcom" pos="0 -4 0" xyaxes="1 0 0 0 0 1" />
+      <site name="root" pos="0 0 0" size="0.003" rgba="1 0 0 1" />
+      <site name="pelvis_mimic" pos="0 0 0" size="0.015" rgba="0 .7 1 0" group="1" />
+      <site name="upper_body_mimic" pos="0 0 0.35" size="0.015" rgba="0 .7 1 0" group="1" />
+      <site name="rootIMU" pos="0 0 -0.0815000000218" quat="-7.25202618966e-10 7.17433102331e-11 1 8.98984716943e-11" />
+      <site name="l0" pos="0.0462650706542 0.11709999987 -0.0333442861475" />
+      <site name="l2" pos="0.011689740946 0.106131104916 0.0366935641755" />
+      <site name="l3" pos="0.00739776805323 0.055999999863 0.0295746814566" />
+      <site name="l5" pos="-0.0540605036142 0.0373409046358 0.0161501439587" />
+      <site name="l6" pos="-0.014500000332 0.0579191443017 -0.121126721991" />
+      <site name="l26" pos="0.0180461294301 0.0605680570551 0.0277899415777" />
+      <site name="l27" pos="0.0556209618848 0.0743980507198 0.0113116428036" />
+      <site name="l28" pos="0.0646383990229 0.0795134667497 0.0012370191852" />
+      <site name="l29" pos="0.0315393824496 0.0651391437391 0.0244695178683" />
+      <site name="l30" pos="0.0693577678026 0.0877825474041 -0.0256136676052" />
+      <site name="l31" pos="0.0646207049846 0.0909370165944 -0.0388837016737" />
+      <site name="l92" pos="-0.0560545523281 0.046377651274 0.00521280447708" />
+      <site name="l93" pos="-0.0557096372061 0.0501373462618 -0.00060269911201" />
+      <site name="l94" pos="-0.0537610753273 0.0520854428564 -0.00704305085614" />
+      <site name="l95" pos="-0.0516561251661 0.0538249328967 -0.0135006087565" />
+      <site name="l96" pos="-0.0361997379261 0.0712089761665 -0.0629234564415" />
+      <site name="l97" pos="-0.0335175717142 0.0745771336676 -0.0720798847617" />
+      <site name="l98" pos="-0.0308354055022 0.0779452911687 -0.0812363130819" />
+      <site name="r0" pos="0.0462650706206 -0.117100000122 -0.0333442862095" />
+      <site name="r2" pos="0.0116897409155 -0.106131105195 0.0366935641193" />
+      <site name="r3" pos="0.00739776803715 -0.0560000001369 0.029574681427" />
+      <site name="r5" pos="-0.0540605036249 -0.037340904885 0.0161501439389" />
+      <site name="r6" pos="-0.0145000003487 -0.0579191444896 -0.121126722022" />
+      <site name="r26" pos="0.0180461294127 -0.0605680573311 0.0277899415457" />
+      <site name="r27" pos="0.0556209618635 -0.0743980509979 0.0113116427642" />
+      <site name="r28" pos="0.0646383990001 -0.0795134670251 0.00123701914313" />
+      <site name="r29" pos="0.0315393824309 -0.0651391440172 0.0244695178338" />
+      <site name="r30" pos="0.0693577677774 -0.0877825476666 -0.0256136676517" />
+      <site name="r31" pos="0.0646207049585 -0.0909370168485 -0.0388837017218" />
+      <site name="r92" pos="-0.0560545523414 -0.0463776515169 0.00521280445255" />
+      <site name="r93" pos="-0.0557096372205 -0.0501373465016 -0.000602699138537" />
+      <site name="r94" pos="-0.0537610753423 -0.0520854430934 -0.0070430508837" />
+      <site name="r95" pos="-0.0516561251815 -0.0538249331309 -0.013500608785" />
+      <site name="r96" pos="-0.0361997379466 -0.0712089763789 -0.0629234564792" />
+      <site name="r97" pos="-0.0335175717356 -0.074577133876 -0.0720798848011" />
+      <site name="r98" pos="-0.0308354055246 -0.077945291373 -0.0812363131231" />
+      <joint name="root" type="free" damping="0.0" stiffness="0.0" />
+      <body name="femur_r" pos="0.0120323223571 -0.0826744194138 -0.07458444535" quat="0.999555826653 -0 0.0298018355692 -0">
+        <inertial mass="1.91734287019" pos="0.012919720206 -0.0152456318824 -0.196237632262" fullinertia="0.023574694167 0.0231561832958 0.00154728939074 -0.000157146612706 0.00229929856796 0.00205736133195" />
+        <joint name="hip_flexion_r" damping="3" stiffness="10" pos="0 0 0" axis="0 -1 0" range="-0.860387502506 1.13961249749" ref="0" />
+        <joint name="hip_adduction_r" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       1        0        0" limited="true" range="-0.524 0.2" ref="0" />
+        <joint name="hip_rotation_r" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       0        0        1" limited="true" range="-2.0944 2.0944" ref="0" />
+        <site name="right_hip_mimic" pos="0 0 0" size="0.015" rgba="0 .7 1 0" group="1" />
+        <geom type="mesh" rgba="0 0 0 0" mesh="femur_r" group="3" condim="1" name="femur_r_collision" />
+        <geom name="knee_r" type="cylinder" rgba="1 0 0 0" size="0.02 0.001" fromto="0.0222593025897 0.0185121065644 -0.364487282838 0.021717683635 -0.00143355942853 -0.363117225538" density="0" contype="0" conaffinity="0" />
+        <site name="femur_r_IMU" pos="0.0258937998376 0.0161702247331 -0.21800597451" quat="-0.453549939142 -0.453549939145 0.542487283529 -0.542487283367" />
+        <site name="s9r" pos="-0.00403618994815 -0.0587261089023 -0.00678572570499" />
+        <site name="s10r" pos="-0.00352328850481 -0.0599480695423 -0.018480658063" />
+        <site name="s11r" pos="-0.00200627619707 -0.057905676009 -0.0299955319202" />
+        <site name="s13r" pos="-0.000117563122179 -0.0545904818834 -0.0411810196717" />
+        <site name="s14r" pos="0.00160075295613 -0.0518661950432 -0.052547789217" />
+        <site name="s15r" pos="0.000527227266252 -0.0492997358584 -0.0770410962216" />
+        <site name="s17r" pos="0.00966978449625 -0.0133167358801 -0.0521824130158" />
+        <site name="s18r" pos="0.0304935960525 -0.0167902470495 -0.0689034769448" />
+        <site name="s19r" pos="0.0347226008732 -0.0143859181486 -0.0978996125675" />
+        <site name="s20r" pos="0.000350271060791 0.0100336111317 -0.0905992033647" />
+        <site name="s21r" pos="0.00254520614925 0.00756676528691 -0.0982694239963" />
+        <site name="s22r" pos="0.00453435482327 0.0059383739941 -0.106214348255" />
+        <site name="s23r" pos="0.00628252473589 0.0052092501707 -0.114345796067" />
+        <site name="s24r" pos="0.00776718748562 0.00539015468887 -0.122561212558" />
+        <site name="s25r" pos="0.00898150342563 0.006439599412 -0.130756206585" />
+        <site name="s26r" pos="-0.0274935610638 -0.018188668064 -0.0814523949276" />
+        <site name="s27r" pos="-0.0227556705712 -0.020789443127 -0.0908711103072" />
+        <site name="s28r" pos="-0.0183963852241 -0.0231835717856 -0.100524475483" />
+        <site name="s29r" pos="-0.0144255189241 -0.0253656671684 -0.110393213033" />
+        <site name="s31r" pos="-0.0106001290478 -0.0274745547383 -0.121233114808" />
+        <site name="s32r" pos="-0.007758799175 -0.026279513844 -0.143263602229" />
+        <site name="r120" pos="0.0233274026299 0.022596577963 -0.236147606703" />
+        <site name="r121" pos="0.019704517344 0.0237222122247 -0.251043766389" />
+        <site name="r122" pos="0.0157004019665 0.0246249447296 -0.264797158089" />
+        <site name="r123" pos="0.0110960785836 0.0253806401347 -0.278370303043" />
+        <site name="r124" pos="0.00589920698944 0.0259873833852 -0.291735397444" />
+        <site name="r125" pos="0.000123430821765 0.0264447780039 -0.304866852687" />
+        <site name="r126" pos="0.0569241575132 -0.00181467628465 -0.250785435196" />
+        <site name="r127" pos="0.064116004946 0.00227412648725 -0.300096276016" />
+        <site name="r10" pos="-0.00211573255123 0.0107256557725 -0.319435112056" />
+        <body name="tibia_r" pos="0.0219884931123 0.00853927356795 -0.363802254188">
+          <inertial mass="0.953641979878" pos="0.0193258699126 -0.0134254581928 -0.174571659865" fullinertia="0.0104989296078 0.0103822347875 0.000282837292417 3.83975772782e-05 0.000200572541684 -0.000171419128686" />
+          <joint name="knee_angle_r" pos="0 0 0" axis="-0.0270809477333 -0.997283299648 0.0685028649997" range="-2 0" ref="0" />
+          <site name="right_knee_mimic" pos="0 0 0" size="0.015" rgba="0 .7 1 0" group="1" />
+          <geom type="mesh" rgba="0 0 0 0" mesh="tibia_r" group="3" condim="1" name="tibia_r_collision" />
+          <site name="tibia_r_IMU" pos="0.0127319317356 0.0142701985538 -0.141838015019" quat="-0.49588186876 -0.495881868848 0.504084489185 -0.504084489096" />
+          <site name="r12" pos="-0.0125629118275 0.0046605389225 -0.104657596672" />
+          <site name="r129" pos="-0.0139564610265 0.00375121472406 -0.0704740184823" />
+          <site name="r130" pos="-0.00839596067454 0.00263385262714 -0.0812096168271" />
+          <site name="r131" pos="-0.00634425742997 0.00240959099687 -0.0927288306194" />
+          <site name="r132" pos="-0.00490207108067 0.00236992893796 -0.104343196083" />
+          <site name="r133" pos="-0.00391985411951 0.00246877445947 -0.116005525174" />
+          <site name="r134" pos="-0.00253510767523 0.00284035650817 -0.139370757529" />
+          <site name="r15" pos="0.0336219878356 -0.032249762142 -0.26486421472" />
+          <site name="r135" pos="0.0358318561554 -0.0292563488306 -0.283856231227" />
+          <site name="r136" pos="0.0375771015216 -0.0254785404814 -0.295765127152" />
+          <site name="r137" pos="0.038756683259 -0.0200204975444 -0.307078729089" />
+          <site name="r138" pos="0.0398269402274 -0.0135860914444 -0.31789341871" />
+          <site name="r139" pos="0.0416243756224 -0.00723535177004 -0.328652605769" />
+          <site name="r140" pos="0.0501010337464 0.00091944672841 -0.350783039855" />
+          <site name="r141" pos="0.000532504490078 0.00178218858549 -0.289605604543" />
+          <site name="r142" pos="-0.00227624021259 0.000878696677562 -0.300009283188" />
+          <site name="r143" pos="-0.00513496792678 -0.000297598827449 -0.31037081223" />
+          <site name="r144" pos="-0.00796104409864 -0.00155191313444 -0.32073244463" />
+          <site name="r145" pos="-0.010886347076 -0.00256822485996 -0.331092588992" />
+          <site name="r146" pos="-0.0175695967861 -0.00247336391575 -0.351631591671" />
+          <body name="patella_r" pos="0.005 0 0">
+            <inertial mass="0.0179258290831" pos="0.0441978727421 -0.00297085627247 0.00919751346938" fullinertia="1.3297347109e-06 1.03080987501e-06 9.93969821458e-07 3.8863963202e-08 -6.04947527026e-09 7.38067166238e-09" />
+            <joint name="patella_r_j1" pos="0 0 0" axis="1 0 0" type="slide" range="-0.02 0" damping="10" stiffness="10" margin="0" solimplimit="0.9 0.99 0.001" solreflimit="0.02 1" ref="0" />
+            <geom type="mesh" rgba="0 0 0 0" mesh="patella_r" group="3" condim="1" name="patella_r_collision" />
+            <site name="r11" pos="0.0422461808142 -0.0013938031606 0.0215551570745" />
+            <geom name="cad_32" type="mesh" mesh="part_032" pos="0.0442581086568 -0.0034946424548 0.0101292600812" quat="-0.184857823661 0.0451526323687 0.0630985164401 0.979697607451" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
           </body>
-          <body name="talus_r" pos="0.022557 -0.0061213 -0.38882" >
-            <!-- <inertial pos="0.000649184 0.00246958 0.00548373" quat="-0.00549531 0.743115 0.203239 0.637529" mass="0.0293879" diaginertia="6.62327e-06 6.09421e-06 3.53541e-06"/> -->
-            <joint name="ankle_angle_r" pos="0 0 0" axis="-0.051785 -0.99459 0.090048" range="-0.5 0.7" damping="1.5" stiffness="2" ref="0.028"/>
-            <site name="right_foot_mimic" pos="0 0 0" size="0.015" rgba="0 0.7 1 1" group="1"/>
-            <geom type="mesh" rgba="1 1 1 1" mesh="talus_r" density="2718.18"/>
-            <body name="foot_r" pos="-0.0086471 0.00034291 -0.015818">
-              <!-- <inertial pos="0.0240457 -0.00247806 -0.00449045" quat="-0.0993991 0.680621 -0.0671711 0.722747" mass="0.112355" diaginertia="0.000223132 0.000216083 2.78473e-05"/> -->
-              <joint name="subtalar_angle_r" pos="0 0 0" axis="0.762058 0.313439 0.566589" range="-1 1" />
-              <geom name="foot_geom_r" type="mesh" rgba="1 1 1 1" mesh="foot_r" density="2718.18"/>
-              <site name="foot_r_IMU" pos="0.05889385 -0.00476238  0.008022"/>
-              <site name="r13" pos="-0.042778129 -0.000869093 -0.013825398"/>
-              <site name="r14" pos="0.062004826 0.01668013 0.014081972"/>
-              <site name="r147" pos="-0.042778129 -0.000869093 -0.001" />
-              <body name="toe_r" pos="0.11963 -0.012783 -0.01619">
-                <!-- <inertial pos="0.0172758 0.00821531 -0.00133844" quat="0.186455 0.726911 0.0994713 0.653407" mass="0.00196755" diaginertia="2.29527e-07 2.2752e-07 2.30713e-08"/> -->
-                <joint name="mtp_angle_r" pos="0 0 0" axis="-0.375959 -0.926408 -0.02056" range="-1 1" />
-                <geom type="mesh" rgba="0.698039 0.698039 0.698039 1" mesh="toe_r" density="2718.18"/>
+          <body name="talus_r" pos="0.0230151464472 -0.00671787366862 -0.390239595364" quat="0.999251942898 -0.000515696553279 -0.0386517003428 -0.00115530593448">
+            <inertial mass="0.0776280429266" pos="0.00014556000239 0.00244599430147 0.00719416689765" fullinertia="1.02518516475e-05 1.48961670968e-05 1.62317127616e-05 -2.10372398731e-06 6.52655571004e-07 3.18803866437e-08" />
+            <joint name="ankle_angle_r" pos="0 0 0" axis="-0.0133350021554 -0.99946471254 -0.0298741712126" range="-0.605364094271 0.594635905729" damping="1.5" stiffness="2" ref="0" />
+            <site name="right_foot_mimic" pos="0 0 0" size="0.015" rgba="0 .7 1 0" group="1" />
+            <geom type="mesh" rgba="0 0 0 0" mesh="talus_r" group="3" condim="1" name="talus_r_collision" />
+            <body name="foot_r" pos="0.0049267482033 0.00955270388112 -0.00885576511742" quat="0.985454554029 -0.151926194766 -0.0480727620384 -0.0590488174058">
+              <inertial mass="0.310629656568" pos="0.0185837611544 -0.00410924233531 -0.0175922965627" fullinertia="0.000102351328295 0.000566758901322 0.000558828458323 -3.50972039968e-05 5.68713633556e-05 -1.0026336672e-05" />
+              <joint name="subtalar_angle_r" pos="0 0 0" axis="0.89400338722 0.282882172896 0.347470315131" range="-0.658464115472 1.34153588453" ref="0" />
+              <geom name="foot_geom_r" type="mesh" rgba="0 0 0 0" mesh="foot_r" group="3" condim="3" margin="0.00015" />
+              <site name="foot_r_IMU" pos="0.0470793646464 -0.00131653928198 0.0124091945828" quat="-0.160908384739 5.63431624921e-11 0.9869693469 1.00271084474e-10" />
+              <site name="r13" pos="-0.0540434398166 -0.00387190382271 -0.018095719637" />
+              <site name="r14" pos="0.0495436309359 0.00510591014867 0.00264724760414" />
+              <body name="toe_r" pos="0.0921671610103 -0.00339534355216 -0.0454053970477" quat="0.995053957609 -0.0290128236274 -0.0927645821569 -0.0205087739657">
+                <inertial mass="0.024910197033" pos="0.0154557941265 0.0130628851198 -0.00353646299146" fullinertia="1.44932957922e-05 6.12754432205e-06 1.78261943728e-05 -4.16987010223e-06 3.57078560166e-07 -2.71922360635e-06" />
+                <joint name="mtp_angle_r" pos="0 0 0" axis="-0.292067852734 -0.933847483039 -0.206458828389" range="-1.199 0.801" ref="0" />
+                <geom type="mesh" rgba="0 0 0 0" mesh="toe_r" group="3" condim="3" name="toe_r_collision" margin="0.00015" />
+                <geom name="cad_34" type="mesh" mesh="part_034" pos="0.0151415349675 0.00535115818778 -0.00534680512565" quat="0.693822477099 0.145835590962 -0.0612055245671 0.702564042948" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
               </body>
+              <geom name="cad_7" type="mesh" mesh="part_007" pos="0.025583925693 -0.00771530135343 -0.017693729355" quat="0.693822477099 0.145835590962 -0.0612055245671 0.702564042948" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
+              <geom name="cad_117" type="mesh" mesh="part_117" pos="0.0522629558441 -0.00730385058832 0.0104830490888" quat="0.697892718087 -0.697892717946 0.113779410038 0.113779409959" rgba=".05 .5 .41 1" contype="0" conaffinity="0" group="0" mass="0" />
             </body>
+            <geom name="cad_9" type="mesh" mesh="part_009" pos="-0.0013777745372 0.000257825560387 0.00690937031969" quat="-0.329692699998 -0.531980211627 0.428477481652 0.651695347323" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
           </body>
+          <geom name="cad_46" type="mesh" mesh="part_046" pos="0.0234763230425 -0.0321643187272 -0.179711547018" quat="-0.0493727998476 0.754557638758 -0.650731746989 -0.0689441069891" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_47" type="mesh" mesh="part_047" pos="0.000551370759992 0.00179428993878 -0.100901605029" quat="-0.00600650807162 -0.00138043956031 -0.0580051065836 0.998297262271" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_48" type="mesh" mesh="part_048" pos="0.0146397302017 -0.0023804841589 -0.199243478056" quat="-0.00600650807162 -0.00138043956031 -0.0580051065836 0.998297262271" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_49" type="mesh" mesh="part_049" pos="0.0160861659655 -0.0148475294839 -0.30233153252" quat="-0.00600650807162 -0.00138043956031 -0.0580051065836 0.998297262271" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_121" type="mesh" mesh="part_117" pos="0.018809105377 0.0140902239588 -0.147266009172" quat="-1.14399413812e-10 0.712883121124 1.18997530244e-11 -0.701282864197" rgba=".05 .5 .41 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <site name="rvia77" pos="0.0449802364767 -0.00215865668615 -0.339691220533" />
+          <site name="rvia67" pos="-0.00317557858145 0.00263902669822 -0.127685420222" />
+          <site name="rvia72" pos="-0.0140662898703 -0.00294888010523 -0.341416684478" />
         </body>
+        <geom name="cad_126" type="mesh" mesh="part_126" pos="0.0137804995974 -0.00895721627642 -0.183836725043" quat="-0.00605625222293 -0.00136754027723 -0.0580110821882 0.998296632262" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_127" type="mesh" mesh="part_127" pos="0.00303538910304 -0.0248096712528 -0.117965157096" quat="-0.00605625222293 -0.00136754027723 -0.0580110821882 0.998296632262" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_128" type="mesh" mesh="part_046" pos="0.0167054281091 -0.0506751054665 -0.161244972621" quat="-0.00605625222293 -0.00136754027723 -0.0580110821882 0.998296632262" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_129" type="mesh" mesh="part_129" pos="0.0279966603941 0.00560313981448 -0.27684659395" quat="-0.00605625222293 -0.00136754027723 -0.0580110821882 0.998296632262" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_130" type="mesh" mesh="part_130" pos="-0.00162320627923 0.0045840489708 -0.228651727299" quat="-0.00605625222293 -0.00136754027723 -0.0580110821882 0.998296632262" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_131" type="mesh" mesh="part_130" pos="0.00810348270242 -0.0292743323024 -0.232812493536" quat="0.0905129292028 0.622546603826 0.774747682343 0.0633179628292" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_132" type="mesh" mesh="part_132" pos="-0.00925708737867 -0.0530162382373 -0.0294147512831" quat="0.467798419064 0.524441960975 0.47248713101 0.531865753475" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_120" type="mesh" mesh="part_117" pos="0.0327656037409 0.0159902501379 -0.222384726742" quat="-1.14986866044e-10 0.767192873667 2.62139955091e-12 -0.64141647515" rgba=".05 .5 .41 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <site name="side_r" pos="0.0619884931123 0.00853927356795 -0.363802254188" />
+        <site name="rvia17" pos="-0.00621702129455 0.026752607653 -0.317739547875" />
       </body>
-      <body name="femur_l" pos="0.012032 0.082674 -0.074584" >
-        <!-- <inertial pos="0.0156102 0.0048707 -0.189041" quat="0.993702 -0.0428048 -0.0542713 0.0881967" mass="0.427804" diaginertia="0.00671984 0.00667428 0.000132054"/> -->
-        <joint name="hip_flexion_l" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       0        -1        0" limited="true" range=" -1   1" ref="-0.08"></joint>
-        <joint name="hip_adduction_l" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="      -1        0        0" limited="true" range=" -0.524   0.2" ref="0"></joint>
-        <joint name="hip_rotation_l" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       0       0        -1" limited="true" range=" -2.0944   2.0944" ref="0"></joint>
-        <site name="left_hip_mimic" pos="0 0 0" size="0.015" rgba="0 0.7 1 1" group="1"/>
-        <geom type="mesh" rgba="1 1 1 1" mesh="femur_l" density="2718.16"/>
+      <body name="femur_l" pos="0.0120323223809 0.0826744191948 -0.0745844453343" quat="0.999555826653 -0 0.0298018355692 -0">
+        <inertial mass="1.91713635882" pos="0.0129178079597 0.0152536387383 -0.196212329619" fullinertia="0.0235722656815 0.0231539594568 0.00154677408884 0.000157148705114 0.00229894447767 -0.00205675886791" />
+        <joint name="hip_flexion_l" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       0        -1        0" limited="true" range="-0.860387502506 1.13961249749" ref="0" />
+        <joint name="hip_adduction_l" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="      -1        0        0" limited="true" range="-0.524 0.2" ref="0" />
+        <joint name="hip_rotation_l" damping="3" stiffness="10" type="hinge" pos="0 0 0" axis="       0       0        -1" limited="true" range="-2.0944 2.0944" ref="0" />
+        <site name="left_hip_mimic" pos="0 0 0" size="0.015" rgba="0 .7 1 0" group="1" />
+        <geom type="mesh" rgba="0 0 0 0" mesh="femur_l" group="3" condim="1" name="femur_l_collision" />
         <body name="knee_l">
-          <geom name="knee_l" type="cylinder" rgba="1 0 0 0"  size="0.02 0.001" fromto=" 0.038 0.01 -0.358 0.038 -0.01 -0.358 " density="0"/>
-          <site name="side_l" pos="0.07 0 -0.358" rgba="1 0 0 0 "/>
+          <geom name="knee_l" type="cylinder" rgba="1 0 0 0" size="0.02 0.001" fromto="0.0217176836354 0.00143355949132 -0.363117225538 0.0222593025843 -0.0185121065015 -0.364487282841" density="0" contype="0" conaffinity="0" />
+          <site name="side_l" pos="0.0619884931099 -0.0085392735051 -0.363802254189" rgba="1 0 0 0 " />
         </body>
-        <site name="femur_l_IMU" pos="0.02363458 0.01066639 -0.18988659"/>
-        <site name="s9l" pos="-0.0040350 0.0587266144 -0.00678609131"/>
-        <site name="s10l" pos="-0.0037152581 0.05999001547 -0.01612632103"/>
-        <site name="s11l" pos="-0.00269918438 0.05901704596 -0.02545036609"/>
-        <site name="s12l" pos="-0.00125415289 0.05659497696 -0.03447494584"/>
-        <site name="s13l" pos="-0.00024947419 0.05396844916 -0.04343205242"/>
-        <site name="s14l" pos="0.00160162426 0.05186669334 -0.05254816344"/>
-        <site name="s15l" pos="0.00157290346 0.04879432967 -0.08292773839"/>
-        <site name="s16l" pos="0.02249228146 0.0187034834 -0.049343067"/>
-        <site name="s17l" pos="0.0091105206 0.01335239502 -0.05174467996"/>
-        <site name="s18l" pos="0.02608820518 0.01665934696 -0.07399848741"/>
-        <site name="s19l" pos="0.02968412889 0.0146149458 -0.09865390782"/>
-        <site name="s20l" pos="0.00035059346 -0.01003319167 -0.09059964871"/>
-        <site name="s21l" pos="0.0025455312 -0.0075663426 -0.09826987824"/>
-        <site name="s22l" pos="0.00453467783 -0.00593795385 -0.10621479574"/>
-        <site name="s23l" pos="0.00628284781 -0.00520882575 -0.1143484185"/>
-        <site name="s24l" pos="0.00776751148 -0.00538973106 -0.12256165965"/>
-        <site name="s25l" pos="0.00898182582 -0.00643917994 -0.13075665193"/>
-        <site name="s26l" pos="-0.0176807948 0.01807198457 -0.08141915075"/>
-        <site name="s27l" pos="-0.01629051476 0.0225306083 -0.0885484648"/>
-        <site name="s28l" pos="-0.0148757494 0.02520150207 -0.09651438163"/>
-        <site name="s29l" pos="-0.01346734226 0.02639275021 -0.10484979152"/>
-        <site name="s30l" pos="-0.01204765596 0.02698332446 -0.11324667473"/>
-        <site name="s31l" pos="-0.01046723227 0.02754276325 -0.12162723091"/>
-        <site name="s32l" pos="-0.00951529597 0.02819492788 -0.14662423967"/>
-        <site name="l120" pos="0.023534159 -0.022515159 -0.235165427"/>
-        <site name="l121" pos="0.025927472 -0.025462922 -0.256285234"/>
-        <site name="l122" pos="0.025174488 -0.027193667 -0.277661018"/>
-        <site name="l123" pos="0.02200132 -0.027136247 -0.298892542"/>
-        <site name="l124" pos="0.017715207 -0.02432216 -0.319728942"/>
-        <site name="l125" pos="0.013352985 -0.018059673 -0.339780802"/>
-        <site name="l126" pos="0.055412913 0.000036486 -0.275048177"/>
-        <site name="l127" pos="0.059008837 -0.002007915 -0.299703598"/>
-        <site name="l128" pos="0.062604761 -0.004052316 -0.324359018"/>
-        <site name="l10" pos="-0.002964795 -0.010378355 -0.310482445"/>
-        <body name="tibia_l" pos="0.021988 -0.0085393 -0.3638">
-          <!-- <inertial pos="0.0182825 0.00561612 -0.154954" quat="0.974419 0.00394456 -0.00906044 -0.224523" mass="0.213229" diaginertia="0.0028248 0.00281812 3.5167e-05"/> -->
-          <joint name="knee_angle_l" pos="0 0 0" axis="0.0270811 -0.997283 -0.0685032" range="-2 0"/>
-          <site name="left_knee_mimic" pos="0 0 0" size="0.015" rgba="0 0.7 1 1" group="1"/>
-          <geom type="mesh" rgba="1 1 1 1" mesh="tibia_l" density="3292.03"/>
-          <site name="tibia_l_IMU" pos=" 0.01875673 0.00702121 -0.19114679" />
-          <site name="l12" pos="-0.001497374 0.005591954 -0.047868267 "/>
-          <site name="l129" pos="-0.011100629 -0.00301946 -0.069848273 "/>
-          <site name="l130" pos="-0.007925331 -0.002535638 -0.08351852 "/>
-          <site name="l131" pos="-0.005693905 -0.00233758 -0.097381199 "/>
-          <site name="l132" pos="-0.004266391 -0.00238107 -0.111352527 "/>
-          <site name="l133" pos="-0.003310273 -0.002565423 -0.125364361 "/>
-          <site name="l134" pos="-0.002532498 -0.002802898 -0.13938634 "/>
-          <site name="l15" pos="0.033619043 0.032246515 -0.2618778 "/>
-          <site name="l135" pos="0.035997969 0.029150043 -0.283828455 "/>
-          <site name="l136" pos="0.037778869 0.024587428 -0.298151064 "/>
-          <site name="l137" pos="0.03900388 0.017651578 -0.311559387 "/>
-          <site name="l138" pos="0.040591179 0.009819398 -0.324441 "/>
-          <site name="l139" pos="0.0439738 0.003153937 -0.33759566 "/>
-          <site name="l140" pos="0.049903036 -0.000901669 -0.350931419 "/>
-          <site name="l141" pos="0.000524697 -0.001726796 -0.289621273 "/>
-          <site name="l142" pos="-0.002911196 -0.000577956 -0.302080661 "/>
-          <site name="l143" pos="-0.006273892 0.000875442 -0.314528419 "/>
-          <site name="l144" pos="-0.009692875 0.002291368 -0.326965721 "/>
-          <site name="l145" pos="-0.013407176 0.003022548 -0.339372031 "/>
-          <site name="l146" pos="-0.017575795 0.002565886 -0.351645031 "/>
-          <body name="patella_l">
-            <!-- <inertial pos="0.0442449 0.00305164 0.00824682" quat="0.995603 -0.038606 -0.0131624 -0.0843289" mass="0.00862605" diaginertia="8.33584e-07 5.60093e-07 5.08514e-07"/> -->
-            <!-- <joint name="patella_l_j" pos="0 0 0" axis="0 0 1" type="slide" range="-0.01 0.01"/> -->
-            <joint name="patella_l_j1" pos="0 0 0" axis="1 0 0" type="slide" limited="true" range="-0.015 0.01" damping="10" stiffness="10"/>
-            <geom type="mesh" rgba="1 1 1 1" mesh="patella_l" density="2732.66"/>
-            <site name="l11" pos="0.039227663 0.003129321 0.021813731"/>
+        <site name="femur_l_IMU" pos="0.0376789876728 -0.016170224665 -0.215884432844" quat="-0.453549939178 0.453549939109 0.542487283406 0.54248728349" />
+        <site name="s9l" pos="-0.0040361899313 0.0587261089059 -0.00678572564589" />
+        <site name="s10l" pos="-0.0035232884876 0.0599480695519 -0.0184806580033" />
+        <site name="s11l" pos="-0.00200627618045 0.0579056760242 -0.0299955318616" />
+        <site name="s13l" pos="-0.000117563106512 0.054590481904 -0.0411810196148" />
+        <site name="s14l" pos="0.00160075297101 0.0518661950693 -0.0525477891616" />
+        <site name="s15l" pos="0.0005272272804 0.0492997358978 -0.0770410961675" />
+        <site name="s17l" pos="0.00966978450007 0.0133167359038 -0.0521824129807" />
+        <site name="s18l" pos="0.0304935960574 0.016790247076 -0.0689034769079" />
+        <site name="s19l" pos="0.0347226008773 0.0143859181893 -0.0978996125319" />
+        <site name="s20l" pos="0.000350271057912 -0.010033611085 -0.090599203342" />
+        <site name="s21l" pos="0.00254520614708 -0.00756676523684 -0.0982694239723" />
+        <site name="s22l" pos="0.00453435482157 -0.00593837394039 -0.106214348231" />
+        <site name="s23l" pos="0.00628252473439 -0.0052092501132 -0.114345796042" />
+        <site name="s24l" pos="0.00776718748407 -0.00539015462744 -0.122561212533" />
+        <site name="s25l" pos="0.00898150342379 -0.00643959934658 -0.13075620656" />
+        <site name="s26l" pos="-0.0274935610586 0.0181886681138 -0.08145239489" />
+        <site name="s27l" pos="-0.0227556705652 0.0207894431804 -0.0908711102682" />
+        <site name="s28l" pos="-0.0183963852175 0.0231835718429 -0.100524475442" />
+        <site name="s29l" pos="-0.0144255189169 0.0253656672298 -0.110393212992" />
+        <site name="s31l" pos="-0.0106001290399 0.0274745548043 -0.121233114765" />
+        <site name="s32l" pos="-0.00775879916746 0.0262795139208 -0.143263602187" />
+        <site name="l120" pos="0.0233274026234 -0.0225965778459 -0.236147606687" />
+        <site name="l121" pos="0.0197045173372 -0.0237222120987 -0.251043766373" />
+        <site name="l122" pos="0.0157004019594 -0.0246249445952 -0.264797158074" />
+        <site name="l123" pos="0.0110960785764 -0.0253806399917 -0.278370303029" />
+        <site name="l124" pos="0.00589920698198 -0.0259873832337 -0.291735397429" />
+        <site name="l125" pos="0.000123430814176 -0.0264447778438 -0.304866852673" />
+        <site name="l126" pos="0.0569241575137 0.00181467639981 -0.250785435167" />
+        <site name="l127" pos="0.0641160049453 -0.00227412634806 -0.300096275989" />
+        <site name="l10" pos="-0.0021157325543 -0.0107256556041 -0.319435112034" />
+        <body name="tibia_l" pos="0.0219884931099 -0.0085392735051 -0.363802254189">
+          <inertial mass="0.953080500074" pos="0.0193331403653 0.0134312789066 -0.174520704363" fullinertia="0.0104896210058 0.0103726016451 0.00028231258337 -3.82371671363e-05 0.000200460794347 0.000171681228294" />
+          <joint name="knee_angle_l" pos="0 0 0" axis="0.0270809474471 -0.997283299643 -0.0685028651893" range="-2 0" ref="0" />
+          <site name="left_knee_mimic" pos="0 0 0" size="0.015" rgba="0 .7 1 0" group="1" />
+          <geom type="mesh" rgba="0 0 0 0" mesh="tibia_l" group="3" condim="1" name="tibia_l_collision" />
+          <site name="tibia_l_IMU" pos="0.0247049431641 -0.0142701984472 -0.141641575051" quat="-0.495881868848 0.49588186876 0.504084489096 0.504084489185" />
+          <site name="l12" pos="-0.0125629118288 -0.00466053874139 -0.104657596649" />
+          <site name="l129" pos="-0.0139564610275 -0.00375121456063 -0.0704740184592" />
+          <site name="l130" pos="-0.00839596067529 -0.00263385245963 -0.0812096168034" />
+          <site name="l131" pos="-0.00634425743067 -0.00240959082386 -0.0927288305956" />
+          <site name="l132" pos="-0.00490207108135 -0.00236992875921 -0.104343196059" />
+          <site name="l133" pos="-0.00391985412022 -0.00246877427484 -0.11600552515" />
+          <site name="l134" pos="-0.00253510767604 -0.00284035631157 -0.139370757505" />
+          <site name="l15" pos="0.0336219878449 0.0322497623947 -0.264864214678" />
+          <site name="l135" pos="0.0358318561638 0.0292563490927 -0.283856231186" />
+          <site name="l136" pos="0.0375771015289 0.0254785407493 -0.295765127113" />
+          <site name="l137" pos="0.0387566832647 0.0200204978179 -0.307078729053" />
+          <site name="l138" pos="0.0398269402313 0.0135860917233 -0.317893418678" />
+          <site name="l139" pos="0.0416243756245 0.00723535205412 -0.32865260574" />
+          <site name="l140" pos="0.0501010337462 -0.000919446435059 -0.35078303983" />
+          <site name="l141" pos="0.000532504489567 -0.00178218831028 -0.289605604519" />
+          <site name="l142" pos="-0.00227624021284 -0.000878696396044 -0.300009283163" />
+          <site name="l143" pos="-0.0051349679267 0.00029759911527 -0.310370812204" />
+          <site name="l144" pos="-0.0079610440982 0.00155191342855 -0.320732444605" />
+          <site name="l145" pos="-0.0108863470753 0.00256822516039 -0.331092588965" />
+          <site name="l146" pos="-0.0175695967854 0.00247336422897 -0.351631591645" />
+          <body name="patella_l" pos="0.005 0 0">
+            <inertial mass="0.0179257438804" pos="0.0441979332986 0.00297075549415 0.00919759754958" fullinertia="1.32972812098e-06 1.03080007109e-06 9.93969485985e-07 -3.8867040101e-08 -6.0412868468e-09 -7.3833920696e-09" />
+            <joint name="patella_l_j1" pos="0 0 0" axis="1 0 0" type="slide" limited="true" range="-0.02 0.005" damping="10" stiffness="10" margin="0" ref="0" />
+            <geom type="mesh" rgba="0 0 0 0" mesh="patella_l" group="3" condim="1" name="patella_l_collision" />
+            <site name="l11" pos="0.0422461808146 0.00139380325921 0.0215551571004" />
+            <geom name="cad_43" type="mesh" mesh="part_043" pos="0.0442581086578 0.00349464244002 0.0101292600819" quat="-0.0451526323772 0.184857823797 0.979697607418 0.0630985165397" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
           </body>
-          <body name="talus_l" pos="0.022557 0.0061213 -0.38882">
-            <!-- <inertial pos="0.000649896 -0.00246879 0.00548373" quat="0.00555935 0.743147 -0.203175 0.637512" mass="0.029389" diaginertia="6.62338e-06 6.09418e-06 3.53562e-06"/> -->
-            <joint name="ankle_angle_l" pos="0 0 0" axis="0.051785 -0.99459 -0.090048" range="-0.5 0.7" damping="1.5" stiffness="2" ref="0.028"/>
-            <site name="left_foot_mimic" pos="0 0 0" size="0.015" rgba="0 0.7 1 1" group="1"/>
-            <geom type="mesh" rgba="1 1 1 1" mesh="talus_l" density="2718.18"/>
-            <body name="foot_l" pos="-0.0086471 -0.00034291 -0.015818">
-              <!-- <inertial pos="0.0240471 0.00247979 -0.0044882" quat="0.0994478 0.680587 0.0672607 0.722764" mass="0.112365" diaginertia="0.000223101 0.000216049 2.78436e-05"/> -->
-              <joint name="subtalar_angle_l" pos="0 0 0" axis="-0.762058 0.313439 -0.566589" range="-1 1" />
-              <geom name="foot_geom_l" type="mesh" rgba="1 1 1 1" mesh="foot_l" density="2718.18"/>
-              <site name="foot_l_IMU" pos="0.05889385 0.00476238  0.008022"/>
-              <site name="l13" pos="-0.042778129 0.000869093 -0.013825398"/>
-              <site name="l14" pos="0.062004826 -0.01668013 0.014081972"/>
-              <site name="l147" pos="-0.042778129 0.000869093 -0.001" />
-              <body name="toe_l" pos="0.11963 0.012783 -0.01619">
-                <!-- <inertial pos="0.017277 -0.00821652 -0.00133839" quat="-0.186453 0.72691 -0.0994773 0.653408" mass="0.00196768" diaginertia="2.29553e-07 2.27545e-07 2.30729e-08"/> -->
-                <joint name="mtp_angle_l" pos="0 0 0" axis="0.375959 -0.926408 0.02056" range="-1 1"/>
-                <geom type="mesh" rgba="1 1 1 1" mesh="toe_l" density="2718.18"/>
+          <body name="talus_l" pos="0.0230151464491 0.0067178737362 -0.390239595363" quat="0.999251942898 0.000515696542188 -0.0386517003432 0.00115530592713">
+            <inertial mass="0.0776282332608" pos="0.000145459754985 -0.00244435794673 0.0071943165315" fullinertia="1.02520428603e-05 1.48961165832e-05 1.62318167042e-05 2.10355718418e-06 6.52620580241e-07 -3.14475964512e-08" />
+            <joint name="ankle_angle_l" pos="0 0 0" axis="0.0133350018686 -0.999464712549 0.0298741710226" range="-0.605364094271 0.594635905729" damping="1.5" stiffness="2" ref="0" />
+            <site name="left_foot_mimic" pos="0 0 0" size="0.015" rgba="0 .7 1 0" group="1" />
+            <geom type="mesh" rgba="0 0 0 0" mesh="talus_l" group="3" condim="1" name="talus_l_collision" />
+            <body name="foot_l" pos="0.00492674820056 -0.00955270388085 -0.00885576511924" quat="0.985454554029 0.151926194753 -0.0480727620931 0.0590488173966">
+              <inertial mass="0.310636979108" pos="0.0185851813683 0.00410857943976 -0.0175924461844" fullinertia="0.000102361238222 0.000566763735079 0.000558836196822 3.51026957546e-05 5.68726889622e-05 1.00291210652e-05" />
+              <joint name="subtalar_angle_l" pos="0 0 0" axis="-0.894003387139 0.282882173218 -0.347470315077" range="-0.658464115472 1.34153588453" ref="0" />
+              <geom name="foot_geom_l" type="mesh" rgba="0 0 0 0" mesh="foot_l" group="3" condim="3" margin="0.00015" />
+              <site name="foot_l_IMU" pos="0.0470793646485 0.0132911622018 0.0124091945975" quat="-0.160908384739 5.63430332554e-11 0.9869693469 1.00271137814e-10" />
+              <site name="l13" pos="-0.0540434398155 0.00387190410522 -0.0180957196107" />
+              <site name="l14" pos="0.0495436309344 -0.00510590990687 0.00264724762561" />
+              <body name="toe_l" pos="0.0921669845495 0.00339537633981 -0.0454053850968" quat="0.995053957609 0.0290125568362 -0.0927647074834 0.0205085845077">
+                <inertial mass="0.0249093218852" pos="0.0154559470176 -0.0130640633199 -0.00353620705326" fullinertia="1.44928497241e-05 6.12691776876e-06 1.78252409907e-05 4.16955719395e-06 3.56969819656e-07 2.719178696e-06" />
+                <joint name="mtp_angle_l" pos="0 0 0" axis="0.292065166986 -0.933848744683 0.206456921143" range="-1.199 0.801" ref="0" />
+                <geom type="mesh" rgba="0 0 0 0" mesh="toe_l" group="3" condim="3" name="toe_l_collision" margin="0.00015" />
+                <geom name="cad_33" type="mesh" mesh="part_033" pos="0.0151417114277 -0.00535119099673 -0.00534681707687" quat="-0.145835590905 -0.693822477012 0.702564043054 -0.0612055244794" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
               </body>
+              <geom name="cad_31" type="mesh" mesh="part_031" pos="0.0255839263487 0.00771518369383 -0.0176936937211" quat="-0.145835590905 -0.693822477012 0.702564043054 -0.0612055244794" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
+              <geom name="cad_122" type="mesh" mesh="part_117" pos="0.0522629558462 0.00730385089547 0.0104830491035" quat="0.697892718087 -0.697892717946 0.113779410038 0.113779409959" rgba=".05 .5 .41 1" contype="0" conaffinity="0" group="0" mass="0" />
             </body>
+            <geom name="cad_3" type="mesh" mesh="part_003" pos="-0.00137777453727 -0.000257825561458 0.00690937031964" quat="0.531980211657 0.329692700142 0.651695347235 0.428477481637" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
           </body>
+          <geom name="cad_27" type="mesh" mesh="part_027" pos="0.0234763349094 0.0321643677011 -0.179711253274" quat="0.754557638856 -0.049372799766 0.0689441069344 0.650731746887" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_28" type="mesh" mesh="part_028" pos="0.0160862880793 0.0148575514703 -0.302332550944" quat="0.00138043955141 0.00600650821499 0.998297262276 -0.0580051064889" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_29" type="mesh" mesh="part_029" pos="0.0146404432307 0.00238029813146 -0.19924345488" quat="0.00138043955141 0.00600650821499 0.998297262276 -0.0580051064889" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_30" type="mesh" mesh="part_030" pos="0.000551370759478 -0.00179428991991 -0.100901605029" quat="0.00138043955141 0.00600650821499 0.998297262276 -0.0580051064889" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <geom name="cad_124" type="mesh" mesh="part_117" pos="0.0188091055702 -0.0140902238503 -0.147266009161" quat="0.712883121124 1.1439957187e-10 0.701282864197 1.18994861759e-11" rgba=".05 .5 .41 1" contype="0" conaffinity="0" group="0" mass="0" />
+          <site name="lvia77" pos="0.0449802364773 0.00215865697511 -0.339691220507" />
+          <site name="lvia67" pos="-0.00317557858221 -0.00263902650762 -0.127685420198" />
+          <site name="lvia72" pos="-0.0140662898694 0.00294888041204 -0.341416684452" />
         </body>
+        <geom name="cad_36" type="mesh" mesh="part_036" pos="0.0137804996 0.00895721630726 -0.183836725041" quat="0.00136754026833 0.00605625236631 0.998296632267 -0.0580110820935" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_37" type="mesh" mesh="part_027" pos="0.016705428728 0.0506750709689 -0.161245268628" quat="0.00136754026833 0.00605625236631 0.998296632267 -0.0580110820935" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_38" type="mesh" mesh="part_038" pos="0.00810358717922 0.0292743392994 -0.232812958731" quat="-0.622546603706 -0.0905129292529 0.0633179627686 0.774747682438" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_39" type="mesh" mesh="part_039" pos="0.00303860751283 0.0248096328654 -0.117965146041" quat="0.00136754026833 0.00605625236631 0.998296632267 -0.0580110820935" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_40" type="mesh" mesh="part_038" pos="-0.00162320724746 -0.00458399368968 -0.228651253674" quat="0.00136754026833 0.00605625236631 0.998296632267 -0.0580110820935" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_41" type="mesh" mesh="part_041" pos="0.0279875902322 -0.00560391964278 -0.276846521514" quat="0.00136754026833 0.00605625236631 0.998296632267 -0.0580110820935" rgba=".45 .58 .69 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_42" type="mesh" mesh="part_042" pos="-0.00925760793263 0.0530162444579 -0.0294147530604" quat="-0.524441960863 -0.467798419038 0.531865753497 0.472487131136" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <geom name="cad_123" type="mesh" mesh="part_117" pos="0.0327656039306 -0.015990250068 -0.222384726698" quat="0.767192873667 1.14986819063e-10 0.64141647515 2.62131613459e-12" rgba=".05 .5 .41 1" contype="0" conaffinity="0" group="0" mass="0" />
+        <site name="lvia17" pos="-0.00621702130223 -0.0267526074843 -0.317739547861" />
       </body>
+      <geom name="cad_13" type="mesh" mesh="part_013" pos="-0.0300402673543 0.0684443776943 -0.072852470544" quat="-0.500000000303 -0.499999999625 0.49999999965 0.500000000422" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_14" type="mesh" mesh="part_014" pos="0.0479911325325 0.0715016052133 -0.00248682827876" quat="0.039025964589 0.706029017931 0.706029017825 0.0390259646509" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_15" type="mesh" mesh="part_015" pos="-0.0513048105791 0.0486154623613 -0.00385034974291" quat="-0.500000000303 -0.499999999625 0.49999999965 0.500000000422" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_16" type="mesh" mesh="part_016" pos="0.0293881731297 -0.0821735844303 -0.0145338777988" quat="0.689205782019 -0.687781717129 -0.158099304372 -0.164183767688" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_17" type="mesh" mesh="part_017" pos="0.0103264153689 -0.0359092142707 -0.10494315652" quat="-0.304692190635 0.634621208661 -0.307396814875 0.640254471822" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_18" type="mesh" mesh="part_018" pos="-0.0300402673739 -0.0684443779016 -0.072852470557" quat="0.499999999649 0.500000000422 0.500000000303 0.499999999625" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_19" type="mesh" mesh="part_017" pos="-0.0198891365477 0.0808264155758 0.0282443961264" quat="0.5521626047 -0.548237484675 -0.441719886233 -0.446582199012" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_20" type="mesh" mesh="part_020" pos="0.047991132512 -0.0715016054564 -0.00248682829235" quat="-0.706029017826 -0.0390259646505 0.0390259645894 0.70602901793" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_21" type="mesh" mesh="part_021" pos="-0.00252456177403 1.84034187889e-09 -0.0452425580564" quat="0.499999999646 -0.500000000282 0.500000000443 -0.499999999628" rgba=".86 .89 .91 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_22" type="mesh" mesh="part_022" pos="-0.0513055314367 -0.0486154625756 -0.00385034975215" quat="0.499999999649 0.500000000422 0.500000000303 0.499999999625" rgba=".95 .51 .11 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_23" type="mesh" mesh="part_023" pos="0.0293881731533 0.0821735841841 -0.0145338777693" quat="-0.68778171723 0.689205781919 0.164183767561 0.1580993045" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_24" type="mesh" mesh="part_024" pos="-0.0198891365709 -0.0808264158233 0.0282443960973" quat="-0.548237484711 0.552162604665 0.446582198854 0.441719886392" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_25" type="mesh" mesh="part_024" pos="0.0103264153792 0.0359092140624 -0.104943156507" quat="-0.63462120876 0.304692190613 0.640254471834 -0.307396814668" rgba=".24 .32 .43 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_118" type="mesh" mesh="part_118" pos="0.0163138867275 1.41588540892e-09 -0.0550781438107" quat="-1.28376290795e-11 0.707106781699 -1.14298008827e-10 0.707106780674" rgba=".18 .23 .29 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <geom name="cad_119" type="mesh" mesh="part_117" pos="0.00552695769938 -0.0059873113067 -0.081679974626" quat="0.70710678125 -0.707106781123 5.63525870776e-10 4.62065508434e-10" rgba=".05 .5 .41 1" contype="0" conaffinity="0" group="0" mass="0" />
+      <site name="rvia40" pos="0.0442376024548 -0.0696004096991 0.0189482850403" />
+      <site name="rvia43" pos="0.0694860798804 -0.0839934587387 -0.0116151775292" />
+      <site name="lvia40" pos="0.0442376024748 0.0696004094203 0.0189482850771" />
+      <site name="lvia43" pos="0.0694860799045 0.0839934584688 -0.0116151774848" />
+      <site name="hip_rm_via" pos="0.00959180231274948 -0.121509485911826 0.0203333690491736" />
+      <site name="hip_lm_via" pos="0.00959180231274948 0.121509485911826 0.0203333690491736" />
     </body>
   </worldbody>
   <tendon>
     <spatial name="hip_rf_tendon" range="0.195 0.237">
-      <site site="r3"></site>
-      <site site="r26"></site>
-      <site site="r29"></site>
-      <site site="r27"></site>
-      <site site="r28"></site>
-      <site site="r30"></site>
-      <site site="r31"></site>
-      <site site="s17r"></site>
+      <site site="r3" />
+      <site site="r26" />
+      <site site="r29" />
+      <site site="rvia40" />
+      <site site="r27" />
+      <site site="r28" />
+      <site site="rvia43" />
+      <site site="r30" />
+      <site site="r31" />
+      <site site="s17r" />
     </spatial>
     <spatial name="hip_lf_tendon" range="0.195 0.237">
-      <site site="l3"></site>
-      <site site="l26"></site>
-      <site site="l29"></site>
-      <site site="l27"></site>
-      <site site="l28"></site>
-      <site site="l30"></site>
-      <site site="l31"></site>
-      <site site="s17l"></site>
+      <site site="l3" />
+      <site site="l26" />
+      <site site="l29" />
+      <site site="lvia40" />
+      <site site="l27" />
+      <site site="l28" />
+      <site site="lvia43" />
+      <site site="l30" />
+      <site site="l31" />
+      <site site="s17l" />
     </spatial>
     <spatial name="hip_rb_tendon" range="0.235 0.280">
-      <site site="r5"></site>
-      <site site="r92"></site>
-      <site site="r93"></site>
-      <site site="r94"></site>
-      <site site="r95"></site>
-      <site site="r96"></site>
-      <site site="r97"></site>
-      <site site="r98"></site>
-      <site site="s26r"></site>
-      <site site="s27r"></site>
-      <site site="s28r"></site>
-      <site site="s29r"></site>
-      <site site="s30r"></site>
-      <site site="s31r"></site>
-      <site site="s32r"></site>
+      <site site="r5" />
+      <site site="r92" />
+      <site site="r93" />
+      <site site="r94" />
+      <site site="r95" />
+      <site site="r96" />
+      <site site="r97" />
+      <site site="r98" />
+      <site site="s26r" />
+      <site site="s27r" />
+      <site site="s28r" />
+      <site site="s29r" />
+      <site site="s31r" />
+      <site site="s32r" />
     </spatial>
     <spatial name="hip_lb_tendon" range="0.235 0.280">
-      <site site="l5"></site>
-      <site site="l92"></site>
-      <site site="l93"></site>
-      <site site="l94"></site>
-      <site site="l95"></site>
-      <site site="l96"></site>
-      <site site="l97"></site>
-      <site site="l98"></site>
-      <site site="s26l"></site>
-      <site site="s27l"></site>
-      <site site="s28l"></site>
-      <site site="s29l"></site>
-      <site site="s30l"></site>
-      <site site="s31l"></site>
-      <site site="s32l"></site>
+      <site site="l5" />
+      <site site="l92" />
+      <site site="l93" />
+      <site site="l94" />
+      <site site="l95" />
+      <site site="l96" />
+      <site site="l97" />
+      <site site="l98" />
+      <site site="s26l" />
+      <site site="s27l" />
+      <site site="s28l" />
+      <site site="s29l" />
+      <site site="s31l" />
+      <site site="s32l" />
     </spatial>
     <spatial name="hip_rm_tendon" range="0.17 0.210">
-      <site site="r2"></site>
-      <site site="s9r"></site>
-      <site site="s10r"></site>
-      <site site="s11r"></site>
-      <site site="s12r"></site>
-      <site site="s13r"></site>
-      <site site="s14r"></site>
-      <site site="s15r"></site>
+      <site site="r2" />
+      <site site="hip_rm_via" />
+      <site site="s9r" />
+      <site site="s10r" />
+      <site site="s11r" />
+      <site site="s13r" />
+      <site site="s14r" />
+      <site site="s15r" />
     </spatial>
     <spatial name="hip_lm_tendon" range="0.17 0.210">
-      <site site="l2"></site>
-      <site site="s9l"></site>
-      <site site="s10l"></site>
-      <site site="s11l"></site>
-      <site site="s12l"></site>
-      <site site="s13l"></site>
-      <site site="s14l"></site>
-      <site site="s15l"></site>
+      <site site="l2" />
+      <site site="hip_lm_via" />
+      <site site="s9l" />
+      <site site="s10l" />
+      <site site="s11l" />
+      <site site="s13l" />
+      <site site="s14l" />
+      <site site="s15l" />
     </spatial>
     <spatial name="knee_rf_tendon" range="0.335 0.405">
-      <site site="r0"></site>
-      <site site="s16r"></site>
-      <site site="s18r"></site>
-      <site site="s19r"></site>
-      <site site="r126"></site>
-      <site site="r127"></site>
-      <site site="r128"></site>
-      <geom geom="knee_r"/>
-      <site site="r11"></site>
+      <site site="r0" />
+      <site site="s18r" />
+      <site site="s19r" />
+      <site site="r126" />
+      <site site="r127" />
+      <geom geom="knee_r" sidesite="side_r" />
+      <site site="r11" />
     </spatial>
     <spatial name="knee_lf_tendon" range="0.335 0.405">
-      <site site="l0"></site>
-      <site site="s16l"></site>
-      <site site="s18l"></site>
-      <site site="s19l"></site>
-      <site site="l126"></site>
-      <site site="l127"></site>
-      <site site="l128"></site>
-      <geom geom="knee_l" sidesite="side_l"/>
-      <site site="l11"></site>
+      <site site="l0" />
+      <site site="s18l" />
+      <site site="s19l" />
+      <site site="l126" />
+      <site site="l127" />
+      <geom geom="knee_l" sidesite="side_l" />
+      <site site="l11" />
     </spatial>
-    <spatial name="knee_rb_tendon" range="0.380 0.405">
-      <site site="r6"></site>
-      <site site="s20r"></site>
-      <site site="s21r"></site>
-      <site site="s22r"></site>
-      <site site="s23r"></site>
-      <site site="s24r"></site>
-      <site site="s25r"></site>
-      <site site="r120"></site>
-      <site site="r121"></site>
-      <site site="r122"></site>
-      <site site="r123"></site>
-      <site site="r124"></site>
-      <site site="r125"></site>
-       <!-- <site site="r10"></site> -->
-      <site site="r12"></site>
+    <spatial name="knee_rb_tendon" range="0.420 0.445">
+      <site site="r6" />
+      <site site="s20r" />
+      <site site="s21r" />
+      <site site="s22r" />
+      <site site="s23r" />
+      <site site="s24r" />
+      <site site="s25r" />
+      <site site="r120" />
+      <site site="r121" />
+      <site site="r122" />
+      <site site="r123" />
+      <site site="r124" />
+      <site site="r125" />
+      <site site="rvia17" />
+      <site site="r12" />
     </spatial>
-    <spatial name="knee_lb_tendon" range="0.380 0.405">
-      <site site="l6"></site>
-      <site site="s20l"></site>
-      <site site="s21l"></site>
-      <site site="s22l"></site>
-      <site site="s23l"></site>
-      <site site="s24l"></site>
-      <site site="s25l"></site>
-      <site site="l120"></site>
-      <site site="l121"></site>
-      <site site="l122"></site>
-      <site site="l123"></site>
-      <site site="l124"></site>
-      <site site="l125"></site>\
-      <!-- <site site="l10"></site> -->
-      <site site="l12"></site>
+    <spatial name="knee_lb_tendon" range="0.420 0.445">
+      <site site="l6" />
+      <site site="s20l" />
+      <site site="s21l" />
+      <site site="s22l" />
+      <site site="s23l" />
+      <site site="s24l" />
+      <site site="s25l" />
+      <site site="l120" />
+      <site site="l121" />
+      <site site="l122" />
+      <site site="l123" />
+      <site site="l124" />
+      <site site="l125" />
+      <site site="lvia17" />
+      <site site="l12" />
     </spatial>
-
     <spatial name="ankle_rf_tendon" range="0.129 0.173">
-      <site site="r15"></site>
-      <site site="r135"></site>
-      <site site="r136"></site>
-      <site site="r137"></site>
-      <site site="r138"></site>
-      <site site="r139"></site>
-      <site site="r140"></site>
-      <site site="r14"></site>
+      <site site="r15" />
+      <site site="r135" />
+      <site site="r136" />
+      <site site="r137" />
+      <site site="r138" />
+      <site site="r139" />
+      <site site="rvia77" />
+      <site site="r140" />
+      <site site="r14" />
     </spatial>
     <spatial name="ankle_lf_tendon" range="0.1295 0.173">
-      <site site="l15"></site>
-      <site site="l135"></site>
-      <site site="l136"></site>
-      <site site="l137"></site>
-      <site site="l138"></site>
-      <site site="l139"></site>
-      <site site="l140"></site>
-      <site site="l14"></site>
+      <site site="l15" />
+      <site site="l135" />
+      <site site="l136" />
+      <site site="l137" />
+      <site site="l138" />
+      <site site="l139" />
+      <site site="lvia77" />
+      <site site="l140" />
+      <site site="l14" />
     </spatial>
     <spatial name="ankle_rb_tendon" range="0.36 0.505">
-      <site site="r10"></site>
-      <site site="r129"></site>
-      <site site="r130"></site>
-      <site site="r131"></site>
-      <site site="r132"></site>
-      <site site="r133"></site>
-      <site site="r134"></site>
-      <site site="r141"></site>
-      <site site="r142"></site>
-      <site site="r143"></site>
-      <site site="r144"></site>
-      <site site="r145"></site>
-      <site site="r146"></site>
-      <site site="r147"></site>
-      <site site="r13"></site>
+      <site site="r10" />
+      <site site="r129" />
+      <site site="r130" />
+      <site site="r131" />
+      <site site="r132" />
+      <site site="r133" />
+      <site site="rvia67" />
+      <site site="r134" />
+      <site site="r141" />
+      <site site="r142" />
+      <site site="r143" />
+      <site site="r144" />
+      <site site="r145" />
+      <site site="rvia72" />
+      <site site="r146" />
+      <site site="r13" />
     </spatial>
     <spatial name="ankle_lb_tendon" range="0.36 0.505">
-      <site site="l10"></site>
-      <site site="l129"></site>
-      <site site="l130"></site>
-      <site site="l131"></site>
-      <site site="l132"></site>
-      <site site="l133"></site>
-      <site site="l134"></site>
-      <site site="l141"></site>
-      <site site="l142"></site>
-      <site site="l143"></site>
-      <site site="l144"></site>
-      <site site="l145"></site>
-      <site site="l146"></site>
-      <site site="l147"></site>
-      <site site="l13"></site>
+      <site site="l10" />
+      <site site="l129" />
+      <site site="l130" />
+      <site site="l131" />
+      <site site="l132" />
+      <site site="l133" />
+      <site site="lvia67" />
+      <site site="l134" />
+      <site site="l141" />
+      <site site="l142" />
+      <site site="l143" />
+      <site site="l144" />
+      <site site="l145" />
+      <site site="lvia72" />
+      <site site="l146" />
+      <site site="l13" />
     </spatial>
   </tendon>
   <equality>
-    <joint joint1="patella_r_j1" joint2= "knee_angle_r" active="true" polycoef="0.005 0.012 0  0 0" solref="0.001 1" solimp="0.99 0.999 0.001"/>
-    <joint joint1="patella_l_j1" joint2= "knee_angle_l"  active="true" polycoef="0.005 0.012 0  0 0" solref="0.001 1" solimp="0.99 0.999 0.001"/>
+    <joint joint1="patella_r_j1" joint2="knee_angle_r" active="true" polycoef="0 0.012 0 0 0" solref="0.001 1" solimp="0.99 0.999 0.001" />
+    <joint joint1="patella_l_j1" joint2="knee_angle_l" active="true" polycoef="0 0.012 0 0 0" solref="0.001 1" solimp="0.99 0.999 0.001" />
   </equality>
   <actuator>
-    <!-- <position name="kneer" joint="knee_angle_r" ctrlrange="-2 0" kp="1000"/>
-    <position name="kneel" joint="knee_angle_l" ctrlrange="-2 0" kp="1000"/> -->
-    <!-- <muscle name="hip_rm" tendon="hip_rm_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="hip_lm" tendon="hip_lm_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="hip_rb" tendon="hip_rb_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="hip_lb" tendon="hip_lb_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="hip_rf" tendon="hip_rf_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="hip_lf" tendon="hip_lf_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="knee_rb" tendon="knee_rb_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="knee_lb" tendon="knee_lb_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="knee_rf" tendon="knee_rf_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="knee_lf" tendon="knee_lf_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="ankle_rb" tendon="ankle_rb_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="ankle_lb" tendon="ankle_lb_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="ankle_rf" tendon="ankle_rf_tendon" ctrlrange="0.0 1" force="2500"/>
-    <muscle name="ankle_lf" tendon="ankle_lf_tendon" ctrlrange="0.0 1" force="2500"/> -->
-    <position name="hip_rm" tendon="hip_rm_tendon" kp="50000"  ctrlrange="0.15 0.21" forcerange="-450 0" />
-    <position name="hip_lm" tendon="hip_lm_tendon" kp="50000"  ctrlrange="0.15 0.21" forcerange="-450 0" />
-    <position name="hip_rb" tendon="hip_rb_tendon" ctrlrange="0.21 0.280" kp="50000" forcerange="-450 0" />
-    <position name="hip_lb" tendon="hip_lb_tendon" ctrlrange="0.21 0.280" kp="50000" forcerange="-450 0" />
+    <position name="hip_rm" tendon="hip_rm_tendon" kp="50000" ctrlrange="0.155 0.210" forcerange="-450 0" />
+    <position name="hip_lm" tendon="hip_lm_tendon" kp="50000" ctrlrange="0.155 0.210" forcerange="-450 0" />
+    <position name="hip_rb" tendon="hip_rb_tendon" ctrlrange="0.215 0.280" kp="50000" forcerange="-450 0" />
+    <position name="hip_lb" tendon="hip_lb_tendon" ctrlrange="0.215 0.280" kp="50000" forcerange="-450 0" />
     <position name="hip_rf" tendon="hip_rf_tendon" ctrlrange="0.175 0.237" kp="50000" forcerange="-450 0" />
     <position name="hip_lf" tendon="hip_lf_tendon" ctrlrange="0.175 0.237" kp="50000" forcerange="-450 0" />
-    <position name="knee_rb" tendon="knee_rb_tendon" ctrlrange="0.32 0.405" kp="50000" forcerange="-600 0" />
-    <position name="knee_lb" tendon="knee_lb_tendon" ctrlrange="0.32 0.405" kp="50000" forcerange="-600 0" />
-    <position name="knee_rf" tendon="knee_rf_tendon" ctrlrange="0.335 0.405" kp="50000" forcerange="-500 0" kv="70"/>
-    <position name="knee_lf" tendon="knee_lf_tendon" ctrlrange="0.335 0.405" kp="50000" forcerange="-500 0" kv="70"/>
-    <position name="ankle_rb" tendon="ankle_rb_tendon" ctrlrange="0.323 0.505" kp="5000" forcerange="-400 0" kv="250"/>
-    <position name="ankle_lb" tendon="ankle_lb_tendon" ctrlrange="0.323 0.505" kp="5000" forcerange="-400 0" kv="250"/>
-    <position name="ankle_rf" tendon="ankle_rf_tendon" ctrlrange="0.0885 0.173" kp="10000" forcerange="-400 0" kv="70"/>
-    <position name="ankle_lf" tendon="ankle_lf_tendon" ctrlrange="0.0885 0.173" kp="10000" forcerange="-400 0" kv="70"/>
-  </actuator> 
+    <position name="knee_rb" tendon="knee_rb_tendon" ctrlrange="0.36 0.445" kp="50000" forcerange="-600 0" />
+    <position name="knee_lb" tendon="knee_lb_tendon" ctrlrange="0.36 0.445" kp="50000" forcerange="-600 0" />
+    <position name="knee_rf" tendon="knee_rf_tendon" ctrlrange="0.335 0.405" kp="50000" forcerange="-500 0" kv="70" />
+    <position name="knee_lf" tendon="knee_lf_tendon" ctrlrange="0.335 0.405" kp="50000" forcerange="-500 0" kv="70" />
+    <position name="ankle_rb" tendon="ankle_rb_tendon" ctrlrange="0.440 0.505" kp="5000" forcerange="-400 0" kv="250" />
+    <position name="ankle_lb" tendon="ankle_lb_tendon" ctrlrange="0.440 0.505" kp="5000" forcerange="-400 0" kv="250" />
+    <position name="ankle_rf" tendon="ankle_rf_tendon" ctrlrange="0.118 0.173" kp="10000" forcerange="-400 0" kv="70" />
+    <position name="ankle_lf" tendon="ankle_lf_tendon" ctrlrange="0.118 0.173" kp="10000" forcerange="-400 0" kv="70" />
+  </actuator>
   <sensor>
-    <accelerometer name="rootacc" site="rootIMU"/>
-    <gyro name="rootgyro" site="rootIMU"/>
-    <accelerometer name="femur_racc" site="femur_r_IMU"/>
-    <gyro name="femur_rgyro" site="femur_r_IMU"/>
-    <accelerometer name="tibia_racc" site="tibia_r_IMU"/>
-    <gyro name="tibia_rgyro" site="tibia_r_IMU"/>
-    <accelerometer name="foot_racc" site="foot_r_IMU"/>
-    <gyro name="foot_rgyro" site="foot_r_IMU"/>
-    <accelerometer name="femur_lacc" site="femur_l_IMU"/>
-    <gyro name="femur_lgyro" site="femur_l_IMU"/>
-    <accelerometer name="tibia_lacc" site="tibia_l_IMU"/>
-    <gyro name="tibia_lgyro" site="tibia_l_IMU"/>
-    <accelerometer name="foot_lacc" site="foot_l_IMU"/>
-    <gyro name="foot_lgyro" site="foot_l_IMU"/>
-    <framepos name="lfootpos" objtype="body" objname="foot_l" reftype="site" refname = "root"/>
-    <framepos name="rfootpos" objtype="body" objname="foot_r" reftype="site" refname = "root"/>
-    <framelinvel name="lfootvel" objtype="body" objname="foot_l" reftype="site" refname = "root"/>
-    <framelinvel name="rfootvel" objtype="body" objname="foot_r" reftype="site" refname = "root"/>
-    <velocimeter name="rootvel" site="rootIMU"/>
+    <accelerometer name="rootacc" site="rootIMU" />
+    <gyro name="rootgyro" site="rootIMU" />
+    <accelerometer name="femur_racc" site="femur_r_IMU" />
+    <gyro name="femur_rgyro" site="femur_r_IMU" />
+    <accelerometer name="tibia_racc" site="tibia_r_IMU" />
+    <gyro name="tibia_rgyro" site="tibia_r_IMU" />
+    <accelerometer name="foot_racc" site="foot_r_IMU" />
+    <gyro name="foot_rgyro" site="foot_r_IMU" />
+    <accelerometer name="femur_lacc" site="femur_l_IMU" />
+    <gyro name="femur_lgyro" site="femur_l_IMU" />
+    <accelerometer name="tibia_lacc" site="tibia_l_IMU" />
+    <gyro name="tibia_lgyro" site="tibia_l_IMU" />
+    <accelerometer name="foot_lacc" site="foot_l_IMU" />
+    <gyro name="foot_lgyro" site="foot_l_IMU" />
+    <framepos name="lfootpos" objtype="body" objname="foot_l" reftype="site" refname="root" />
+    <framepos name="rfootpos" objtype="body" objname="foot_r" reftype="site" refname="root" />
+    <framelinvel name="lfootvel" objtype="body" objname="foot_l" reftype="site" refname="root" />
+    <framelinvel name="rfootvel" objtype="body" objname="foot_r" reftype="site" refname="root" />
+    <velocimeter name="rootvel" site="rootIMU" />
   </sensor>
+  <keyframe>
+    <key name="feet_down" qpos="0 0 0.879752579313 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" ctrl="0.197798688451993 0.197798688571287 0.253902891683 0.253902891684 0.213039679461 0.21303967946 0.43966402481 0.439664024809 0.39063547195 0.390635471949 0.474442234045 0.474442233974 0.141509139568 0.141509139487" />
+    <key name="assembly" qpos="0 0 0.9073 1 0 0 0 0.0596124974939 0 0 0 -0.005 -0.0773640942707 0.341535884528 -0.199 0.0596124974939 0 0 0 -0.005 -0.0773640942707 0.341535884528 -0.199" ctrl="0.198039579969611 0.198039580088126 0.256375386067 0.256375386067 0.211202068604 0.211202068604 0.442274777622 0.442274777622 0.388442157167 0.388442157167 0.467230373207 0.467230373206 0.14874779495 0.14874779495" />
+  </keyframe>
 </mujoco>

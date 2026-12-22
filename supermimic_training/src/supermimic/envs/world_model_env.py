@@ -182,7 +182,9 @@ class WorldModelEnv:
     """Noise the sampled predecessor window; clamp-padded slots (before the
     episode start) share the oldest real frame's single noise realization, the
     way the real-sim ring's reset padding does."""
-    noisy = self.representation.add_proprio_noise(batch["sensor_window"][:, :-1])
+    noisy = self.representation.add_proprio_noise(
+      batch["sensor_window"][:, :-1], self.sim_ctx
+    )
     pad = batch["pad_mask"][:, :-1]  # padding is a leading run (sample_causal)
     first_real = (~pad).int().argmax(dim=1)
     shared = noisy[torch.arange(len(noisy), device=noisy.device), first_real]

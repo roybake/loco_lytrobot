@@ -14,6 +14,7 @@ from supermimic.tasks.lyt.environment import (
   unhealthy_state,
 )
 from supermimic.tasks.lyt.episode import (
+  launch_steps,
   slew_speed,
   slew_velocity,
   standing_configuration,
@@ -22,7 +23,9 @@ from supermimic.tasks.lyt.flat_command import steer_velocity, wrap
 from supermimic.tasks.lyt.gait_cycle import (
   MIDSTANCE_KNEE_TOL_DEG,
   MIDSTANCE_WIDTH,
+  START_FOOT_TOLERANCE_M,
   complete_cycles,
+  first_step_distance,
   forward_reach,
   transition_knee_cost,
 )
@@ -37,7 +40,6 @@ from supermimic.tasks.lyt.policy import (
 from supermimic.tasks.lyt.robot import (
   FEET,
   TendonSensors,
-  build_model,
   robot_spec,
   sensor_addresses,
 )
@@ -264,16 +266,13 @@ class CommandSimulation:
     import mujoco
 
     self.robot = robot
-    nominal = build_model(robot)
-    self.standing = standing_configuration(nominal)
-    self.model, self.terrain = nominal, None
-    if scene_name:
-      self.model = robot_spec(scene_name=scene_name).compile()
-    elif robot.terrain is not None:
+    self.model = robot_spec(robot.terrain, scene_name=scene_name, detailed=True).compile()
+    self.standing = standing_configuration(self.model)
+    self.terrain = None
+    if not scene_name and robot.terrain is not None:
       from supermimic.tasks.lyt.terrain import TerrainGeometry
 
-      self.model = robot_spec(robot.terrain).compile()
-      self.terrain = TerrainGeometry(robot.terrain, "cpu")
+      self.terrain = TerrainGeometry(robot.terrain, "cpu", self.model)
     # Match training solver settings without constructing a motion command.
     self.substeps = configure_physics(robot, self.model)
     self.data = mujoco.MjData(self.model)
@@ -283,7 +282,7 @@ class CommandSimulation:
       for side, names in enumerate(FEET)
       for name in names
     }
-    self.io = TendonSensors(nominal, robot)
+    self.io = TendonSensors(self.model, robot)
     self.randomization = (
       PlaybackRandomization(self.model, self.data, robot.randomization, seed)
       if domain_randomization else None
@@ -292,7 +291,7 @@ class CommandSimulation:
   def foot_contact(self):
     contact = np.zeros(2, bool)
     for c in self.data.contact:
-      if c.dist <= 0:
+      if c.dist < c.includemargin:
         a, b = c.geom
         if a in self.foot_geoms and self.model.geom_bodyid[b] == 0:
           contact[self.foot_geoms[a]] = True
@@ -332,8 +331,7 @@ class CommandSimulation:
 
     if self.randomization is not None:
       self.randomization.reset(self.data)
-    mujoco.mj_resetData(self.model, self.data)
-    self.data.qpos[:] = self.standing
+    mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("feet_down").id)
     if self.terrain is not None:
       if terrain_start is None:
         xy = self.terrain.sample_start(1)
@@ -343,10 +341,7 @@ class CommandSimulation:
       self.data.qpos[:] = self.terrain.spawn_pose(
         torch.from_numpy(self.standing).float(), xy, self.route[:1]
       )[0].numpy()
-    mujoco.mj_forward(self.model, self.data)
-    lengths = torch.from_numpy(self.data.ten_length).float()[None, self.io.tendons]
-    self.applied = self.io.normalize_lengths(lengths).clamp(-1, 1)
-    self.data.ctrl[:] = self.io.lengths(self.applied)[0].numpy()
+    self.applied = self.io.rest_length[None]
     self.forward()
     if self.randomization is not None:
       self.randomization.seed_controls(self.data.ctrl)
@@ -547,6 +542,7 @@ MAX_STOP_DRIFT_M = 0.10
 MAX_STAND_RMS_MPS = 0.15
 MAX_HEADING_ERROR_DEG = 10.0
 MAX_TRANSITION_FLIGHT_SECONDS = 0.04
+MAX_START_SPEED_CHANGE_MPS = 0.25  # Forward speed change over 100 ms.
 
 
 def _gait_trial(
@@ -586,7 +582,7 @@ def _gait_trial(
   )
   air = np.zeros(2)
   by_side = [[], []]
-  geoms = sim.model.body_geomadr[list(bodies)]
+  geoms = [sim.model.geom(foot).id for foot, _ in FEET]
   cycle_frames = []
   if gait is not None and angle == 0:
     joint_ids = [sim.model.joint(name).id for name in GAIT_JOINTS]
@@ -744,7 +740,7 @@ def _gait_trial(
   }
 
 
-def _transition_trial(sim, policy, speed, midstance_knee):
+def _transition_trial(sim, policy, speed, midstance_knee, wait_seconds):
   robot = sim.robot
   drive = DriveCommand(speed, robot)
   terrain_start = None
@@ -758,11 +754,26 @@ def _transition_trial(sim, policy, speed, midstance_knee):
     terrain_start = xy, target
   obs = sim.reset(terrain_start=terrain_start)
   history = obs["actor"][:, None].repeat(1, robot.history, 1)
-  wait = round(robot.command_hold_seconds[0] / robot.dt)
-  ramp = int(np.ceil(speed / (robot.acceleration * robot.dt)))
+  stop_wait = round(robot.command_hold_seconds[0] / robot.dt)
+  wait = round(wait_seconds / robot.dt)
+  delta = robot.acceleration * robot.dt
+  brake = int(np.ceil(speed / delta))
+  ramp = brake
+  start_until = 0
+  restart_steps = 0
+  if sim.terrain is not None:
+    ramp = launch_steps(robot) + int(np.ceil((speed - robot.walking_speed[0]) / delta))
+    restart_steps = ramp
+    foot_ids = [sim.model.geom(names[0]).id for names in FEET]
+    min_travel = first_step_distance(robot)
+    speed_window = max(1, round(0.1 / robot.dt))
+    peak_speed_change = 0.0
+    first_steps = 0
+    successful_starts = 0
+    peak_tilt = 0.0
   hold = round(2 / robot.dt)
   stop = wait + ramp + hold
-  restart = stop + ramp + wait
+  restart = stop + brake + stop_wait
   stand_origin = sim.data.qpos[:2].copy()
   stop_origin = None
   stand_drift = stop_drift = 0.0
@@ -781,11 +792,19 @@ def _transition_trial(sim, policy, speed, midstance_knee):
   ]
   weight = sim.model.body_mass.sum() * np.linalg.norm(sim.model.opt.gravity)
   peak_knee_cost = 0.0
-  for tick in range(restart + (ramp if sim.terrain is not None else 0)):
+  for tick in range(restart + restart_steps):
     moving = wait <= tick < stop or tick >= restart
     command = drive.update(moving, 0, obs["full_state"][:, 3:7])
     if tick in (wait, restart):
       direction = np.array([np.cos(drive.target_heading), np.sin(drive.target_heading)])
+      if sim.terrain is not None:
+        start_until = tick + launch_steps(robot)
+        start_xy = sim.data.qpos[:2].copy()
+        start_feet = sim.data.geom_xpos[foot_ids, :2].copy()
+        planted = sim.foot_contact()
+        forward_speeds = [sim.data.qvel[:2] @ direction]
+        air.fill(0)
+        first_step_ok = None
     if tick in (wait, stop, restart):
       expected = sim.data.qpos[:2].copy()
       flight = 0
@@ -812,8 +831,29 @@ def _transition_trial(sim, policy, speed, midstance_knee):
         midstance_knee,
       )
       peak_knee_cost = max(peak_knee_cost, float(knee_cost))
-    if stop + ramp <= tick < restart:
+    if stop + brake <= tick < restart:
       settled_steps += np.count_nonzero(feet & (air >= 0.04))
+    if moving and tick < start_until:
+      upright = sim.data.xmat[sim.root_id, 8]
+      peak_tilt = max(peak_tilt, np.arccos(np.clip(upright, -1, 1)))
+      speed_now = sim.data.qvel[:2] @ direction
+      prior = forward_speeds[max(0, len(forward_speeds) - speed_window)]
+      peak_speed_change = max(peak_speed_change, abs(speed_now - prior))
+      forward_speeds.append(speed_now)
+      if first_step_ok is None:
+        travel = sim.data.geom_xpos[foot_ids, :2] - start_feet
+        planted &= feet & (np.linalg.norm(travel, axis=1) <= START_FOOT_TOLERANCE_M)
+        landed = feet & (air >= 0.04)
+        if landed.any():
+          valid = landed & planted[::-1] & (travel @ direction >= min_travel)
+          first_step_ok = bool(valid.any()) and not done.item()
+          first_steps += int(first_step_ok)
+      if tick + 1 == start_until:
+        # Match the training progress criterion over the half-cosine ramp.
+        distance = (sim.data.qpos[:2] - start_xy) @ direction
+        minimum = min(robot.min_forward_progress_speed, robot.walking_speed[0] / 4)
+        progressed = distance >= minimum * launch_steps(robot) * robot.dt
+        successful_starts += int(bool(first_step_ok) and progressed and not done.item())
     air = np.where(feet, 0, air + robot.dt)
     if wait <= tick < wait + ramp or tick >= stop:
       expected += drive.speed * robot.dt * direction
@@ -827,7 +867,7 @@ def _transition_trial(sim, policy, speed, midstance_knee):
     if done.item():
       break
     history = advance_history(history, obs["actor"], done)
-  return {
+  metrics = {
     "gait/brake_survived": float(not done.item()),
     "gait/stand_drift_m": float(stand_drift),
     "gait/stop_drift_m": float(stop_drift),
@@ -840,6 +880,36 @@ def _transition_trial(sim, policy, speed, midstance_knee):
     "gait/brake_path_error_m": float(brake_error),
     "gait/transition_flight_s": max_flight * robot.dt,
     "gait/peak_transition_knee_cost": peak_knee_cost,
+  }
+  if sim.terrain is not None:
+    survived_ticks = tick + int(not done.item())
+    metrics["gait/stands_completed"] = int(survived_ticks >= wait)
+    metrics["gait/first_steps"] = first_steps
+    metrics["gait/transition_seconds"] = survived_ticks * robot.dt
+    metrics["gait/missed_starts"] = 2 - successful_starts
+    metrics["gait/peak_start_tilt_deg"] = float(np.rad2deg(peak_tilt))
+    metrics["gait/start_speed_change_mps"] = float(peak_speed_change)
+  return metrics
+
+
+def _transition_metrics(sim, policy, speeds, knee_target):
+  # All speeds have the same initial ramp. Vary the standing hold across trials.
+  hold = sim.robot.command_hold_seconds[0]
+  first = sim.robot.stand_seconds if sim.terrain is not None else hold
+  waits = np.linspace(first, max(first, hold), len(speeds))
+  trials = [
+    _transition_trial(sim, policy, speed, np.asarray(knee_target), wait)
+    for speed, wait in zip(speeds, waits, strict=True)
+  ]
+  aggregate = {
+    "gait/brake_survived": min,
+    "gait/stands_completed": sum,
+    "gait/first_steps": sum,
+    "gait/transition_seconds": sum,
+    "gait/missed_starts": sum,
+  }
+  return {
+    key: aggregate.get(key, max)(trial[key] for trial in trials) for key in trials[0]
   }
 
 
@@ -902,6 +972,7 @@ def gait_metrics(
       "gait/max_short_fraction": max(t["max_short_fraction"] for t in trials),
       "gait/max_steps_per_s": max(t["steps_per_s"] for t in trials),
       "gait/survived": min(t["survived"] for t in trials),
+      "gait/mean_trial_seconds": sum(t["seconds"] for t in trials) / len(trials),
       "gait/max_speed_error": max(speed_errors),
       "gait/max_heading_error_deg": max(t["heading_error_deg"] for t in trials),
       "gait/turn_completed": min(t["turn_completed"] for t in trials),
@@ -934,15 +1005,20 @@ def gait_metrics(
         seed=randomization_seed + 1 if randomized else None,
       )
     mid_speed = sum(robot.walking_speed) / 2
-    transitions = [
-      _transition_trial(transition_sim, policy, speed, np.asarray(knee_target))
-      for speed in (speeds if randomized else [mid_speed])
-    ]
-    for key in transitions[0]:
-      worst = min if key == "gait/brake_survived" else max
-      metrics[key] = worst(trial[key] for trial in transitions)
+    metrics.update(
+      _transition_metrics(
+        transition_sim, policy, speeds if randomized else [mid_speed], knee_target
+      )
+    )
     terrain = transition_sim.terrain
     if terrain is not None:
+      if randomized:
+        nominal = _transition_metrics(CommandSimulation(robot), policy, speeds, knee_target)
+        for key in (
+          "stands_completed", "first_steps", "transition_seconds",
+          "missed_starts", "start_path_error_m", "start_speed_change_mps",
+        ):
+          metrics[f"gait/nominal_{key}"] = nominal[f"gait/{key}"]
       # Compare candidates on the same continuous route, giving credit for each waypoint.
       route = terrain_trial(
         transition_sim,
@@ -955,6 +1031,13 @@ def gait_metrics(
   if len(straight_leads) > 1:
     metrics["gait/lead_gain"] = straight_leads[-1] - straight_leads[0]
   return metrics
+
+
+def smooth_start(metrics, prefix=""):
+  return (
+    metrics[f"gait/{prefix}missed_starts"] == 0
+    and metrics[f"gait/{prefix}start_speed_change_mps"] <= MAX_START_SPEED_CHANGE_MPS
+  )
 
 
 def gait_ok(metrics):
@@ -982,6 +1065,8 @@ def gait_ok(metrics):
     and metrics.get("gait/route_survived", 1.0) == 1.0
     and metrics.get("gait/route_fraction", 1.0) > 0
     and metrics.get("gait/settled_steps", 0) <= 1
+    and ("gait/missed_starts" not in metrics or smooth_start(metrics))
+    and ("gait/nominal_missed_starts" not in metrics or smooth_start(metrics, "nominal_"))
     and metrics.get("gait/transition_flight_s", 0) <= MAX_TRANSITION_FLIGHT_SECONDS
     and metrics["gait/turn_completed"] == 1.0
     and metrics["gait/max_heading_error_deg"] <= MAX_HEADING_ERROR_DEG
@@ -1019,9 +1104,11 @@ def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMA
       if panel.closed or not viewer.is_running():
         break
       speed, angle = panel.update(robot.acceleration, robot.dt)
-      moving = speed > 0
+      settling = robot.terrain is not None and data.time < robot.stand_seconds
+      moving = speed > 0 and not settling
       command = drive.update(moving, angle, obs["full_state"][:, 3:7])
-      if moving and not drive.turning:
+      turning = bool(command[0, 1])
+      if moving and not turning:
         straight_sum += float(
           data.qvel[:2]
           @ np.array([np.cos(drive.target_heading), np.sin(drive.target_heading)])
@@ -1031,7 +1118,16 @@ def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMA
         straight_sum = straight_steps = 0
       ground_speed = np.linalg.norm(data.qvel[:2])
       mean = f"   Mean forward {straight_sum / straight_steps:.2f} m/s" if straight_steps else ""
-      mode = "Turn (free speed)" if drive.turning else "Walk" if moving else "Stop"
+      if settling:
+        mode = "Settling"
+      elif not moving:
+        mode = "Stop"
+      elif turning:
+        mode = "Turn"
+      elif robot.terrain is not None and command[0, 0] < robot.walking_speed[0]:
+        mode = "Starting"
+      else:
+        mode = "Walk"
       panel.status.configure(text=(
         f"{mode}   Target {command[0, 0].item():.2f}   Ground {ground_speed:.2f} m/s{mean}\n"
         f"Yaw error {np.rad2deg(command[0, 2].item()):+.1f} deg   "
@@ -1040,10 +1136,6 @@ def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMA
       action = policy(history, command)
       with viewer.lock():
         obs, done = simulation.step(action)
-        if bool(done[0]):
-          straight_sum = straight_steps = 0
-          drive.reset()
-          obs = simulation.reset()
         if domain_randomization:
           scene = viewer.user_scn
           scene.ngeom = 0
@@ -1060,6 +1152,13 @@ def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMA
             mujoco.mjv_connector(arrow, kind, 0.012, origin, origin + 0.01 * force)
             scene.ngeom += 1
       viewer.sync()
+      # A native viewer Reset rewinds mjData.time during sync, outside step().
+      if data.time == 0 or bool(done[0]):
+        with viewer.lock():
+          obs = simulation.reset()
+        drive.reset()
+        straight_sum = straight_steps = 0
+        done.fill_(True)
       history = advance_history(history, obs["actor"], done)
       if max_steps is not None:
         trace.append(command[0].clone())

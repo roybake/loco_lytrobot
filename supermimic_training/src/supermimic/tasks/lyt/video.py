@@ -88,7 +88,7 @@ def encode(data, path):
     if control:
       readings, stages = poses["readings"], poses["stages"]
       velocity_result = str(poses["velocity_result"])
-  model = build_model(RobotConfig())
+  model = build_model(RobotConfig(), detailed=True)
   state = mujoco.MjData(model)
   reference_state = mujoco.MjData(model)
   options = mujoco.MjvOption()

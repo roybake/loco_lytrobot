@@ -16,9 +16,7 @@ def prepare_command_reference(env):
     velocity_stop = velocity_start + 6 + len(feature.joint_qvel)
     env.command_velocity_slice = slice(velocity_start, velocity_stop)
     recordings, standing, step_targets = [], [], []
-    foot_geoms = [
-        env.model.body_geomadr[env.model.body(f"foot_{side}").id] for side in ("r", "l")
-    ]
+    foot_geoms = [env.model.geom(f"foot_{side}").id for side in ("r", "l")]
     for path in env.reference_expert_paths:
         with np.load(path) as source:
             count = len(source["split_points"]) - 1
