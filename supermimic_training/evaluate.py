@@ -23,6 +23,7 @@ from supermimic.tasks.lyt.evaluation import (
   OnnxPolicy,
   advance_history,
   keyboard,
+  playback_viewer,
   terrain_trial,
 )
 from supermimic.tasks.lyt.policy import FORMAT
@@ -32,7 +33,6 @@ from supermimic.tasks.lyt.runner import build_evaluation_policy, read_checkpoint
 @torch.no_grad()
 def view_policy(robot, policy, speed, policy_format):
   import glfw
-  import mujoco.viewer
 
   sim = CommandSimulation(robot)
   obs = sim.reset()
@@ -40,15 +40,9 @@ def view_policy(robot, policy, speed, policy_format):
   drive = DriveCommand(speed, robot if policy_format == FORMAT else None)
   keys = SimpleQueue()
   moving = False
-  with mujoco.viewer.launch_passive(
-    sim.model, sim.data, key_callback=keys.put, show_left_ui=True, show_right_ui=True
-  ) as viewer:
-    with viewer.lock():
-      viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
-      viewer.cam.trackbodyid = sim.root_id
-      viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 2.5, 135, -15
+  with playback_viewer(sim, keys.put, show_ui=True) as (viewer, finish_step):
+    deadline = time.monotonic()
     while viewer.is_running():
-      started = time.monotonic()
       while not keys.empty():
         key = keys.get()
         if key == glfw.KEY_UP:
@@ -57,15 +51,17 @@ def view_policy(robot, policy, speed, policy_format):
           moving = False
       command = drive.update(moving, 0, obs["full_state"][:, 3:7])
       action = policy(history, command)
-      with viewer.lock():
-        obs, done = sim.step(action)
-        if done.item():
-          obs = sim.reset()
-          drive.reset()
-          moving = False
+      obs, done = sim.step(action)
+      if finish_step(done):
+        obs = sim.reset()
+        drive.reset()
+        moving = False
+        done.fill_(True)
       history = advance_history(history, obs["actor"], done)
-      viewer.sync()
-      time.sleep(max(0, robot.dt - (time.monotonic() - started)))
+      deadline += robot.dt
+      remaining = deadline - time.monotonic()
+      if remaining > 0:
+        time.sleep(remaining)
 
 
 @torch.no_grad()
@@ -80,6 +76,7 @@ def rollout(robot, policy, speeds, video, policy_format=FORMAT):
 
       video.parent.mkdir(parents=True, exist_ok=True)
       renderer = stack.enter_context(mujoco.Renderer(sim.model, height=480, width=640))
+      renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
       stride = max(1, round(1 / (25 * robot.dt)))
       writer = stack.enter_context(
         imageio.get_writer(str(video), fps=1 / (stride * robot.dt))

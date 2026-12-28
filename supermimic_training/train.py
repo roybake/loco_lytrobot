@@ -29,6 +29,9 @@ def main(*, terrain=False):
     help="With --resume, override only randomization.start_steps and ramp_steps.",
   )
   parser.add_argument("--resume", type=Path)
+  parser.add_argument(
+    "--length-rate", type=float, help="Maximum tendon target length change rate (m/s)"
+  )
   parser.add_argument("--total-steps", type=int)
   if terrain:
     parser.add_argument(
@@ -69,6 +72,10 @@ def main(*, terrain=False):
     )
   if not terrain and robot.terrain is not None:
     parser.error("Terrain configuration requires train_terrain.py")
+  if args.length_rate is not None:
+    if not math.isfinite(args.length_rate) or args.length_rate <= 0:
+      parser.error("--length-rate must be finite and positive")
+    robot = replace(robot, length_rate=args.length_rate)
   if terrain and args.route_seconds is not None:
     robot = replace(
       robot, terrain=replace(robot.terrain, route_seconds=args.route_seconds)

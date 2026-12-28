@@ -122,13 +122,18 @@ class SheathFriction:
       view("ten_velocity", -1),
       view("actuator_force", -1),
     ]
+    if isinstance(data, mujoco.MjData):
+      # Native playback reuses the same CPU buffers, including across resets.
+      self.native_loss = self.compute(record_cmd=True)
+      self.bounds = self.loss.numpy()[0]
 
-  def compute(self):
-    wp.launch(
+  def compute(self, *, record_cmd=False):
+    return wp.launch(
       _loss,
       dim=self.mu.shape,
       inputs=[*self.inputs, self.cap, self.loss],
       device=self.mu.device,
+      record_cmd=record_cmd,
     )
 
   def update_solver(self, model, data):
@@ -145,13 +150,12 @@ class SheathFriction:
     # step1 assembles the constraint rows; step2 solves and integrates them.
     mujoco.mj_step1(model, data)
     mujoco.mj_fwdActuation(model, data)
-    self.compute()
-    bounds = self.loss.numpy()[0]
+    self.native_loss.launch()
     rows = data.efc_type == _TENDON_FRICTION
-    data.efc_frictionloss[rows] = bounds[data.efc_id[rows]]
+    data.efc_frictionloss[rows] = self.bounds[data.efc_id[rows]]
     if data.nisland:
       rows = data.iefc_type == _TENDON_FRICTION
-      data.iefc_frictionloss[rows] = bounds[data.iefc_id[rows]]
+      data.iefc_frictionloss[rows] = self.bounds[data.iefc_id[rows]]
     if integrate:
       mujoco.mj_step2(model, data)
     else:

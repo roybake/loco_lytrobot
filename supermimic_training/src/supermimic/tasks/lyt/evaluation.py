@@ -1,4 +1,7 @@
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from copy import copy
 from dataclasses import replace
 
 import numpy as np
@@ -1074,11 +1077,93 @@ def gait_ok(metrics):
   )
 
 
-@torch.no_grad()
-def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMAT, *, scene_name=None, domain_randomization=False):
-  from contextlib import closing
+def _sync_viewer(viewer, data, draw_forces):
+  import mujoco
+
+  if draw_forces:
+    with viewer.lock():
+      scene = viewer.user_scn
+      scene.ngeom = 0
+      for body in np.flatnonzero(data.xfrc_applied[:, :3].any(axis=1)):
+        force = data.xfrc_applied[body, :3]
+        origin = data.xipos[body]  # Applied force acts at the body's center of mass.
+        arrow = scene.geoms[scene.ngeom]
+        kind = mujoco.mjtGeom.mjGEOM_ARROW
+        mujoco.mjv_initGeom(
+          arrow, kind, np.zeros(3), origin, np.eye(3).ravel(),
+          np.array([1.0, 0.3, 0.05, 1.0], dtype=np.float32),
+        )
+        # One centimeter of arrow length per newton, in world coordinates.
+        mujoco.mjv_connector(arrow, kind, 0.012, origin, origin + 0.01 * force)
+        scene.ngeom += 1
+  qpos = data.qpos.copy()
+  viewer.sync()
+  return data.qpos != qpos
+
+
+@contextmanager
+def playback_viewer(sim, key_callback, *, show_ui=False):
   import mujoco.viewer
 
+  from .randomization import MODEL_FIELDS
+
+  # The passive viewer can edit both model and data during sync.
+  model = copy(sim.model)
+  data = mujoco.MjData(model)
+  mujoco.mj_copyData(data, model, sim.data)
+  randomized = sim.randomization is not None
+  with mujoco.viewer.launch_passive(
+    model, data, key_callback=key_callback, show_left_ui=show_ui, show_right_ui=show_ui
+  ) as viewer, ThreadPoolExecutor(max_workers=1) as worker:
+    with viewer.lock():
+      viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+      viewer.cam.trackbodyid = sim.root_id
+      viewer.cam.distance, viewer.cam.elevation, viewer.cam.azimuth = 2.5, -15, 135
+      viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
+    viewer.sync()
+    pending = None
+    new_episode = False
+
+    def finish_step(done):
+      nonlocal pending, new_episode
+      if done.item() or sim.data.time == 0:
+        new_episode = True
+        return True
+
+      # Only the worker owns the display buffers while a sync is in flight.
+      # Drop intermediate frames instead of queuing them behind a slow viewer.
+      if pending is not None:
+        if not pending.done():
+          return False
+        changed = pending.result()
+        pending = None
+        # A late UI edit must not overwrite the next episode's state.
+        if not new_episode:
+          if data.time == 0:  # Native viewer Reset
+            new_episode = True
+            return True
+          sim.data.qpos[changed] = data.qpos[changed]
+          sim.model.opt = model.opt
+          if not randomized:
+            sim.data.xfrc_applied[:] = data.xfrc_applied
+
+      if new_episode and randomized:
+        for name in (*MODEL_FIELDS, "tendon_frictionloss"):
+          getattr(model, name)[:] = getattr(sim.model, name)
+        model.opt.gravity[:] = sim.model.opt.gravity
+        mujoco.mj_setConst(model, data)
+      new_episode = False
+      mujoco.mj_copyData(data, model, sim.data)
+      pending = worker.submit(_sync_viewer, viewer, data, randomized)
+      return False
+
+    yield viewer, finish_step
+    if pending is not None:
+      pending.result()
+
+
+@torch.no_grad()
+def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMAT, *, scene_name=None, domain_randomization=False):
   simulation = CommandSimulation(robot, scene_name=scene_name, domain_randomization=domain_randomization)
   obs = simulation.reset()
   history = obs["actor"][:, None].repeat(1, robot.history, 1)
@@ -1087,17 +1172,12 @@ def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMA
     robot if policy_format == FORMAT else None,
   )
   panel = VelocityPanel(drive, robot.walking_speed, robot.turn_angle_range)
-  model, data = simulation.model, simulation.data
+  data = simulation.data
+  status_stride = max(1, round(0.1 / robot.dt))
   tick = 0
   trace = []
   straight_sum = straight_steps = 0
-  with closing(panel), mujoco.viewer.launch_passive(
-    model, data, key_callback=panel.viewer_key, show_left_ui=False, show_right_ui=False
-  ) as viewer:
-    with viewer.lock():
-      viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
-      viewer.cam.trackbodyid = simulation.root_id
-      viewer.cam.distance, viewer.cam.elevation, viewer.cam.azimuth = 2.5, -15, 135
+  with closing(panel), playback_viewer(simulation, panel.viewer_key) as (viewer, finish_step):
     playback_start = time.monotonic()
     while max_steps is None or tick < max_steps:
       panel.root.update()
@@ -1116,46 +1196,28 @@ def keyboard(robot, policy, max_steps=None, walk_speed=None, policy_format=FORMA
         straight_steps += 1
       else:
         straight_sum = straight_steps = 0
-      ground_speed = np.linalg.norm(data.qvel[:2])
-      mean = f"   Mean forward {straight_sum / straight_steps:.2f} m/s" if straight_steps else ""
-      if settling:
-        mode = "Settling"
-      elif not moving:
-        mode = "Stop"
-      elif turning:
-        mode = "Turn"
-      elif robot.terrain is not None and command[0, 0] < robot.walking_speed[0]:
-        mode = "Starting"
-      else:
-        mode = "Walk"
-      panel.status.configure(text=(
-        f"{mode}   Target {command[0, 0].item():.2f}   Ground {ground_speed:.2f} m/s{mean}\n"
-        f"Yaw error {np.rad2deg(command[0, 2].item()):+.1f} deg   "
-        "↑ Walk   ← / → Turn   Shift 90°   +/- Speed   Space Stop   Esc Close"
-      ))
+      if tick % status_stride == 0:
+        ground_speed = np.linalg.norm(data.qvel[:2])
+        mean = f"   Mean forward {straight_sum / straight_steps:.2f} m/s" if straight_steps else ""
+        if settling:
+          mode = "Settling"
+        elif not moving:
+          mode = "Stop"
+        elif turning:
+          mode = "Turn"
+        elif robot.terrain is not None and command[0, 0] < robot.walking_speed[0]:
+          mode = "Starting"
+        else:
+          mode = "Walk"
+        panel.status.configure(text=(
+          f"{mode}   Target {command[0, 0].item():.2f}   Ground {ground_speed:.2f} m/s{mean}\n"
+          f"Yaw error {np.rad2deg(command[0, 2].item()):+.1f} deg   "
+          "↑ Walk   ← / → Turn   Shift 90°   +/- Speed   Space Stop   Esc Close"
+        ))
       action = policy(history, command)
-      with viewer.lock():
-        obs, done = simulation.step(action)
-        if domain_randomization:
-          scene = viewer.user_scn
-          scene.ngeom = 0
-          for body in np.flatnonzero(data.xfrc_applied[:, :3].any(axis=1)):
-            force = data.xfrc_applied[body, :3]
-            origin = data.xipos[body]  # Applied force acts at the body's center of mass.
-            arrow = scene.geoms[scene.ngeom]
-            kind = mujoco.mjtGeom.mjGEOM_ARROW
-            mujoco.mjv_initGeom(
-              arrow, kind, np.zeros(3), origin, np.eye(3).ravel(),
-              np.array([1.0, 0.3, 0.05, 1.0], dtype=np.float32),
-            )
-            # One centimeter of arrow length per newton, in world coordinates.
-            mujoco.mjv_connector(arrow, kind, 0.012, origin, origin + 0.01 * force)
-            scene.ngeom += 1
-      viewer.sync()
-      # A native viewer Reset rewinds mjData.time during sync, outside step().
-      if data.time == 0 or bool(done[0]):
-        with viewer.lock():
-          obs = simulation.reset()
+      obs, done = simulation.step(action)
+      if finish_step(done):
+        obs = simulation.reset()
         drive.reset()
         straight_sum = straight_steps = 0
         done.fill_(True)
