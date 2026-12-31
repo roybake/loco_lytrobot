@@ -13,10 +13,9 @@ wandb:
   group: null
   tags: [lytrobot]
   smoothing_window_updates: 20
-  best_video_episodes: 5
 environment:
-  timestep: 0.002
-  n_substeps: 5
+  timestep: 0.001
+  n_substeps: 10
   horizon: 1000
   collision: mesh
   target_speed: 1.28

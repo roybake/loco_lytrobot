@@ -54,11 +54,11 @@ uv run --locked --project supermimic_training python supermimic_training/evaluat
 
 ```bash 复杂地形
 cd /home/yeah/code/loco-mujoco/supermimic_training
-uv run --locked python evaluate.py "terrain_runs/91.7mm_s/1225-09:07/best_full.onnx" --keyboard --domain-randomization
+uv run --locked python evaluate.py "terrain_runs/1225-09:07/best_full.onnx" --keyboard --domain-randomization
 ```
 ```bash 在不同地形上测试
 cd /home/yeah/code/loco-mujoco/supermimic_training
-uv run --locked python evaluate.py "terrain_runs/91.7mm_s/1225-09:07/best_full.onnx" --keyboard --rough --domain-randomization
+uv run --locked python evaluate.py "terrain_runs/1225-09:07/best_full.onnx" --keyboard --rough --domain-randomization
 ```
 ## 转身、变速与停车站立：0–1.0 m/s
 
@@ -74,7 +74,7 @@ cd /home/yeah/code/loco-mujoco
 
 ```bash
 cd /home/yeah/code/loco-mujoco
-.venv/bin/python scripts/evaluate.py "runs/amp_command/1204-17:08/best.onnx" --terrain flat --keyboard
+.venv/bin/python scripts/evaluate.py "runs/amp_command_terrain/1230-17:02/best.onnx" --terrain complex --keyboard --randomized
 ```
 
 点击 MuJoCo 窗口使其获得焦点后操作，初始零速站立：

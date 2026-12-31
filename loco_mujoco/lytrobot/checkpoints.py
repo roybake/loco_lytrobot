@@ -13,7 +13,7 @@ from omegaconf import OmegaConf
 
 FORMAT = "lytrobot_training_v2"
 TIME_PATTERN = re.compile(r"^\d{4}-\d{2}:\d{2}(?:_\d+)?$")
-ACTIVATIONS = {"tanh": "Tanh", "relu": "Relu", "elu": "Elu", "sigmoid": "Sigmoid"}
+ACTIVATIONS = {"gelu": "Gelu", "tanh": "Tanh", "relu": "Relu", "elu": "Elu", "sigmoid": "Sigmoid"}
 
 
 def timed_directory(root, timezone="Asia/Singapore", now=None):
@@ -115,9 +115,9 @@ def _numpy_tree(value):
     return value
 
 
-def read_pt(path):
+def read_pt(path, *, mmap=False):
     import torch
-    data = torch.load(path, map_location="cpu", weights_only=True)
+    data = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
     if data.get("format") != FORMAT:
         raise ValueError(f"Unsupported training checkpoint format in {path}; "
                          "the bounded actor requires a new training run")
@@ -171,14 +171,23 @@ def actor_arrays(conf, state):
             arrays[f"kernel_{i}"] = np.asarray(layer["kernel"], dtype=np.float32)
             arrays[f"bias_{i}"] = np.asarray(layer["bias"], dtype=np.float32)
         return arrays
-    indices = np.asarray(conf.network.actor_obs_ind, dtype=int)
-    stats = state.train_state.run_stats["RunningMeanStd_0"]
-    layers = state.train_state.params["FullyConnectedNet_0"]
+    return _dense_actor_arrays(state.train_state.params, state.train_state.run_stats,
+                               conf.network.actor_obs_ind, len(conf.network.hidden_layer_dims))
+
+
+def _dense_actor_arrays(params, run_stats, actor_indices, hidden_count):
+    indices = np.asarray(actor_indices, dtype=int)
+    stats = run_stats["RunningMeanStd_0"]
+    layers = params["FullyConnectedNet_0"]
     arrays = {"mean": np.asarray(stats["mean"], dtype=np.float32)[indices],
               "variance": np.asarray(stats["var"], dtype=np.float32)[indices]}
-    for i in range(len(conf.network.hidden_layer_dims)+1):
+    for i in range(hidden_count+1):
         arrays[f"kernel_{i}"] = np.asarray(layers[f"Dense_{i}"]["kernel"], dtype=np.float32)
         arrays[f"bias_{i}"] = np.asarray(layers[f"Dense_{i}"]["bias"], dtype=np.float32)
+        if f"LayerNorm_{i}" in layers:
+            norm = layers[f"LayerNorm_{i}"]
+            arrays[f"norm_scale_{i}"] = np.asarray(norm["scale"], dtype=np.float32)
+            arrays[f"norm_bias_{i}"] = np.asarray(norm["bias"], dtype=np.float32)
         if f"ResidualProjection_{i}" in layers:
             arrays[f"skip_kernel_{i}"] = np.asarray(layers[f"ResidualProjection_{i}"]["kernel"], dtype=np.float32)
     return arrays
@@ -200,6 +209,9 @@ def _actor_state_dict(arrays):
     for i in range(sum(name.startswith("kernel_") for name in arrays)):
         weights[f"layers.{i}.weight"] = torch.from_numpy(arrays[f"kernel_{i}"].T.copy())
         weights[f"layers.{i}.bias"] = torch.from_numpy(arrays[f"bias_{i}"].copy())
+        if f"norm_scale_{i}" in arrays:
+            weights[f"norms.{i}.weight"] = torch.from_numpy(arrays[f"norm_scale_{i}"].copy())
+            weights[f"norms.{i}.bias"] = torch.from_numpy(arrays[f"norm_bias_{i}"].copy())
         if f"skip_kernel_{i}" in arrays:
             weights[f"skips.{i}.weight"] = torch.from_numpy(arrays[f"skip_kernel_{i}"].T.copy())
     return weights
@@ -234,6 +246,11 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
                       helper.make_node("Add", [f"matmul_{i}", bias], [output])])
         current = output
         if i+1 < count:
+            if f"norm_scale_{i}" in arrays:
+                scale, shift = f"norm_scale_{i}", f"norm_bias_{i}"
+                initializers.extend(numpy_helper.from_array(arrays[name], name) for name in (scale, shift))
+                output = f"normalized_{i}"
+                nodes.append(helper.make_node("LayerNormalization", [current, scale, shift], [output], epsilon=1e-5))
             current = f"activation_{i}"
             nodes.append(helper.make_node(ACTIVATIONS[activation], [output], [current]))
             if config["experiment"].get("residual_connections", False):
@@ -249,7 +266,7 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
         [helper.make_tensor_value_info("observations", TensorProto.FLOAT, ["batch", len(arrays["mean"])])],
         [helper.make_tensor_value_info("actions", TensorProto.FLOAT, ["batch", arrays[f"bias_{count-1}"].size])],
         initializers)
-    model = helper.make_model(graph, producer_name="loco-mujoco", opset_imports=[helper.make_opsetid("", 17)])
+    model = helper.make_model(graph, producer_name="loco-mujoco", opset_imports=[helper.make_opsetid("", 20 if activation == "gelu" else 17)])
     model.ir_version = 8
     helper.set_model_props(model, {"config": json.dumps(config),
         "actor_indices": json.dumps(actor_indices),
@@ -259,6 +276,8 @@ def write_onnx(path, arrays, activation, config, contract, actor_indices):
                   "actor sensor history only; oldest frame first"),
         "output": ("normalized tendon length residuals about the phase reference; apply control_contract.json"
                    if contract.get("control_mode") == "reference_length_residual" else
+                   "normalized offsets about standing tendon lengths; apply control_contract.json"
+                   if contract.get("control_mode") == "standing_length_offset" else
                    "normalized tendon actions before control smoothing and rate limits")})
     onnx.checker.check_model(model)
     onnx.save_model(model, path)
@@ -275,6 +294,7 @@ def save_checkpoint(output, name, algorithm, conf, state, config, contract, meta
     arrays = actor_arrays(conf, state)
     actor_config = {"activation": str(config.experiment.activation),
                     "hidden_layers": list(config.experiment.hidden_layers),
+                    "layer_norm": config.experiment.get("layer_norm", False),
                     "residual_connections": bool(config.experiment.get("residual_connections", False)),
                     "observation_dim": (arrays["gru_weight_ih"].shape[0] if "gru_weight_ih" in arrays
                                         else len(arrays["mean"])),
@@ -294,6 +314,8 @@ def save_checkpoint(output, name, algorithm, conf, state, config, contract, meta
     with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=output) as staging:
         staging = Path(staging)
         torch.save(data, staging / f"{name}.pt")
+        if name == "latest" and recipe["environment"].get("reference", {}).get("recorded_commands", False):
+            return (staging / f"{name}.pt").replace(output / f"{name}.pt")
         write_onnx(staging / f"{name}.onnx", arrays, actor_config["activation"], recipe, contract,
                    actor_config["actor_indices"])
         OmegaConf.save(config, staging / f"{name}_config.yaml")
@@ -309,6 +331,28 @@ def save_checkpoint(output, name, algorithm, conf, state, config, contract, meta
         for suffix in suffixes:
             (staging / f"{name}{suffix}").replace(output / f"{name}{suffix}")
     return output / f"{name}.pt"
+
+
+def save_command_best(output, data, stage, rank, promote):
+    import torch
+
+    name = f"best_{stage}"
+    data["metadata"].update(randomization_stage=stage, gait_rank=rank, checkpoint=str(output / f"{name}.pt"))
+    train_state = data["agent"]["agent_state"]["train_state"]
+    actor = data["actor_config"]
+    arrays = _dense_actor_arrays(train_state["params"], train_state["run_stats"],
+                                 actor["actor_indices"], len(actor["hidden_layers"]))
+    with tempfile.TemporaryDirectory(dir=output) as staging:
+        temporary = Path(staging)
+        torch.save(data, temporary / "model.pt")
+        write_onnx(temporary / "model.onnx", arrays, actor["activation"], data["config"],
+                   data["observation_contract"], actor["actor_indices"])
+        for suffix in ("onnx", "pt"):
+            path = (temporary / f"model.{suffix}").replace(output / f"{name}.{suffix}")
+            if promote:
+                link = temporary / f"best.{suffix}"
+                link.hardlink_to(path)
+                link.replace(output / link.name)
 
 
 def mean_episode_return(metrics):

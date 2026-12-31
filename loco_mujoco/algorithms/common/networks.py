@@ -9,6 +9,8 @@ import distrax
 
 def get_activation_fn(name: str):
     """ Get activation function by name from the flax.linen module."""
+    if name == "gelu":
+        return lambda x: nn.gelu(x, approximate=False)
     try:
         # Use getattr to dynamically retrieve the activation function from jax.nn
         return getattr(nn, name)
@@ -26,6 +28,7 @@ class FullyConnectedNet(nn.Module):
     squeeze_output: bool = True
     input_obs_ind: jnp.ndarray = None
     residual_connections: bool = False
+    layer_norm: bool = False
 
     def setup(self):
         self.activation_fn = get_activation_fn(self.activation)
@@ -45,6 +48,8 @@ class FullyConnectedNet(nn.Module):
             residual = x
             x = nn.Dense(dim_layer, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0),
                          name=f"Dense_{i}")(x)
+            if self.layer_norm:
+                x = nn.LayerNorm(epsilon=1e-5, name=f"LayerNorm_{i}")(x)
             x = self.activation_fn(x)
             if self.residual_connections:
                 if residual.shape[-1] != dim_layer:
@@ -71,6 +76,8 @@ class ActorCritic(nn.Module):
     min_action_std: float = 0.05
     max_action_std: float = 0.6
     residual_connections: bool = False
+    layer_norm: bool = False
+    critic_hidden_layer_dims: Sequence[int] = None
     fixed_obs_ind: jnp.ndarray = None
 
     def setup(self):
@@ -87,7 +94,7 @@ class ActorCritic(nn.Module):
             actor_x = x if self.actor_obs_ind is None else x[..., self.actor_obs_ind]
             actor_mean = FullyConnectedNet(self.hidden_layer_dims, self.action_dim, self.activation,
                                            "tanh", False, False, name="FullyConnectedNet_0",
-                                           residual_connections=self.residual_connections)(actor_x)
+                                           residual_connections=self.residual_connections, layer_norm=self.layer_norm)(actor_x)
             actor_logtstd = self.param("log_std", nn.initializers.constant(jnp.log(self.init_std)),
                                        (self.action_dim,))
             if not self.learnable_std:
@@ -97,9 +104,9 @@ class ActorCritic(nn.Module):
 
         # build critic
         critic_x = x if self.critic_obs_ind is None else x[..., self.critic_obs_ind]
-        critic = FullyConnectedNet(self.hidden_layer_dims, 1, self.activation, None, False, False,
+        critic = FullyConnectedNet(self.critic_hidden_layer_dims or self.hidden_layer_dims, 1, self.activation, None, False, False,
                                    name="FullyConnectedNet_1",
-                                   residual_connections=self.residual_connections)(critic_x)
+                                   residual_connections=self.residual_connections, layer_norm=self.layer_norm)(critic_x)
         if value_only:
             return jnp.squeeze(critic, axis=-1)
         return pi, jnp.squeeze(critic, axis=-1)

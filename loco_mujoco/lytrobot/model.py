@@ -53,7 +53,7 @@ def import_terrain(spec, path, prefix, y_offset=0.0):
     return str(path)
 
 
-def build_spec(task="amp", collision="mesh", terrain=None, robot_dir=None, *, training=False):
+def build_spec(task="amp", collision="mesh", terrain=None, robot_dir=None, *, training=False, command_amp=False):
     if task not in ("amp", "deepmimic"):
         raise ValueError("task must be amp or deepmimic")
     root = Path(robot_dir).resolve() if robot_dir else ROBOT_ROOT
@@ -77,8 +77,9 @@ def build_spec(task="amp", collision="mesh", terrain=None, robot_dir=None, *, tr
     if collision != "mesh":
         raise ValueError("Plan1_Hip55 uses its foot and toe collision meshes")
     floor = spec.geom("floor")
-    floor.condim = 3
-    floor.friction = [1.0, 0.01, 0.001]
+    if not command_amp:
+        floor.condim = 3
+        floor.friction = [1.0, 0.01, 0.001]
     terrain = dict(terrain or {})
     # The DeepMimic model already contains its staircase and platform.
     if task == "amp":
@@ -97,24 +98,19 @@ def build_spec(task="amp", collision="mesh", terrain=None, robot_dir=None, *, tr
                     if texture.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX:
                         spec.delete(texture)
                 scene = mujoco.MjSpec.from_file(str(file))
-                for geom in scene.worldbody.geoms:
-                    if geom.contype or geom.conaffinity:
-                        geom.priority = 1  # Use sampled ground friction even below the foot's friction.
                 for field in scene.hfields:
                     field.file = str(file.parent / field.file)
                 spec.attach(scene, prefix="course_", frame=spec.worldbody.add_frame())
                 spec.visual.headlight = scene.visual.headlight
             else:
                 import_terrain(spec, file, kind, LANE_Y[kind])
-    # Robot contact geometry is restricted to the supplied feet and toes.
-    for geom in spec.geoms:
-        if geom.parent.name != "world" and geom.name not in FOOT_GEOM_NAMES:
-            geom.contype = geom.conaffinity = 0
-        # Warp MULTICCD requires zero margins for box/mesh contacts. Apply
-        # after terrain assembly so CPU and GPU use the same contact surface.
-        if geom.contype or geom.conaffinity:
-            geom.margin = geom.gap = 0.0
-    add_contact_sensors(spec)
+    if not command_amp:
+        for geom in spec.geoms:
+            if geom.parent.name != "world" and geom.name not in FOOT_GEOM_NAMES:
+                geom.contype = geom.conaffinity = 0
+            if geom.contype or geom.conaffinity:
+                geom.margin = geom.gap = 0.0
+    add_contact_sensors(spec, command_amp=command_amp, terrain=terrain.get("types") == ["complex"])
     return spec
 
 

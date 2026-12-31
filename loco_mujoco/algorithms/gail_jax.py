@@ -6,6 +6,7 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf, ListConfig
 
 import numpy as np
+import distrax
 import jax
 import jax.numpy as jnp
 from flax import struct
@@ -27,11 +28,14 @@ class GailSummaryMetrics(SummaryMetrics):
     discriminator_output_expert: float = 0.0
     mean_amp_reward: float = 0.0
     mean_task_reward_weighted: float = 0.0
+    mean_abs_task_reward_weighted: float = 0.0
     mean_amp_reward_weighted: float = 0.0
     std_task_reward_weighted: float = 0.0
     std_amp_reward_weighted: float = 0.0
     policy_kl: float = float("nan")
     approx_kl: float = float("nan")
+    actor_update_fraction: float = float("nan")
+    actor_lr: float = float("nan")
     clip_fraction: float = float("nan")
     value_loss: float = float("nan")
     action_std_mean: float = float("nan")
@@ -39,7 +43,16 @@ class GailSummaryMetrics(SummaryMetrics):
     mean_heading_error: float = float("nan")
     mean_step_length_error: float = float("nan")
     mean_step_symmetry_error: float = float("nan")
+    step_length_count: int = 0
+    step_symmetry_count: int = 0
     route_completion_rate: float = float("nan")
+    mean_route_fraction: float = float("nan")
+    mean_route_distance_m: float = float("nan")
+    mean_route_progress_m: float = float("nan")
+    start_attempts: int = 0
+    first_step_rate: float = float("nan")
+    fall_rate: float = float("nan")
+    stall_rate: float = float("nan")
 
 
 @dataclass(frozen=True)
@@ -205,13 +218,15 @@ class GAILJax(JaxRLAlgorithmBase):
             max_action_std=config.experiment.get("max_action_std", 0.6),
             learnable_std=config.experiment.learnable_std,
             hidden_layer_dims=hidden_layers,
+            critic_hidden_layer_dims=config.experiment.get("critic_hidden_layers"),
+            layer_norm=config.experiment.get("layer_norm", False),
             residual_connections=config.experiment.get("residual_connections", False),
             actor_obs_ind=actor_obs_ind,
             critic_obs_ind=critic_obs_ind
         )
         discriminator = FullyConnectedNet(activation=config.experiment.get(
                                               "discriminator_activation", config.experiment.activation),
-                                          hidden_layer_dims=config.experiment.hidden_layers,
+                                          hidden_layer_dims=config.experiment.get("discriminator_hidden_layers", hidden_layers),
                                           residual_connections=config.experiment.get("residual_connections", False),
                                           output_dim=1, output_activation=None,
                                           use_running_mean_stand=True,
@@ -246,6 +261,9 @@ class GAILJax(JaxRLAlgorithmBase):
             optax.clip_by_global_norm(config.experiment.max_grad_norm),
             optax.adamw(config.experiment.disc_lr, weight_decay=config.experiment.weight_decay, eps=1e-5),
         )
+        # A rare non-finite batch must not poison either optimizer state.
+        tx = optax.apply_if_finite(tx, max_consecutive_errors=10000000)
+        disc_tx = optax.apply_if_finite(disc_tx, max_consecutive_errors=10000000)
 
         return tx, disc_tx
 
@@ -320,9 +338,7 @@ class GAILJax(JaxRLAlgorithmBase):
                 # bootstrap from the final state of the episode that just ended.
                 terminal_value = jax.lax.cond(
                     jnp.any(done & ~absorbing),
-                    lambda: network.apply({'params': train_state.params,
-                                           'run_stats': train_state.run_stats},
-                                          env_state.final_observation)[1],
+                    lambda: value_at(train_state, env_state.final_observation),
                     lambda: jnp.zeros_like(value),
                 )
 
@@ -338,23 +354,33 @@ class GAILJax(JaxRLAlgorithmBase):
                                if cls._post_step_style else None),
                 )
                 runner_state = (train_state, disc_train_state, env_state, obsv, train_state_buffer, rng)
-                return runner_state, transition
+                return runner_state, (transition, pi.loc, pi.scale_diag)
 
-            runner_state, traj_batch = jax.lax.scan(
+            def value_at(state, obs):
+                variables = {'params': state.params, 'run_stats': state.run_stats}
+                if cls._independent_actor_updates:
+                    return network.apply(variables, obs, value_only=True)
+                return network.apply(variables, obs)[1]
+
+            runner_state, (traj_batch, rollout_mean, rollout_std) = jax.lax.scan(
                 _env_step, runner_state, None, config.num_steps
             )
 
             # CALCULATE ADVANTAGE
             train_state, disc_train_state, env_state, last_obs, train_state_buffer, rng = runner_state
-            _, last_val = network.apply({'params': train_state.params,
-                                         'run_stats': train_state.run_stats}, last_obs)
+            last_val = value_at(train_state, last_obs)
+
+            def inference_batches(x):
+                if cls._independent_actor_updates:
+                    return x.reshape((config.num_minibatches, config.minibatch_size) + x.shape[2:])
+                return x
 
             # Evaluate before discriminator updates, then normalize once for
             # the whole PPO rollout, before GAE or minibatch shuffling.
             style_observations = traj_batch.style_obs if cls._post_step_style else traj_batch.obs
             amp_rewards = jax.lax.map(
                 lambda obs: cls._predict_rewards(obs, discriminator, disc_train_state),
-                style_observations).reshape(traj_batch.reward.shape)
+                inference_batches(style_observations)).reshape(traj_batch.reward.shape)
             task_weighted, amp_weighted = cls._mix_rewards(traj_batch.reward, amp_rewards, config, traj_batch.obs)
 
             def _calculate_gae(traj_batch, last_val):
@@ -387,126 +413,105 @@ class GAILJax(JaxRLAlgorithmBase):
             advantages, targets = _calculate_gae(
                 traj_batch._replace(reward=task_weighted+amp_weighted), last_val)
             if cls._independent_actor_updates:
-                advantages = (advantages-advantages.mean())/(advantages.std()+1e-8)
+                advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
             target_kl = float(config.get("target_kl") or 0.0)
-            if target_kl > 0:
-                rollout_policy, _ = network.apply(
-                    {'params': train_state.params, 'run_stats': train_state.run_stats}, traj_batch.obs)
+
+            def evaluate_rollout(state):
+                def evaluate_batch(inputs):
+                    obs, action, mean, std = inputs
+                    pi, value = network.apply({'params': state.params, 'run_stats': state.run_stats}, obs)
+                    old_pi = distrax.MultivariateNormalDiag(mean, std)
+                    return old_pi.kl_divergence(pi), pi.log_prob(action), value
+
+                inputs = (traj_batch.obs, traj_batch.action, rollout_mean, rollout_std)
+                kl, log_prob, value = jax.lax.map(evaluate_batch, jax.tree.map(inference_batches, inputs))
+                shape = traj_batch.reward.shape
+                return jnp.mean(kl) if target_kl > 0 else jnp.nan, log_prob.reshape(shape), value.reshape(shape)
+
             batch_size = config.minibatch_size * config.num_minibatches
             assert batch_size == config.num_steps * config.num_envs
             batch = jax.tree.map(lambda x: x.reshape((batch_size,) + x.shape[2:]),
                                  (traj_batch, advantages, targets))
+            if cls._independent_actor_updates:
+                initial_actor_updates = train_state.actor_updates
 
             def _update_epoch(update_state, unused):
-                epoch_actor_active = update_state[1]
-                def _update_minbatch(train_state, batch_info):
-                    minibatch, minibatch_advantages, minibatch_targets = batch_info
+                state, actor_active, rng = update_state
+                rng, epoch_key = jax.random.split(rng)
 
-                    def _joint_loss(params, traj_batch, gae, targets):
-                        # RERUN NETWORK
-                        pi, value = network.apply({'params': params, 'run_stats': train_state.run_stats},
-                                                  traj_batch.obs)
-                        log_prob = pi.log_prob(traj_batch.action)
+                def _update_minibatch(current, indices):
+                    samples, advantage, returns = jax.tree.map(lambda x: x[indices], batch)
+                    if not cls._independent_actor_updates:
+                        advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
 
-                        # CALCULATE VALUE LOSS
-                        value_losses = jnp.square(value - targets)
-                        value_clip = config.get("vf_clip_eps", config.clip_eps)
-                        if value_clip is not None and value_clip > 0:
-                            value_pred_clipped = traj_batch.value+(value-traj_batch.value).clip(-value_clip, value_clip)
-                            value_losses = jnp.maximum(value_losses, jnp.square(value_pred_clipped-targets))
-                        value_loss = 0.5*value_losses.mean()
+                    def value_loss(value):
+                        losses = jnp.square(value - returns)
+                        clip = config.get("vf_clip_eps", config.clip_eps)
+                        if clip is not None and clip > 0:
+                            clipped = samples.value + (value - samples.value).clip(-clip, clip)
+                            losses = jnp.maximum(losses, jnp.square(clipped - returns))
+                        return 0.5 * config.vf_coef * losses.mean()
 
-                        # CALCULATE PPO ACTOR LOSS
-                        log_ratio = log_prob - traj_batch.log_prob
-                        ratio = jnp.exp(log_ratio)
-                        if not cls._independent_actor_updates:
-                            gae = (gae - gae.mean()) / (gae.std() + 1e-8)
-                        loss_actor1 = ratio * gae
-                        loss_actor2 = (
-                                jnp.clip(
-                                    ratio,
-                                    1.0 - config.clip_eps,
-                                    1.0 + config.clip_eps,
-                                )
-                                * gae
-                        )
-                        loss_actor = -jnp.minimum(loss_actor1, loss_actor2)
-                        loss_actor = loss_actor.mean()
-                        entropy = pi.entropy().mean()
+                    def joint_loss(params):
+                        variables = {'params': params, 'run_stats': current.run_stats}
+                        pi, value = network.apply(variables, samples.obs)
+                        ratio = jnp.exp(pi.log_prob(samples.action) - samples.log_prob)
+                        clipped = jnp.clip(ratio, 1.0 - config.clip_eps, 1.0 + config.clip_eps)
+                        policy = -jnp.minimum(ratio * advantage, clipped * advantage).mean()
+                        return policy - config.ent_coef * pi.entropy().mean() + value_loss(value)
 
-                        policy_loss = loss_actor-config.ent_coef*entropy
-                        if cls._independent_actor_updates:
-                            policy_loss = jnp.where(epoch_actor_active, policy_loss, 0.0)
-                        return policy_loss+config.vf_coef*value_loss
+                    def critic_loss(params):
+                        variables = {'params': params, 'run_stats': current.run_stats}
+                        return value_loss(network.apply(variables, samples.obs, value_only=True))
 
-                    def _loss_fn(params, traj_batch, gae, targets):
-                        if not cls._independent_actor_updates:
-                            return _joint_loss(params, traj_batch, gae, targets)
-                        def critic_loss(params):
-                            value = network.apply(
-                                {'params': params, 'run_stats': train_state.run_stats},
-                                traj_batch.obs, value_only=True)
-                            losses = jnp.square(value-targets)
-                            clip = config.get("vf_clip_eps", config.clip_eps)
-                            if clip is not None and clip > 0:
-                                clipped = traj_batch.value+(value-traj_batch.value).clip(-clip, clip)
-                                losses = jnp.maximum(losses, jnp.square(clipped-targets))
-                            return 0.5*config.vf_coef*losses.mean()
-                        return jax.lax.cond(epoch_actor_active,
-                            lambda p: _joint_loss(p, traj_batch, gae, targets),
-                            critic_loss, params)
-
-                    grads = jax.grad(_loss_fn)(
-                        train_state.params, minibatch, minibatch_advantages, minibatch_targets)
-                    candidate = cls._apply_policy_gradients(train_state, grads, epoch_actor_active)
+                    if cls._independent_actor_updates:
+                        grads = jax.lax.cond(actor_active, jax.grad(joint_loss), jax.grad(critic_loss),
+                                             current.params)
+                    else:
+                        grads = jax.grad(joint_loss)(current.params)
+                    candidate = cls._apply_policy_gradients(current, grads, actor_active)
                     params = dict(candidate.params)
-                    params["log_std"] = jnp.clip(params["log_std"],
-                                                jnp.log(network.min_action_std),
+                    params["log_std"] = jnp.clip(params["log_std"], jnp.log(network.min_action_std),
                                                 jnp.log(network.max_action_std))
                     return candidate.replace(params=params), None
 
-                train_state, update_active, rng = update_state
-                rng, epoch_key = jax.random.split(rng)
-
-                def _run_epoch(state):
+                def run_epoch():
                     permutation = jax.random.permutation(epoch_key, batch_size)
-                    minibatches = jax.tree.map(
-                        lambda x: x[permutation].reshape(
-                            (config.num_minibatches, config.minibatch_size) + x.shape[1:]), batch)
-                    candidate, _ = jax.lax.scan(_update_minbatch, state, minibatches)
+                    indices = permutation.reshape(config.num_minibatches, config.minibatch_size)
+                    candidate, _ = jax.lax.scan(_update_minibatch, state, indices)
                     if target_kl <= 0:
-                        return candidate, jnp.asarray(True)
-                    def measure_kl():
-                        policy, _ = network.apply(
-                            {'params': candidate.params, 'run_stats': candidate.run_stats}, traj_batch.obs)
-                        return jnp.mean(rollout_policy.kl_divergence(policy))
-                    kl = (jax.lax.cond(update_active, measure_kl, lambda: jnp.asarray(0.0))
-                          if cls._independent_actor_updates else measure_kl())
-                    accepted = jnp.isfinite(kl) & (kl <= target_kl)
+                        return candidate, actor_active
+
+                    def within_kl_limit():
+                        kl = evaluate_rollout(candidate)[0]
+                        return jnp.isfinite(kl) & (kl <= target_kl)
+
                     if cls._independent_actor_updates:
-                        # The accepted epoch is retained. KL stops later actor
-                        # updates while the independent critic keeps fitting returns.
-                        return candidate, update_active & accepted
-                    # Commit both the parameters and the optimizer state only within the KL limit.
+                        # Keep this epoch. KL only stops later actor updates in this rollout.
+                        return candidate, jax.lax.cond(actor_active, within_kl_limit, lambda: jnp.asarray(False))
+
+                    accepted = within_kl_limit()
                     return jax.lax.cond(accepted, lambda: candidate, lambda: state), accepted
 
                 if cls._independent_actor_updates:
-                    train_state, update_active = _run_epoch(train_state)
+                    state, actor_active = run_epoch()
                 else:
-                    train_state, update_active = jax.lax.cond(
-                        update_active, _run_epoch,
-                        lambda state: (state, jnp.asarray(False)), train_state)
-                return (train_state, update_active, rng), None
+                    state, actor_active = jax.lax.cond(actor_active, run_epoch, lambda: (state, actor_active))
+                return (state, actor_active, rng), None
 
             (train_state, _, rng), _ = jax.lax.scan(
                 _update_epoch, (train_state, jnp.asarray(True), rng), None, config.update_epochs
             )
 
-            pi, value = network.apply({'params': train_state.params, 'run_stats': train_state.run_stats},
-                                      traj_batch.obs)
-            policy_kl = jnp.mean(rollout_policy.kl_divergence(pi)) if target_kl > 0 else jnp.nan
-            log_ratio = pi.log_prob(traj_batch.action) - traj_batch.log_prob
+            policy_kl, log_prob, value = evaluate_rollout(train_state)
+            actor_fraction = actor_lr = jnp.nan
+            if cls._independent_actor_updates:
+                per_rollout = config.update_epochs * config.num_minibatches
+                actor_steps = train_state.actor_updates - initial_actor_updates
+                actor_fraction = actor_steps / per_rollout
+                actor_lr = config.lr
+            log_ratio = log_prob - traj_batch.log_prob
             approx_kl = jnp.mean(jnp.expm1(log_ratio) - log_ratio)
             clip_fraction = jnp.mean(jnp.abs(jnp.expm1(log_ratio)) > config.clip_eps)
             value_loss = 0.5*jnp.mean(jnp.square(value - targets))
@@ -600,17 +605,27 @@ class GAILJax(JaxRLAlgorithmBase):
             episode_count = jnp.sum(logged_metrics.done)
             horizon = float(getattr(env.info, "horizon", 0))
             survived = logged_metrics.returned_episode_lengths >= horizon
-            route_completion_rate = jnp.nan
+
+            def episode_mean(values):
+                total = jnp.sum(jnp.where(logged_metrics.done, values, 0.0))
+                return jnp.where(episode_count > 0, total / jnp.maximum(episode_count, 1), jnp.nan)
+
+            route_completion_rate = mean_route_fraction = fall_rate = stall_rate = jnp.nan
+            mean_route_distance_m = mean_route_progress_m = jnp.nan
+            start_attempts, first_step_rate = 0, jnp.nan
             if isinstance(traj_batch.info, dict) and "route_complete" in traj_batch.info:
                 complete = traj_batch.info["route_complete"]
                 survived = (survived & ~traj_batch.absorbing) | complete
-                route_completion_rate = jnp.where(episode_count > 0,
-                    jnp.sum(logged_metrics.done & complete) / jnp.maximum(episode_count, 1), jnp.nan)
-            survival_rate = jnp.where(
-                episode_count > 0,
-                jnp.sum(logged_metrics.done & survived)
-                / jnp.maximum(episode_count, 1),
-                jnp.nan)
+                route_completion_rate = episode_mean(complete)
+                mean_route_fraction = episode_mean(traj_batch.info["route_fraction"])
+                mean_route_distance_m = episode_mean(traj_batch.info["route_distance_m"])
+                mean_route_progress_m = episode_mean(traj_batch.info["route_progress_m"])
+                fall_rate = episode_mean(traj_batch.info["fell"])
+                stall_rate = episode_mean(traj_batch.info["stalled"])
+            if isinstance(traj_batch.info, dict) and "start_attempts" in traj_batch.info:
+                start_attempts = jnp.sum(jnp.where(logged_metrics.done, traj_batch.info["start_attempts"], 0))
+                first_steps = jnp.sum(jnp.where(logged_metrics.done, traj_batch.info["first_steps"], 0))
+                first_step_rate = jnp.where(start_attempts > 0, first_steps / jnp.maximum(start_attempts, 1), jnp.nan)
             mean_speed_error = jnp.nan
             if isinstance(traj_batch.info, dict) and "speed_error" in traj_batch.info:
                 speed_error = traj_batch.info["speed_error"]
@@ -622,38 +637,49 @@ class GAILJax(JaxRLAlgorithmBase):
                         jnp.nan)
                 else:
                     mean_speed_error = jnp.mean(speed_error)
+            walking_metrics = {}
+            if isinstance(traj_batch.info, dict):
+                for key in ("heading", "step_length", "step_symmetry"):
+                    if f"{key}_active" not in traj_batch.info:
+                        continue
+                    count = jnp.sum(traj_batch.info[f"{key}_active"])
+                    total = jnp.sum(traj_batch.info[f"{key}_error"])
+                    walking_metrics[f"mean_{key}_error"] = jnp.where(count > 0, total / jnp.maximum(count, 1), jnp.nan)
+                    if key != "heading":
+                        walking_metrics[f"{key}_count"] = count
             metric = GailSummaryMetrics(
                 discriminator_output_policy=jnp.mean(discrim_probs_policy),
                 discriminator_output_expert=jnp.mean(discrim_probs_exp),
-                mean_episode_return=jnp.sum(jnp.where(logged_metrics.done, logged_metrics.returned_episode_returns, 0.0)) / jnp.sum(logged_metrics.done),
-                mean_episode_length=jnp.sum(jnp.where(logged_metrics.done, logged_metrics.returned_episode_lengths, 0.0)) / jnp.sum(logged_metrics.done),
+                mean_episode_return=episode_mean(logged_metrics.returned_episode_returns),
+                mean_episode_length=episode_mean(logged_metrics.returned_episode_lengths),
                 max_timestep=jnp.max(logged_metrics.timestep * config.num_envs),
                 mean_step_reward=jnp.mean(traj_batch.reward),
                 mean_amp_reward=jnp.mean(amp_rewards),
                 mean_task_reward_weighted=jnp.mean(task_weighted),
+                mean_abs_task_reward_weighted=jnp.mean(jnp.abs(task_weighted)),
                 mean_amp_reward_weighted=jnp.mean(amp_weighted),
                 std_task_reward_weighted=jnp.std(task_weighted),
                 std_amp_reward_weighted=jnp.std(amp_weighted),
                 policy_kl=policy_kl,
                 approx_kl=approx_kl,
+                actor_update_fraction=actor_fraction,
+                actor_lr=actor_lr,
                 clip_fraction=clip_fraction,
                 value_loss=value_loss,
                 action_std_mean=jnp.mean(action_std),
                 action_std_max=jnp.max(action_std),
                 completed_episodes=jnp.sum(logged_metrics.done),
                 mean_speed_error=mean_speed_error,
-                survival_rate=survival_rate,
+                survival_rate=episode_mean(survived),
                 route_completion_rate=route_completion_rate,
-                **{
-                    name: jnp.where(jnp.sum(traj_batch.info[active]) > 0,
-                                    jnp.sum(traj_batch.info[error])/jnp.maximum(jnp.sum(traj_batch.info[active]), 1),
-                                    jnp.nan)
-                    for name, error, active in (
-                        ("mean_heading_error", "heading_error", "heading_active"),
-                        ("mean_step_length_error", "step_length_error", "step_length_active"),
-                        ("mean_step_symmetry_error", "step_symmetry_error", "step_symmetry_active"))
-                    if isinstance(traj_batch.info, dict) and error in traj_batch.info
-                },
+                mean_route_fraction=mean_route_fraction,
+                mean_route_distance_m=mean_route_distance_m,
+                mean_route_progress_m=mean_route_progress_m,
+                start_attempts=start_attempts,
+                first_step_rate=first_step_rate,
+                fall_rate=fall_rate,
+                stall_rate=stall_rate,
+                **walking_metrics,
             )
 
             def _evaluation_step():

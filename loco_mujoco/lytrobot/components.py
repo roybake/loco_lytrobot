@@ -160,7 +160,7 @@ class LYTSensorHistory(StatefulObservation):
         key, subkey = jax.random.split(carry.key)
         randomizer = env._domain_randomizer
         noise_on_frame = randomizer.ramp_steps is not None and self.normalized_noise_std > 0
-        if not noise_on_frame:
+        if randomizer.enabled and not noise_on_frame:
             scale = backend.asarray(self.measurement_noise_std)*carry.domain_randomizer_state.episode_intensity
             measurement = measurement + state.bias + backend.asarray(jax.random.normal(subkey, measurement.shape))*scale
         pipeline = backend.concatenate((measurement[None], state.pipeline[:-1]), axis=0)
@@ -181,11 +181,12 @@ class LYTSensorHistory(StatefulObservation):
                              measured[len(self.sensor_ids):], carry.control_func_state.applied,
                              command, backend.asarray(self.low), backend.asarray(self.high), backend,
                              tendon_velocity=tendon_velocity)
-        if noise_on_frame and randomizer.enabled:
+        if noise_on_frame and randomizer.enabled and not randomizer.nominal:
             # Noise the normalized actor readings, including velocity and last control.
             # Keep commands and the length samples used for differentiation clean.
             proprio = frame[:-command.size]
-            intensity = randomizer.intensity(carry.domain_randomizer_state.schedule_steps, backend)
+            rnd = carry.domain_randomizer_state
+            intensity = rnd.episode_intensity if env.course is not None else randomizer.intensity(rnd.schedule_steps, backend)
             noise = backend.asarray(jax.random.uniform(subkey, proprio.shape, minval=-1.0, maxval=1.0))
             frame = backend.concatenate((proprio + noise*self.normalized_noise_std*intensity, frame[-command.size:]))
         history = backend.concatenate((state.history[1:], frame[None]), axis=0)
@@ -244,6 +245,8 @@ class LYTTendonControl(DefaultControl):
     def reset(self, env, model, data, carry, backend):
         # Initialize to measured length, avoiding a force impulse at RSI reset.
         initial = backend.clip((data.ten_length[self.tendon_ids]-self.norm_act_mean)/self.norm_act_delta, -1, 1)
+        if env.reference_config.get("recorded_commands", False):
+            carry = carry.replace(reward_state=carry.reward_state.replace(previous_action=initial))
         delay, carry = random_uniform(carry, (), 0, self.delay_max_steps+1, backend)
         delay = (delay*carry.domain_randomizer_state.episode_intensity).astype(int)
         state = TendonControlState(initial, initial, backend.tile(initial, (3, 1)), delay)
@@ -304,11 +307,20 @@ class LYTInitialState(InitialStateHandler):
         sample = env.th.get_current_traj_data(carry, backend)
         qpos = backend.array(sample.qpos)
         qvel = backend.array(sample.qvel)
+        recorded = env.task == "amp" and env.reference_config.get("recorded_commands", False)
         if env.task == "amp":
+            from .walking import (sample_walking_command_speed, rotate_quaternion, walking_reference_pose,
+                                  walking_reference_height, STANDING_TRANSITION_SPEED, yaw)
             route = None
+            if recorded:
+                choice, carry = random_uniform(carry, (), 0, 1, backend)
+                moving = (choice < self.rsi_probability) & (not env.fixed_start)
+                qpos = backend.where(moving, qpos, backend.asarray(env.standing_qpos))
             if env.course is not None:
-                xy, route, carry = env.course.sample(env, carry, backend)
-                surface = env.course.height(xy, backend)
+                xy, route, turn, carry = env.course.sample(env, moving, carry, backend)
+                heading, speed = route.target(xy, backend)
+                heading = heading - turn - yaw(qpos[3:7], backend)
+                surface = env.course.spawn_height(xy, heading, moving, carry.traj_state.subtraj_step_no, backend)
             else:
                 choice, carry = random_uniform(carry, (), 0, len(env.spawn_offsets), backend)
                 if env.fixed_start:
@@ -321,29 +333,18 @@ class LYTInitialState(InitialStateHandler):
             else:
                 qpos = qpos.at[:2].set(xy).at[2].add(surface)
             if env.walking_commands is not None:
-                from .walking import (sample_walking_command_speed, rotate_quaternion, walking_reference_pose,
-                                      walking_reference_height,
-                                      STANDING_TRANSITION_SPEED, yaw)
-                recorded = env.reference_config.get("recorded_commands", False)
-                if route is not None:
-                    heading, speed = route.target(xy, backend)
+                if recorded:
+                    if route is None:
+                        speed, carry = sample_walking_command_speed(env, carry, backend, standing_probability=0.0)
+                        heading = backend.where(moving, 0.0, -yaw(qpos[3:7], backend))
+                    speed = backend.where(moving, speed, 0.0)
+                    qvel = qvel*(speed/env.reference_speed)
                 else:
-                    speed, carry = sample_walking_command_speed(
-                        env, carry, backend, standing_probability=0.0 if recorded else 0.2)
+                    speed, carry = sample_walking_command_speed(env, carry, backend)
                     heading, carry = random_uniform(carry, (), -np.pi, np.pi, backend)
                     if env.fixed_start:
                         speed = backend.asarray(env.target_speed)
                         heading = backend.asarray(0.0)
-                if recorded:
-                    choice, carry = random_uniform(carry, (), 0, 1, backend)
-                    moving = (choice < self.rsi_probability) & (not env.fixed_start)
-                    speed = backend.where(moving, speed, 0.0)
-                    standing = backend.asarray(env.standing_qpos[2:])
-                    standing = backend.concatenate((standing[:1]+surface, standing[1:]))
-                    qpos = backend.concatenate((xy, backend.where(moving, qpos[2:], standing)))
-                    heading = heading-yaw(qpos[3:7], backend)
-                    qvel = qvel*(speed/env.reference_speed)
-                else:
                     if env.walking_commands["initial_stand_time"] > 0:
                         speed = backend.asarray(0.0)
                         carry = carry.replace(traj_state=carry.traj_state.replace(
@@ -371,7 +372,13 @@ class LYTInitialState(InitialStateHandler):
             mujoco.mj_forward(model, data)
         else:
             from mujoco import mjx
-            data = mjx.forward(model, data.replace(qpos=qpos, qvel=qvel))
+            data = data.replace(qpos=qpos, qvel=qvel)
+            if recorded:
+                # Reward and control reset need foot poses and tendon lengths.
+                # LYTRobot runs full dynamics once the new controls are in place.
+                data = mjx.tendon(model, mjx.com_pos(model, mjx.kinematics(model, data)))
+            else:
+                data = mjx.forward(model, data)
         return data, carry
 
 
@@ -394,6 +401,7 @@ class RandomizationState:
     push_wait: object
     push_vector: object
     push_body_id: object
+    group: object
 
 
 class LYTRandomizer(NoDomainRandomization):
@@ -404,10 +412,12 @@ class LYTRandomizer(NoDomainRandomization):
                  push_force_range=None, push_interval_range=None, push_duration_range=(1, 1),
                  start_steps=0, ramp_steps=None, sheath_mu_range=(0.0, 0.0), sheath_friction_limit_n=0.0):
         super().__init__(env)
+        self.terrain = env.terrain_types == ["complex"]
         self.enabled = enabled
         if start_steps < 0 or (ramp_steps is not None and ramp_steps <= 0):
             raise ValueError("Require start_steps >= 0 and ramp_steps > 0")
         self.start_steps, self.ramp_steps = start_steps, ramp_steps
+        self.nominal = False
         self.full_steps = start_steps + (ramp_steps or 0)
         # Standalone randomized evaluation uses full intensity. Training supplies its clock.
         self.initial_steps, self.steps_per_tick = self.full_steps, 0
@@ -461,6 +471,9 @@ class LYTRandomizer(NoDomainRandomization):
         return backend.clip((steps - self.start_steps) / self.ramp_steps, 0.0, 1.0)
 
     def init_state(self, env, key, model, data, backend):
+        # Terrain groups 0 and 1 get pushes, 2 has parameter noise only, 3 stays nominal.
+        group = (jax.lax.axis_index("env") % 4 if self.terrain and self.steps_per_tick and backend == jnp
+                 else backend.asarray(0, dtype=int))
         return RandomizationState(backend.ones(model.nbody), backend.ones(()), backend.ones(model.nv),
                                   backend.ones(model.nu), backend.asarray(self.initial_steps, dtype=int),
                                   backend.asarray(0.0),
@@ -469,14 +482,16 @@ class LYTRandomizer(NoDomainRandomization):
                                   backend.ones(model.nu), backend.zeros(model.ntendon), backend.asarray(0.0),
                                   backend.zeros((self.history_size, model.nu)), backend.asarray(0, dtype=int),
                                   backend.asarray(self.interval_range[0], dtype=int), backend.zeros(3),
-                                  backend.asarray(self.root_id, dtype=int))
+                                  backend.asarray(self.root_id, dtype=int), group)
 
     def reset(self, env, model, data, carry, backend):
         state = self.init_state(env, carry.key, model, data, backend)
+        # A compact reset batch has different row indices from the running worlds.
+        state = state.replace(group=carry.domain_randomizer_state.group)
         steps = carry.domain_randomizer_state.schedule_steps
-        intensity = self.intensity(steps, backend)
+        intensity = self.intensity(steps, backend) * (state.group != 3)
         state = state.replace(schedule_steps=steps, episode_intensity=backend.asarray(intensity))
-        if self.enabled:
+        if self.enabled and not self.nominal:
             def blend(value, nominal):
                 return value if self.ramp_steps is None else nominal + intensity * (value - nominal)
 
@@ -487,12 +502,17 @@ class LYTRandomizer(NoDomainRandomization):
             payload, carry = random_uniform(carry, (), *self.payload_range, backend)
             gravity, carry = random_uniform(carry, (), *self.gravity_range, backend)
             tendon, carry = random_uniform(carry, (model.nu,), *self.tendon_range, backend)
-            delay_ms, carry = random_integer_inclusive(carry, *self.delay_ms_range, backend)
-            delay_ms = backend.rint(intensity * delay_ms)
+            if self.ramp_steps is not None:
+                bounds = [round(ms / (1000*self.timestep)) for ms in self.delay_ms_range]
+                ticks, carry = random_integer_inclusive(carry, *bounds, backend)
+                delay = backend.rint(intensity * ticks) * self.timestep
+            else:
+                delay_ms, carry = random_integer_inclusive(carry, *self.delay_ms_range, backend)
+                delay = delay_ms / 1000
             wait, carry = random_uniform(carry, (), self.interval_range[0], self.interval_range[1]+1, backend)
             state = state.replace(mass=values[0], friction=values[1], damping=values[2], strength=values[3],
                                   payload=blend(payload, 0.0), gravity=blend(gravity, state.gravity),
-                                  tendon_scale=blend(tendon, 1.0), action_delay=delay_ms/1000,
+                                  tendon_scale=blend(tendon, 1.0), action_delay=delay,
                                   push_wait=wait.astype(int))
             if self.ground_friction_range is not None:
                 friction, carry = random_uniform(carry, (), *self.ground_friction_range, backend)
@@ -514,6 +534,8 @@ class LYTRandomizer(NoDomainRandomization):
         return data, carry
 
     def _apply(self, model, data, carry, backend):
+        if self.nominal:
+            return model, data, carry
         s = carry.domain_randomizer_state
         values = {
             "body_mass": backend.asarray(self.baseline["body_mass"])*s.mass,
@@ -553,9 +575,15 @@ class LYTRandomizer(NoDomainRandomization):
     def update(self, env, model, data, carry, backend):
         # Native MuJoCo keeps the model parameters applied at reset. MJX needs
         # them in each step because its model is shared across environments.
+        if backend == np and not self.enabled:
+            return model, data, carry
         if backend != np:
             model, data, carry = self._apply(model, data, carry, backend)
         s = carry.domain_randomizer_state
+        # Saturation keeps a multi-billion-step run inside JAX's int32 range.
+        steps = s.schedule_steps + backend.minimum(self.steps_per_tick, self.full_steps - s.schedule_steps)
+        if self.nominal:
+            return model, data, carry.replace(domain_randomizer_state=s.replace(schedule_steps=steps))
         key, subkey = jax.random.split(carry.key)
         direction = backend.asarray(jax.random.normal(subkey, (3,)))
         direction = direction/backend.maximum(backend.linalg.norm(direction), 1e-6)
@@ -566,12 +594,12 @@ class LYTRandomizer(NoDomainRandomization):
         duration, carry = random_uniform(carry, (), self.duration_range[0], self.duration_range[1]+1, backend)
         interval, carry = random_uniform(carry, (), self.interval_range[0], self.interval_range[1]+1, backend)
         active = s.push_remaining > 0
-        intensity = self.intensity(s.schedule_steps, backend)
-        start = (intensity > 0) & ~active & (s.push_wait <= 1)
+        intensity = s.episode_intensity if self.terrain else self.intensity(s.schedule_steps, backend)
+        countdown = (s.group < 2) & ~active & (intensity > 0)
+        start = countdown & (s.push_wait <= 1)
         body_id = backend.where(start, sampled_body_id, s.push_body_id)
         vector = backend.where(start, direction*magnitude*intensity, backend.where(active, s.push_vector, 0.0))
         remaining = backend.where(start, duration.astype(int)-1, backend.maximum(s.push_remaining-1, 0))
-        countdown = ~active & (intensity > 0)
         wait = backend.where(start, interval.astype(int), s.push_wait - countdown.astype(int))
         forces = backend.zeros((model.nbody, 6))
         if backend == np:
@@ -580,14 +608,12 @@ class LYTRandomizer(NoDomainRandomization):
         else:
             forces = forces.at[body_id, :3].set(vector)
             data = data.replace(xfrc_applied=forces)
-        # Saturation keeps a multi-billion-step run inside JAX's int32 range.
-        steps = s.schedule_steps + backend.minimum(self.steps_per_tick, self.full_steps - s.schedule_steps)
         return model, data, carry.replace(domain_randomizer_state=s.replace(
             schedule_steps=steps, push_remaining=remaining, push_wait=wait, push_vector=vector,
             push_body_id=body_id))
 
     def update_action(self, env, action, model, data, carry, backend):
-        if not self.enabled or self.action_noise_std == 0:
+        if self.nominal or not self.enabled or self.action_noise_std == 0:
             return action, carry
         key, subkey = jax.random.split(carry.key)
         if self.ramp_steps is not None:
@@ -600,6 +626,12 @@ class LYTRandomizer(NoDomainRandomization):
         """Apply delayed controls at their arrival time within each physics tick."""
         from mujoco import mjx
         state = carry.domain_randomizer_state
+        if backend == jnp and env.reference_config.get("recorded_commands", False):
+            # The control tick ends with a full forward pass at the integrated pose.
+            flags = model.opt.disableflags | mjx.DisableBit.SENSOR
+            model = model.replace(opt=model.opt.replace(disableflags=flags))
+        if self.nominal:
+            return jax.lax.fori_loop(0, env._n_substeps, lambda _, d: mjx.step(model, d), data), carry
 
         def physics_step(system, data):
             if self.sheath is not None:
@@ -621,9 +653,7 @@ class LYTRandomizer(NoDomainRandomization):
             return data, carry
         command = backend.array(data.ctrl)
         if self.ramp_steps is not None:
-            # The terrain actuator samples whole milliseconds at reset and applies
-            # them on the nearest physics tick (round half to even).
-            ticks = backend.rint(backend.rint(1000*state.action_delay) / (1000*self.timestep)).astype(int)
+            ticks = backend.rint(state.action_delay / self.timestep).astype(int)
         else:
             ticks = backend.floor(state.action_delay/self.timestep).astype(int)
             remainder = state.action_delay-ticks*self.timestep

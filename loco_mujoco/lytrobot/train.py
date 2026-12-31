@@ -1,6 +1,7 @@
 """Checkpointed LYT training with AMP and DeepMimic."""
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
 import json
@@ -23,9 +24,11 @@ from .env import LYTRobot, MjxLYTRobot
 from .amp import LYTCommandAMPJax, LYTReferenceAMPJax, LYTWalkingAMPJax
 from .model import PROJECT_ROOT
 from .motion import save_audit
-from .checkpoints import (ACTIVATIONS, actor_arrays, checkpoint_run_directory, create_run_directory,
+from .checkpoints import (ACTIVATIONS, checkpoint_run_directory, create_run_directory,
                           load_checkpoint, mean_episode_return, read_pt, resolve_checkpoint, save_checkpoint)
-from .tracking import TrainingTracker, ppo_breakdown, reward_breakdown
+from .command_checkpoints import CommandCheckpoints
+from .command_config import set_checkpoint_timing
+from .tracking import TrainingTracker, ppo_breakdown, reward_breakdown, terrain_summary
 from .progress import TrainingProgress
 from .walking import STANDING_TRANSITION_SPEED
 
@@ -58,12 +61,16 @@ def load_config(name, overrides=()):
     if config.environment.reference.get("recorded_commands", False):
         speeds = []
         for source in config.environment.reference.expert_paths:
-            source = PROJECT_ROOT / source
+            source = Path(source)
+            if not source.is_absolute():
+                source = PROJECT_ROOT / source
             if source.stem in ("B3_walk", "walk_1p0_straight"):
                 with np.load(source) as clip:
                     xy = clip["qpos"][:, :2].astype(float)
                     duration = (len(xy)-1)/float(clip["frequency"])
                     speeds.append(float(np.linalg.norm(xy[-1]-xy[0]))/duration)
+        if not speeds:
+            raise ValueError("Command AMP expert_paths must contain a straight walking clip")
         maximum = max(speeds)
         config.environment.walking_commands.walking_speed_range[1] = maximum
         config.environment.walking_commands.max_turn_speed = maximum
@@ -90,19 +97,20 @@ def validate_config(config):
         if float(e.get("amp_reward_coef", 1.0)) != 1.0:
             raise ValueError("With mean_abs normalization, use amp_reward_weight instead of amp_reward_coef")
     batch = int(e.num_envs)*int(e.num_steps)
-    if min(e.num_envs, e.num_steps, e.num_minibatches, e.update_epochs, config.checkpoint_updates) < 1:
+    interval = config.checkpoint_interval if config.environment.reference.get("recorded_commands") else config.checkpoint_updates
+    if min(e.num_envs, e.num_steps, e.num_minibatches, e.update_epochs, interval) < 1:
         raise ValueError("Training batch/checkpoint dimensions must be positive")
     if batch % e.num_minibatches or e.total_timesteps < batch:
         raise ValueError("Rollout batch must divide into minibatches; total_timesteps must cover one rollout")
     if config.environment.reference.get("recorded_commands", False):
-        if normalization != "none":
-            raise ValueError("Command AMP uses a fixed task_reward_scale; set reward_normalization=none")
         for field in ("disc_minibatch_size", "n_disc_epochs", "amp_replay_buffer_size"):
             value = e[field]
             if not isinstance(value, int) or value < 1:
                 raise ValueError(f"{field} must be a positive integer")
         if e.disc_minibatch_size < 2 or e.amp_replay_buffer_size <= batch:
             raise ValueError("AMP needs discriminator minibatches >= 2 and a replay pool larger than one rollout")
+        if normalization != "none":
+            raise ValueError("Command AMP requires reward_normalization=none")
         if not np.isfinite(e.task_reward_scale) or e.task_reward_scale <= 0:
             raise ValueError("task_reward_scale must be finite and positive")
         if config.environment.walking_commands.initial_stand_time <= 0:
@@ -181,9 +189,16 @@ def observation_contract(env):
                          "gait_lookahead_seconds": [0.0, 0.1, 0.2],
                          "reference_commands_sha256": hashlib.sha256(
                              env._reward_function.reference_tendon_commands.astype("<f4").tobytes()).hexdigest()})
+    if env.reference_config.get("recorded_commands", False):
+        if not np.array_equal(contract["actor_indices"], sensor.obs_ind):
+            raise ValueError("Command AMP deployment requires the sensor history as the only actor input")
+        sites = [env.model.sensor_objid[env.model.sensor(name+"acc").id] for name in sensor.imu_names]
+        contract["imu_site_quat_wxyz_in_body"] = env.model.site_quat[sites].tolist()
+        contract["imu_site_position_m_in_body"] = env.model.site_pos[sites].tolist()
+        contract["tendon_names"] = [env.model.tendon(int(i)).name for i in sensor.tendon_ids]
     if controller.mode == "standing_length_offset":
-        contract.update(action_offset_m=controller.action_offset.tolist(),
-                        action_scale_m=controller.action_scale.tolist())
+        contract["action_offset_m"] = controller.action_offset.tolist()
+        contract["action_scale_m"] = controller.action_scale.tolist()
     if "privileged" in env.obs_container:
         privileged = env.obs_container["privileged"]
         if privileged.include_walking_context:
@@ -197,7 +212,7 @@ def observation_contract(env):
             "max_yaw_rate_rad_s": env.walking_commands["max_yaw_rate"],
             "max_turn_speed_m_s": env.walking_commands["max_turn_speed"],
             "initial_stand_time_s": env.walking_commands["initial_stand_time"],
-            "initial_stand_steps": int(np.ceil(env.walking_commands["initial_stand_time"]/env.dt)),
+            "initial_stand_steps": round(env.walking_commands["initial_stand_time"]/env.dt),
             "walking_speed_range_m_s": list(env.walking_commands["walking_speed_range"]),
             "acceleration_m_s2": env.walking_commands["acceleration"],
             "yaw_acceleration_rad_s2": env.walking_commands["yaw_acceleration"],
@@ -209,8 +224,10 @@ def observation_contract(env):
         if "turn_angle_range" in env.walking_commands:
             contract["walking_commands"]["turn_angle_range_deg"] = list(env.walking_commands["turn_angle_range"])
             contract["walking_commands"]["heading_control"] = "continuous_relative_target"
-        if env.course is not None:
-            contract["walking_commands"]["heading_control"] = "terrain_waypoint_bearing"
+        if env.reference_config.get("recorded_commands", False):
+            contract["walking_commands"].update(
+                launch_steps=env.launch_steps,
+                heading_input="pelvis yaw in radians, corrected for IMU mounting, in the target heading frame")
         if env._reward_function.get_name() == "LYTWalkingReward":
             contract["walking_commands"].update(
                 amp_root_velocity="actual_horizontal_velocity",
@@ -304,7 +321,8 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                     and compatible_command_ranges(saved_progress.get("observation_contract"), contract)):
                 raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
                                  "start a new training run")
-        if (old_conf.config.experiment.hidden_layers != config.experiment.hidden_layers
+        if (any(old_conf.config.experiment.get(k) != config.experiment.get(k)
+                for k in ("hidden_layers", "critic_hidden_layers", "discriminator_hidden_layers", "layer_norm"))
                 or old_conf.config.experiment.activation != config.experiment.activation
                 or old_conf.config.experiment.get("residual_connections", False)
                 != config.experiment.get("residual_connections", False)
@@ -314,9 +332,9 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
         if (not np.array_equal(np.asarray(old_conf.network.actor_obs_ind), contract["actor_indices"])
                 or not np.array_equal(np.asarray(old_conf.network.critic_obs_ind), contract["critic_indices"])):
             raise ValueError("Checkpoint network observation indices differ from the current environment")
-    randomizer = env._domain_randomizer
+    randomizer = getattr(env, "_domain_randomizer", None)
     completed = int(saved_progress.get("completed_timesteps", 0)) if resume else 0
-    if randomizer.ramp_steps is not None:
+    if randomizer is not None and randomizer.ramp_steps is not None:
         randomizer.set_training_progress(completed, int(config.experiment.num_envs))
     OmegaConf.save(config, output / "config.yaml")
     save_audit(env.reference_audit, output / "reference_audit.json")
@@ -358,7 +376,7 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
     resume_rng = None
     best_score = None
     best_policy_score = None
-    best_arrays = None
+    command_amp = algorithm is LYTCommandAMPJax
     if resume:
         resume_rng = saved_progress.get("rng")
         previous_tracking = checkpoint_run_directory(resume) / "wandb_run.json"
@@ -366,7 +384,7 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                 and old_conf.config.environment == config.environment):
             shutil.copy2(previous_tracking, output / "wandb_run.json")
         previous_best = checkpoint_run_directory(resume) / "best.pt"
-        if previous_best.is_file():
+        if not command_amp and previous_best.is_file():
             best_data = read_pt(previous_best)
             if (best_data["algorithm"] == config.algorithm
                     and best_data["config"]["environment"] == OmegaConf.to_container(config.environment, resolve=True)):
@@ -374,9 +392,6 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                 best_score = best_data["metadata"].get("episode_return")
                 saved_score = best_data["metadata"].get("policy_score")
                 best_policy_score = tuple(saved_score) if saved_score is not None else None
-                best_conf, best_state, _ = load_checkpoint(previous_best)
-                best_arrays = actor_arrays(best_conf, best_state)
-                del best_conf, best_state
                 if previous_best.parent != output:
                     best_data["metadata"]["checkpoint"] = str(output / "best.pt")
                     torch.save(best_data, output / "best.pt")
@@ -396,28 +411,37 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
     with TrainingTracker(config, output, contract, resume=resume is not None,
                          timestep_offset=timestep_offset) as tracker:
         start = time.monotonic()
-        evaluation_interval = 500
-        conf = executable = None
-        conf_signature = executable_slot = None
-        # A single rollout only sees the episodes that happen to end inside it,
-        # so its mean return jumps with the episode-length mix. Report and
-        # select checkpoints by the episode-weighted average of recent updates.
+        cadence_updates = (config.checkpoint_interval / config.experiment.num_steps
+                           if command_amp else config.checkpoint_updates)
+        compiled = {}
+        # Weight recent returns by the number of completed episodes.
         average_window = int(config.get("wandb", {}).get("smoothing_window_updates", 20))
         recent = deque(maxlen=average_window)
         progress = TrainingProgress(tracker, output, batch, total_updates,
                                     int(config.get("console_interval_updates", 10)),
                                     timestep_offset=timestep_offset, average_window=average_window,
                                     task_name=task_name)
+        cadence = (f"每个环境每 {config.checkpoint_interval} 步，在整轮结束时" if command_amp
+                   else f"每 {cadence_updates} 轮")
         print(f"[计划] 共 {total_updates:,} 轮 | 每轮 {config.experiment.num_envs:,} 个环境 × "
-              f"{config.experiment.num_steps} 步 = {batch:,} 步 | 每 {config.checkpoint_updates} 轮保存检查点", flush=True)
-        if tracker.run is not None:
-            print(f"[评估计划] 每 {evaluation_interval} 轮评估并录制 1080p、60 FPS 视频", flush=True)
-        with progress:
+              f"{config.experiment.num_steps} 步 = {batch:,} 步 | {cadence}保存检查点", flush=True)
+        with progress, ThreadPoolExecutor(max_workers=1) as pool:
+            selection = CommandCheckpoints(env, tracker, pool) if command_amp else None
+            if selection and resume:
+                selection.restore(resume, completed)
             while completed_updates < total_updates:
                 first_update = completed_updates
-                chunk = min(int(config.checkpoint_updates), total_updates-completed_updates)
-                if tracker.run is not None:
-                    chunk = min(chunk, evaluation_interval-completed_updates % evaluation_interval)
+                remaining = total_updates - first_update
+                if selection:
+                    chunk, randomization_stage, stage_end = selection.next_save(
+                        timestep_offset + first_update * batch, batch, remaining)
+                    chunk_end = timestep_offset + (first_update + chunk) * batch
+                    nominal = not randomizer.enabled or (selection.terrain and chunk_end <= randomizer.start_steps)
+                    randomizer.nominal = nominal
+                else:
+                    chunk = min(cadence_updates, remaining)
+                    nominal = False
+                cache_key = (chunk, nominal)
                 chunk_config = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
                 chunk_config.experiment.total_timesteps = chunk*batch
                 if config.experiment.anneal_lr:
@@ -427,8 +451,12 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                     chunk_config.experiment.lr = config.experiment.lr*fraction
                     chunk_config.experiment.disc_lr = config.experiment.disc_lr*fraction
                     chunk_config.experiment.anneal_lr = False
-                signature = (chunk, float(chunk_config.experiment.lr), float(chunk_config.experiment.disc_lr))
-                if signature != conf_signature:
+                reusable = (rollout_state is not None and not config.experiment.anneal_lr
+                            and abs(chunk - cadence_updates) < 1)
+                if reusable and cache_key in compiled:
+                    conf, executable = compiled[cache_key]
+                else:
+                    executable = None
                     conf = algorithm.init_agent_conf(env, chunk_config)
                     if resume and not np.array_equal(getattr(old_conf.network, "fixed_obs_ind", None),
                                                       getattr(conf.network, "fixed_obs_ind", None)):
@@ -436,29 +464,25 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                                          "start a new training run")
                     if dataset is not None:
                         conf = conf.add_expert_dataset(dataset)
-                    conf_signature = signature
                 key = jax.random.fold_in(jax.random.PRNGKey(config.seed), completed_updates)
                 if rollout_state is None and resume_rng is not None:
                     key = jax.numpy.asarray(resume_rng)
                 progress.begin_chunk(first_update, chunk)
-                if state is None:
-                    slot, args = (signature, "start"), (key,)
-                else:
+                if state is not None:
                     state = bind_agent_state(state, conf)
-                    slot = (signature, "resume", rollout_state is not None)
-                    args = (key, state, rollout_state)
-                if slot != executable_slot:
+                args = (key,) if state is None else (key, state, rollout_state)
+                if executable is None:
                     progress.set_phase("JAX 追踪与编译训练函数，首次可能需要几分钟")
                     compile_started = time.monotonic()
-                    # The previous chunk has finished. Release its executable
-                    # and Warp graphs before compiling the next variant.
-                    executable = None
-                    wp.clear_jax_callable_graph_cache()
                     gc.collect()
                     builder = algorithm.build_train_fn if state is None else algorithm.build_resume_train_fn
-                    function = jax.jit(builder(env, conf, progress_callback=progress.on_update))
+                    # The saved chunk no longer needs its replay or physics buffers.
+                    donate = (1, 2) if command_amp and rollout_state is not None else ()
+                    function = jax.jit(builder(env, conf, progress_callback=progress.on_update),
+                                       donate_argnums=donate)
                     executable = function.lower(*args).compile()
-                    executable_slot = slot
+                    if reusable:
+                        compiled[cache_key] = conf, executable
                     del function
                     print(f"[编译完成] 本次耗时 {time.monotonic()-compile_started:.1f}s", flush=True)
                 progress.set_phase(f"{task_name} | 第 {first_update+1:,} 至 {first_update+chunk:,} 轮")
@@ -466,6 +490,9 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                 state = jax.block_until_ready(result["agent_state"])
                 rollout_state = result["rollout_state"]
                 jax.effects_barrier()
+                # Warp captures include buffer addresses, even when the JIT executable is reused.
+                wp.clear_jax_callable_graph_cache()
+                del args
                 if not all(np.isfinite(np.asarray(x)).all() for x in jax.tree.leaves(state.train_state.params)):
                     raise RuntimeError("Nonfinite policy parameters; checkpoint not overwritten")
                 completed_updates += chunk
@@ -481,27 +508,15 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                 check = (advance_check(metrics, recent, completed_updates, completed_timesteps)
                          if advance_check is not None else None)
                 policy_score = None
-                if config.environment.get("walking_commands") is not None:
+                if selection:
+                    # The previous candidate must finish before latest.pt is replaced.
+                    selection.finish()
+                    best_score = selection.best_return
+                    is_best = False
+                elif config.environment.get("walking_commands") is not None:
                     survival = weighted_mean(metrics.survival_rate, metrics.completed_episodes)
                     speed_error = float(np.nanmean(np.asarray(metrics.mean_speed_error)))
-                    if config.environment.reference.get("recorded_commands", False):
-                        quality = [float(np.nanmean(np.asarray(getattr(metrics, name))))
-                                   for name in ("mean_heading_error", "mean_step_length_error",
-                                                "mean_step_symmetry_error", "mean_amp_reward")]
-                        if survival is not None and np.isfinite([speed_error, *quality]).all():
-                            heading_error, step_error, symmetry_error, style = quality
-                            qualified = (survival >= 0.90 and speed_error <= 0.15
-                                         and heading_error <= np.deg2rad(10)
-                                         and step_error <= 0.10 and symmetry_error <= 0.10)
-                            accuracy = (survival+np.exp(-speed_error/0.15)
-                                        +np.exp(-heading_error/np.deg2rad(10))
-                                        +np.exp(-step_error/0.10)
-                                        +np.exp(-symmetry_error/0.10)+style)/6
-                            policy_score = (int(qualified), float(accuracy))
-                            if env.course is not None:
-                                completion = weighted_mean(metrics.route_completion_rate, metrics.completed_episodes)
-                                policy_score = (completion, *policy_score)
-                    elif score is not None and survival is not None and np.isfinite(speed_error):
+                    if score is not None and survival is not None and np.isfinite(speed_error):
                         policy_score = (survival, -speed_error, score)
                     is_best = (policy_score is not None
                                and (best_policy_score is None or policy_score > best_policy_score))
@@ -511,7 +526,6 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                 if is_best:
                     best_score = score
                     best_policy_score = policy_score
-                    best_arrays = actor_arrays(conf, state)
                 path = output / "latest.pt"
                 progress_data = {"completed_timesteps": completed_timesteps, "seed": int(config.seed),
                                  "checkpoint": str(path), "elapsed_seconds": time.monotonic()-start,
@@ -520,6 +534,22 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                                  "resume_from": str(resume) if resume else None}
                 if hasattr(state.train_state, "actor_updates"):
                     progress_data["actor_optimizer_steps"] = int(np.asarray(state.train_state.actor_updates))
+                if selection:
+                    progress_data["randomization_stage"] = randomization_stage
+                    for key in ("step_length", "step_symmetry"):
+                        counts_by_step = getattr(metrics, f"{key}_count")
+                        progress_data[f"{key}_count"] = int(np.sum(counts_by_step))
+                        progress_data[f"mean_{key}_error"] = weighted_mean(
+                            getattr(metrics, f"mean_{key}_error"), counts_by_step)
+                    progress_data["start_attempts"] = int(np.sum(metrics.start_attempts))
+                    progress_data["first_step_rate"] = weighted_mean(metrics.first_step_rate, metrics.start_attempts)
+                    if selection.terrain:
+                        for name in ("mean_route_fraction", "mean_route_distance_m", "mean_route_progress_m",
+                                     "fall_rate", "stall_rate", "route_completion_rate"):
+                            progress_data[name] = weighted_mean(getattr(metrics, name), metrics.completed_episodes)
+                        fraction = progress_data["mean_route_fraction"]
+                        progress_data["mean_goals_reached"] = (
+                            fraction * len(env.course.centers) if fraction is not None else None)
                 if policy_score is not None:
                     progress_data["policy_score"] = policy_score
                 if stage is not None:
@@ -535,12 +565,14 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                                     walking_reference=walking_reference)
                     score_text = f"{score:.3f}" if score is not None else "等待完整回合"
                     print(f"[最佳模型] 回报 {score_text}；{output / 'best.pt'}", flush=True)
-                if tracker.run is not None and completed_updates % evaluation_interval == 0 and best_arrays is not None:
-                    progress.set_phase("评估最佳模型并录制 1080p、60 FPS 视频")
-                    best_video = tracker.evaluate_best_video(best_arrays, conf.network.actor_obs_ind, completed_timesteps)
-                    if best_video is not None:
-                        progress_data["best_evaluation"] = best_video
-                        tracker.log_best_video(best_video, completed_timesteps)
+                if selection:
+                    selection.submit(completed_timesteps, randomization_stage)
+                    if stage_end or (check is not None and check["passed"]):
+                        progress.set_phase("评估阶段步态")
+                        selection.finish()
+                        progress_data["best_episode_return"] = selection.best_return
+                        if completed_updates == total_updates:
+                            selection.evaluate_best(completed_timesteps)
                 temporary = output / "progress.tmp"
                 temporary.write_text(json.dumps(progress_data, indent=2) + "\n")
                 temporary.replace(output / "progress.json")
@@ -554,20 +586,16 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                                                                     metrics.completed_episodes),
                               "completed_episodes": int(np.sum(metrics.completed_episodes)),
                               "step_reward": float(np.mean(np.asarray(metrics.mean_step_reward)))}
-                    for name in ("mean_speed_error", "survival_rate", "mean_heading_error",
-                                 "mean_step_length_error", "mean_step_symmetry_error"):
+                    for name in ("mean_speed_error", "survival_rate", "mean_heading_error"):
                         values = np.asarray(getattr(metrics, name, np.nan), dtype=float).ravel()
                         finite = values[np.isfinite(values)]
                         if name == "survival_rate":
                             record[name] = weighted_mean(values, metrics.completed_episodes)
                         else:
                             record[name] = float(finite.mean()) if finite.size else None
-                    if randomizer.ramp_steps is not None:
+                    if randomizer is not None and randomizer.ramp_steps is not None:
                         record["randomization_intensity"] = float(randomizer.intensity(completed_timesteps, np))
                     if config.algorithm == "amp":
-                        if env.course is not None:
-                            record["route_completion_rate"] = weighted_mean(metrics.route_completion_rate,
-                                                                            metrics.completed_episodes)
                         record["discriminator_policy"] = float(np.mean(np.asarray(metrics.discriminator_output_policy)))
                         record["discriminator_expert"] = float(np.mean(np.asarray(metrics.discriminator_output_expert)))
                         record.update(reward_breakdown(metrics, config.experiment))
@@ -575,6 +603,8 @@ def _run(config, output=None, dry_run=False, resume=None, run_dir=None, stage=No
                     stream.write(json.dumps(record) + "\n")
                 tracker.log_checkpoint(path, completed_timesteps)
                 print(f"[检查点] 第 {completed_updates:,} 轮 | 已完成 {completed_timesteps:,} 步 | {path}", flush=True)
+                if selection:
+                    print(f"[地形] {terrain_summary(record)}", flush=True)
                 if check is not None and check.get("passed"):
                     print(f"[课程] 阶段 {int(stage)+1} 达标："
                           f"episode_length={check.get('episode_length')}, "
@@ -775,12 +805,18 @@ def main():
         else:
             conf, _, metadata = load_checkpoint(checkpoint)
             recipe = OmegaConf.create(metadata.get("training_config", OmegaConf.to_container(conf.config, resolve=True)))
-        config = validate_config(OmegaConf.merge(OmegaConf.load(CONFIG_DIR / "base.yaml"), recipe,
-                                                OmegaConf.from_dotlist(list(overrides))))
+        base = OmegaConf.load(CONFIG_DIR / "base.yaml")
+        if recipe.environment.reference.get("recorded_commands"):
+            recipe.wandb.project = base.wandb.project
+        else:
+            recipe = OmegaConf.merge(base, recipe)
+        set_checkpoint_timing(recipe.environment)
+        config = validate_config(OmegaConf.merge(recipe, OmegaConf.from_dotlist(list(overrides))))
     else:
         config = load_config(args.config or "deepmimic", overrides)
     if args.smoke:
-        config = OmegaConf.merge(config, {"checkpoint_updates": 1, "environment": {"horizon": 8,
+        interval = {"checkpoint_interval": 4} if config.environment.reference.get("recorded_commands") else {"checkpoint_updates": 1}
+        config = OmegaConf.merge(config, {**interval, "environment": {"horizon": 8,
                                  "randomization": {"enabled": False}}, "experiment": {
                                  "num_envs": 2, "num_steps": 4, "total_timesteps": 32,
                                  "num_minibatches": 1, "hidden_layers": [32, 32], "update_epochs": 1,

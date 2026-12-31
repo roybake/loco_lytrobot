@@ -70,6 +70,7 @@ class Mjx(Mujoco):
                  n_envs=1,
                  nconmax=256,
                  njmax=1024,
+                 nccdmax=None,
                  **kwargs):
 
         # call base mujoco env
@@ -78,19 +79,18 @@ class Mjx(Mujoco):
         # add information to mdp_info
         self._mdp_info.mjx_env = True
 
-        # Capture against XLA buffers directly, avoiding a second copy of the
-        # physics state for every compiled call site.
-        self.sys = mjx.put_model(
-            self._model, impl='warp', graph_mode=wp.JaxCallableGraphMode.WARP)
-        naconmax = int(n_envs)*int(nconmax)
-        naccdmax = naconmax
+        self.sys = mjx.put_model(self._model, impl='warp', graph_mode=wp.JaxCallableGraphMode.WARP)
+        self._n_envs = n_envs
+        self._nconmax, self._njmax = nconmax, njmax
+        # EPA scratch is pooled separately from the contact point buffer.
+        self._nccdmax = nconmax if nccdmax is None else min(nccdmax, nconmax)
         if self._model.nflex == 0:
-            # Rigid CCD needs at most one EPA workspace per eligible geometry
-            # pair, regardless of how many contact points that pair produces.
-            pairs_per_env = len(self.sys._impl.nxn_geom_pair_filtered)
-            naccdmax = min(naconmax, int(n_envs)*pairs_per_env)
-        self._first_data = mjx.make_data(
-            self._model, impl='warp', naconmax=naconmax, naccdmax=naccdmax, njmax=njmax)
+            self._nccdmax = min(self._nccdmax, len(self.sys._impl.nxn_geom_pair_filtered))
+        self._first_data = self._make_warp_data(n_envs)
+
+    def _make_warp_data(self, worlds):
+        return mjx.make_data(self._model, impl='warp', naconmax=worlds*self._nconmax,
+                             naccdmax=worlds*self._nccdmax, njmax=self._njmax)
 
     def mjx_reset(self, key: jax.random.PRNGKey) -> MjxState:
         """
@@ -145,23 +145,18 @@ class Mjx(Mujoco):
         # Restore all per-world fields while retaining Warp's shared buffers.
         data = state.data.where(jnp.array(True), self._first_data)
 
-        data, carry = self._mjx_reset_carry(self.sys, data, carry)
-
-        # reset carry
-        carry = carry.replace(cur_step_in_episode=1,
-                              final_observation=state.observation,
-                              last_action=jnp.zeros_like(carry.last_action),
-                              final_info=state.info)
-
-        # update all stateful entities
-        data, carry = self.obs_container.reset_state(self, self._model, data, carry, jnp)
-
-        # create new observation
-        obs, carry = self._mjx_create_observation(self._model, data, carry)
-
+        data, obs, carry = self._reset_episode(data, carry)
+        carry = carry.replace(final_observation=state.observation, final_info=state.info)
         return state.replace(data=data, observation=obs, additional_carry=carry)
 
-    def mjx_step(self, state: MjxState, action: jax.Array) -> MjxState:
+    def _reset_episode(self, data, carry):
+        data, carry = self._mjx_reset_carry(self.sys, data, carry)
+        carry = carry.replace(cur_step_in_episode=1, last_action=jnp.zeros_like(carry.last_action))
+        data, carry = self.obs_container.reset_state(self, self._model, data, carry, jnp)
+        obs, carry = self._mjx_create_observation(self._model, data, carry)
+        return data, obs, carry
+
+    def mjx_step(self, state: MjxState, action: jax.Array, *, autoreset=True) -> MjxState:
         """
 
         Args:
@@ -231,6 +226,9 @@ class Mjx(Mujoco):
         carry = carry.replace(cur_step_in_episode=carry.cur_step_in_episode + 1)
         state = state.replace(data=data, observation=cur_obs, reward=reward,
                               absorbing=absorbing, done=done, info=cur_info, additional_carry=carry)
+
+        if not autoreset:
+            return state
 
         # Data.where preserves Warp's shared contact buffers under vmap.
         reset_state = self._mjx_reset_in_step(state)

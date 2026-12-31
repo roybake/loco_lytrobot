@@ -12,10 +12,12 @@ from loco_mujoco.core.observations import StatefulObservation, ObservationType
 from loco_mujoco.core.utils import info_property
 from loco_mujoco.trajectory import TrajectoryTransitions
 from .components import LYTSensorHistory, ground_contacts, motion_tracking_errors
-from .contacts import FOOT_GEOM_NAMES, init_contact_indices, reference_ground_contacts, reference_ground_distances
+from .contacts import (FOOT_GEOM_NAMES, init_contact_indices, normalized_ground_forces, reference_ground_contacts,
+                       reference_ground_distances, sole_regions)
 from .model import (build_spec, surface_height, heightfield_surfaces, LANE_Y,
                     STAIR_SCENE, TERRAIN_FILES, PROJECT_ROOT, ROBOT_ROOT)
 from .motion import make_trajectory, load_clip
+from .command_config import PHYSICS_TIMESTEP
 from .command_terrain import TerrainCourse
 from .footsteps import (stair_surfaces, sole_offsets, sole_corners, tread_contacts, reference_footsteps,
                         footstep_observation)
@@ -26,7 +28,7 @@ from .walking import (LYTWalkingSensors, LYTWalkingReward, initialize_walking_ex
                       SPEED_RANGE, STANDING_TRANSITION_SPEED, advance_commands,
                       rotate_quaternion, walking_reference_pose, walking_reference_height, walking_phase_rate, wrap_angle, yaw,
                       slew_walking_command, walking_gait_speed, walking_turn_rate,
-                      walking_command_velocity)
+                      walking_command_velocity, heading_turn_rate)
 from .reference_walking import LYTReferenceWalkingSensors
 
 
@@ -95,16 +97,73 @@ class LYTPrivileged(StatefulObservation):
                        if env.walking_commands is not None else 3)
         self.include_walking_context = env.walking_commands is not None and not env.reference_control
         if env.reference_config.get("recorded_commands", False):
+            self.mass_ids = np.flatnonzero(model.body_mass > 0)
+            self.damping_ids = np.flatnonzero(model.dof_damping > 0)
+            actuators = [model.actuator(i).name for i in range(model.nu)]
             self.walking_context_fields = (*self.walking_context_fields,
                 "path_heading_error_sin", "path_heading_error_cos",
                 "landing_lead_r", "landing_lead_l", "landing_age_r", "landing_age_l",
-                "air_time_r", "air_time_l")
+                "air_time_r", "air_time_l",
+                "standing_offset_x_m", "standing_offset_y_m",
+                "launch_elapsed_s", "launch_r_x_m", "launch_r_y_m", "launch_l_x_m", "launch_l_y_m",
+                *(f"tension_ratio_{name}" for name in actuators),
+                *(f"target_length_m_{name}" for name in actuators),
+                *(f"ground_force_bw_{side}_{axis}" for side in "rl" for axis in "xyz"),
+                *(f"contact_{region}_{side}" for region in ("heel", "forefoot", "toe", "inclined") for side in "rl"),
+                "clearance_r_m", "clearance_l_m",
+                *(f"foot_velocity_{side}_{axis}_m_s" for side in "rl" for axis in "xyz"),
+                *(f"push_{axis}_n" for axis in "xyz"), *(f"push_offset_{axis}_m" for axis in "xyz"),
+                "push_remaining_s", "action_delay_s", "payload_kg", "ground_friction", "gravity_m_s2",
+                "episode_intensity",
+                *(f"mass_scale_{model.body(i).name}" for i in self.mass_ids),
+                *(f"damping_scale_{model.joint(model.dof_jntid[i]).name}" for i in self.damping_ids),
+                *(f"gain_scale_{name}" for name in actuators),
+                *(f"target_scale_{name}" for name in actuators),
+                *(f"sheath_mu_{model.tendon(i).name}" for i in range(model.ntendon)))
+            grid = [(x, y) for x in range(-20, 61, 20) for y in range(-40, 41, 20)]
+            self.terrain_grid = np.asarray(grid, dtype=np.float32)/100
+            self.terrain_origin = grid.index((0, 0))
+            self.walking_context_fields += tuple(f"height_m_x{x}_y{y}_cm" for x, y in grid)
         self.dim = model.nq+model.nv+command_dim+model.nu+((30+26) if env.task == "deepmimic" else 0)
         if self.include_walking_context:
             self.dim += len(self.walking_context_fields)
         self.obs_ind = np.arange(current_obs_size, current_obs_size+self.dim)
         self.min, self.max = [-np.inf]*self.dim, [np.inf]*self.dim
         self._initialized_from_mj = True
+
+    def command_context(self, env, data, carry, backend):
+        state, reward = carry.observation_states.sensors, carry.reward_state
+        rnd = carry.domain_randomizer_state
+        walking = env._reward_function
+        heading = yaw(data.qpos[3:7], backend)
+        error = state.heading-heading
+        force = normalized_ground_forces(env, data, carry, backend)
+        sole = walking.sole_positions(data)
+        ground = 0.0 if env.course is None else env.course.height(sole[:, :2], backend)
+        clearance = (sole[:, 2]-ground).reshape(2, 2).min(axis=1)
+        # MuJoCo expresses spatial velocity about the root subtree COM.
+        cvel = data.cvel[env.foot_body_ids]
+        offset = data.xpos[env.foot_body_ids]-data.subtree_com[walking.pelvis_id]
+        velocity = cvel[:, 3:]+backend.cross(cvel[:, :3], offset)
+        push_offset = backend.where(backend.any(rnd.push_vector != 0),
+                                    data.xipos[rnd.push_body_id]-data.qpos[:3], 0.0)
+        # The no-landing sentinel is outside the useful time range of the gait.
+        max_age = 2 * env.gait.preferred / env.walking_commands["walking_speed_range"][0]
+        values = (
+            backend.stack((backend.sin(error), backend.cos(error))),
+            reward.landing_lead, backend.minimum(reward.landing_age, max_age), reward.air_time,
+            data.qpos[:2]-state.standing_position,
+            backend.asarray([reward.launch_ticks * env.dt]), reward.launch_travel.ravel(),
+            -data.actuator_force/backend.asarray(walking.force_limits), data.ctrl,
+            force.ravel(), sole_regions(env, data, backend).ravel(), clearance, velocity.ravel(),
+            rnd.push_vector, push_offset,
+            backend.stack((rnd.push_remaining*env.dt, rnd.action_delay, rnd.payload,
+                           rnd.ground_friction, rnd.gravity, rnd.episode_intensity)),
+            rnd.mass[self.mass_ids], rnd.damping[self.damping_ids], rnd.strength, rnd.tendon_scale, rnd.sheath_mu,
+        )
+        heights = (env.course.local_heights(data.qpos[:2], heading, self.terrain_grid, backend)
+                   if env.course is not None else backend.zeros(len(self.terrain_grid)))
+        return values + (heights-heights[self.terrain_origin],)
 
     def get_obs_and_update_state(self, env, model, data, carry, backend):
         target = carry.observation_states.sensors.target_speed
@@ -124,10 +183,7 @@ class LYTPrivileged(StatefulObservation):
                 backend.asarray(state.stalled, dtype=float),
             )),)
             if env.reference_config.get("recorded_commands", False):
-                reward = carry.reward_state
-                path_error = state.heading-yaw(data.qpos[3:7], backend)
-                values += (backend.stack((backend.sin(path_error), backend.cos(path_error))),
-                           reward.landing_lead, reward.landing_age, reward.air_time)
+                values += self.command_context(env, data, carry, backend)
         if env.task == "deepmimic":
             index = carry.traj_state.subtraj_step_no
             ref = env.th.get_current_traj_data(carry, backend)
@@ -182,7 +238,10 @@ class LYTAMPFeatures(StatefulObservation):
         if not self.history_offset:
             return data, carry
         state = self.init_state(env, carry.key, model, data, backend)
-        return data, carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
+        carry = carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
+        if env.reference_config.get("recorded_commands", False):
+            carry = self.advance_history(env, data, carry, backend)
+        return data, carry
 
     def kinematic_features(self, env, data, backend, target_velocity, ground_height=None):
         rotation = data.xmat[self.root_id].reshape((3, 3))
@@ -205,21 +264,29 @@ class LYTAMPFeatures(StatefulObservation):
             features = backend.concatenate((backend.asarray([height]), features))
         return features
 
-    def get_obs_and_update_state(self, env, model, data, carry, backend):
+    def current_frame(self, env, data, carry, backend):
         target_velocity = backend.zeros(2)
         if (env.reference_walking_contract is not None and env.reference_walking_contract.get(
                 "amp_root_velocity") == "actual_minus_commanded_horizontal_velocity"):
             sensor = carry.observation_states.sensors
             target_velocity = walking_command_velocity(
                 sensor.reward_speed, sensor.reward_heading, backend)
-        frame = self.kinematic_features(env, data, backend, target_velocity)
-        if not self.history_offset:
-            return frame, carry
+        return self.kinematic_features(env, data, backend, target_velocity)
+
+    def advance_history(self, env, data, carry, backend):
+        frame = self.current_frame(env, data, carry, backend)
         state = getattr(carry.observation_states, self.name)
         history = backend.concatenate((state.history[1:], frame[None]), axis=0)
         history = backend.where(state.initialized, history, backend.broadcast_to(frame, history.shape))
         state = state.replace(history=history, initialized=backend.asarray(True))
-        carry = carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
+        return carry.replace(observation_states=carry.observation_states.replace(**{self.name: state}))
+
+    def get_obs_and_update_state(self, env, model, data, carry, backend):
+        if not self.history_offset:
+            return self.current_frame(env, data, carry, backend), carry
+        if not env.reference_config.get("recorded_commands", False):
+            carry = self.advance_history(env, data, carry, backend)
+        history = getattr(carry.observation_states, self.name).history
         return backend.concatenate((history[0], history[-1])), carry
 
 
@@ -268,13 +335,12 @@ class LYTRobot(LocoEnv):
     """CPU evaluation environment. MjxLYTRobot shares the same scene and sensors."""
     mjx_enabled = False
 
-    @staticmethod
-    def _walking_speed_error(data, carry, backend):
+    def _walking_speed_error(self, data, carry, backend):
         sensors = carry.observation_states.sensors
         direction = backend.stack((backend.cos(sensors.reward_heading),
                                    backend.sin(sensors.reward_heading)))
         forward = backend.dot(data.qvel[:2], direction)
-        active = sensors.stand_remaining <= 0
+        active = sensors.reward_speed > 0 if self.launch_steps is not None else sensors.stand_remaining <= 0
         error = backend.where(active, backend.abs(forward-sensors.reward_speed), 0.0)
         return error, backend.asarray(active, dtype=float)
 
@@ -294,31 +360,53 @@ class LYTRobot(LocoEnv):
                 info.update(self._walking_quality(data, carry, jnp))
         return info
 
+    def _is_done(self, obs, absorbing, info, data, carry):
+        if self.course is None:
+            return super()._is_done(obs, absorbing, info, data, carry)
+        # CPU increments its counter after this check. MJX starts at step one.
+        return absorbing or info["route_complete"] or self._cur_step_in_episode + 1 >= self.info.horizon
+
+    def _mjx_is_done(self, obs, absorbing, info, data, carry):
+        done = super()._mjx_is_done(obs, absorbing, info, data, carry)
+        # Completing the course ends sampling while preserving the value of walking on.
+        return done | info["route_complete"] if self.course is not None else done
+
     def _walking_quality(self, data, carry, backend):
         state, reward = carry.observation_states.sensors, carry.reward_state
-        active = state.stand_remaining <= 0
+        active = state.reward_speed > 0
         heading_error = backend.abs(wrap_angle(state.reward_heading-yaw(data.qpos[3:7], backend), backend))
-        target = backend.interp(state.reward_speed, backend.asarray(self.step_target_speeds),
-                                backend.asarray(self.step_target_lengths))
-        valid = ((reward.landing_age < 2*target/backend.maximum(state.reward_speed, 0.6))
-                 & (state.reward_speed > 0) & (backend.abs(state.reward_yaw_rate) < 0.1))
-        error = backend.sum(backend.abs(reward.landing_lead-target)*valid)
-        both = backend.all(valid)
+        target = self.gait.preferred * self.gait.stride_scale(state.reward_speed, backend)
+        minimum = self.walking_commands["walking_speed_range"][0]
+        fell = self._terminal_state_handler.health_failed(self, data, backend, carry)
+        failed = state.stalled | fell
+        if state.route is not None:
+            outside = self.course.outside(data.qpos[:2], backend)
+            failed |= outside
+        # A landing contributes once, even if the next step is delayed.
+        touchdown = (reward.landing_age == 0) & (state.reward_speed >= minimum) & ~failed
+        recent = reward.landing_age < 2*target/backend.maximum(state.reward_speed, minimum)
+        error = backend.sum(backend.where(touchdown, backend.abs(reward.landing_lead-target), 0.0))
+        both = backend.any(touchdown) & backend.all(recent)
         symmetry = backend.where(both, backend.abs(reward.landing_lead[0]-reward.landing_lead[1]), 0.0)
         metrics = {"heading_error": backend.where(active, heading_error, 0.0),
                    "heading_active": backend.asarray(active, dtype=float),
-                   "step_length_error": error, "step_length_active": backend.sum(valid),
+                   "step_length_error": error, "step_length_active": backend.sum(touchdown),
                    "step_symmetry_error": symmetry, "step_symmetry_active": backend.asarray(both, dtype=float)}
+        metrics["start_attempts"] = reward.start_attempts
+        metrics["first_steps"] = reward.first_steps
         if state.route is not None:
-            failed = (state.stalled | self.course.outside(data.qpos[:2], backend)
-                      | self._terminal_state_handler.health_failed(self, data, backend, carry))
+            metrics["fell"] = fell
+            metrics["stalled"] = state.stalled & ~fell & ~outside
+            metrics["route_fraction"] = state.route.fraction
+            metrics["route_distance_m"] = state.route.distance_m
+            metrics["route_progress_m"] = state.route.progress_m
             metrics["route_complete"] = state.route.complete & ~failed
         return metrics
 
     def __init__(self, task="amp", reference=None, sensors=None, control=None,
                  randomization=None, terrain=None, reward=None, rsi_probability=0.9,
                  fixed_start=False, collision="mesh", target_speed=0.8, robot_dir=None,
-                 timestep=0.002, n_substeps=5, horizon=1000, expert_samples=8192, terminal=None,
+                 timestep=PHYSICS_TIMESTEP, n_substeps=10, horizon=1000, expert_samples=8192, terminal=None,
                  student_policy=False, walking_commands=None, policy_contract=None, training=False, **kwargs):
         self.task, self.target_speed = task, target_speed
         self.reference_walking_contract = None
@@ -339,6 +427,7 @@ class LYTRobot(LocoEnv):
         self._manual_heading_request = None
         self.walking_commands = None
         self.course = None
+        self.launch_steps = None
         self.terrain_config = dict(terrain or {})
         self.terrain_types = list(self.terrain_config.get("types", ["flat", "slope_up", "slope_down", "rough"]))
         complex_terrain = self.terrain_types == ["complex"]
@@ -395,6 +484,11 @@ class LYTRobot(LocoEnv):
             raise ValueError("expert_samples must be >= 2")
         reference = dict(reference or {})
         self.reference_config = reference
+        if reference.get("recorded_commands", False):
+            if self.walking_commands["walking_speed_range"][0] <= 0:
+                raise ValueError("Recorded walking requires a positive minimum walking speed")
+            launch_time = self.walking_commands.get("launch_time", 0.0)
+            self.launch_steps = round(launch_time/(timestep*n_substeps))
         self.reference_clip_to_joint_limits = bool(reference.get("clip_to_joint_limits", False))
         self.reference_expert_paths = [
             Path(path) if Path(path).is_absolute() else PROJECT_ROOT / path
@@ -409,7 +503,8 @@ class LYTRobot(LocoEnv):
         if "path" in reference and not Path(reference["path"]).is_absolute():
             reference["path"] = str(PROJECT_ROOT / reference["path"])
         robot_root = Path(robot_dir).resolve() if robot_dir else ROBOT_ROOT
-        spec = build_spec(task, collision, terrain, robot_root, training=training)
+        spec = build_spec(task, collision, terrain, robot_root, training=training,
+                          command_amp=reference.get("recorded_commands", False))
         sensor_type = (LYTWalkingSensors if self.walking_commands is not None else
                        LYTStudentSensors if student_policy else LYTSensorHistory)
         if self.reference_walking_contract is not None:
@@ -432,10 +527,18 @@ class LYTRobot(LocoEnv):
             domain_randomization_type="LYTRandomizer",
             domain_randomization_params=dict(randomization or {}),
             th_params={"random_start": False, "fixed_start_conf": (0, 0)})
+        if self.mjx_enabled and reference.get("recorded_commands", False):
+            # Convex collision scratch is shared across worlds and distinct from contact points.
+            core_params["nccdmax"] = 32
+            core_params["nconmax"] = 128 if complex_terrain else 32
+            core_params["njmax"] = (512 if complex_terrain else 128) + len(actions)
         core_params.update(kwargs)
         super().__init__(spec=spec, observation_spec=obs, actuation_spec=actions,
                          timestep=timestep, n_substeps=n_substeps, horizon=horizon,
                          **core_params)
+        if self.mjx_enabled and complex_terrain and reference.get("recorded_commands", False):
+            self.reset_batch_size = min(64, self.n_envs)
+            self.reset_data = self._make_warp_data(self.reset_batch_size)
         if self.model.nu != 14 or np.any(self.model.actuator_trntype != mujoco.mjtTrn.mjTRN_TENDON):
             raise ValueError("LYT requires the 14 supplied tendon length actuators")
         init_contact_indices(self)
@@ -449,7 +552,7 @@ class LYTRobot(LocoEnv):
         self.heightfields = heightfield_surfaces(self.model)
         if complex_terrain:
             field, = self.heightfields
-            self.course = TerrainCourse(self.model, field, self.terrain_config)
+            self.course = TerrainCourse(self.model, field, self.terrain_config, self.walking_commands)
         self.spawn_offsets = []
         ray_data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, ray_data)
@@ -497,10 +600,15 @@ class LYTRobot(LocoEnv):
             # gaps that zero collision margins omit from the contact list.
             contact_data = mujoco.MjData(self.model)
             contacts = []
+            walking_soles = []
             for q, v in zip(np.asarray(trajectory.data.qpos), np.asarray(trajectory.data.qvel)):
                 contact_data.qpos[:], contact_data.qvel[:] = q, v
                 mujoco.mj_forward(self.model, contact_data)
                 contacts.append(reference_ground_contacts(self, contact_data))
+                if self.course is not None:
+                    walking_soles.append(self.course.walking_sole(self.model, contact_data))
+            if self.course is not None:
+                self.course.prepare_spawn_soles(walking_soles)
             self.reference_contacts = np.asarray(contacts, dtype=bool)
             self.reference_audit["clips"][0]["foot_contact"] = self.reference_contacts.tolist()
         if task == "deepmimic":
@@ -606,8 +714,7 @@ class LYTRobot(LocoEnv):
             if request != self._manual_heading_request:
                 goal_heading = np.asarray(wrap_angle(yaw(self._data.qpos[3:7], np)+np.deg2rad(angle), np))
             self._manual_heading_request = request
-            yaw_rate = (np.clip(2*wrap_angle(goal_heading-state.heading, np), -maximum, maximum)
-                        if speed > 0 else 0.0)
+            yaw_rate = heading_turn_rate(speed, goal_heading, state.heading, maximum)
         goal_turn = np.asarray(np.clip(yaw_rate, -maximum, maximum))
         goal_speed = np.asarray(np.clip(speed, *self.walking_commands["walking_speed_range"])
                                 if speed > 0 or goal_turn != 0 else 0.0)
@@ -625,6 +732,10 @@ class LYTRobot(LocoEnv):
                               goal_heading=goal_heading,
                               heading=wrap_angle(state.heading+heading_delta, np),
                               stand_remaining=np.asarray(0, dtype=int))
+        return self._refresh_walking_observation(state)
+
+    def _refresh_walking_observation(self, state):
+        carry = self._additional_carry
         carry = carry.replace(observation_states=carry.observation_states.replace(sensors=state))
         sensor = self.obs_container["sensors"]
         history = state.history.copy()
@@ -639,22 +750,36 @@ class LYTRobot(LocoEnv):
         return self._obs
 
     def _simulation_step(self, model, data, carry):
-        return self._domain_randomizer.simulate(self, model, data, carry, np)
+        data, carry = self._domain_randomizer.simulate(self, model, data, carry, np)
+        if self.reference_config.get("recorded_commands", False):
+            mujoco.mj_forward(model, data)
+        return data, carry
 
     def _mjx_simulation_step(self, model, data, carry):
-        return self._domain_randomizer.simulate(self, model, data, carry, jnp)
+        data, carry = self._domain_randomizer.simulate(self, model, data, carry, jnp)
+        if self.reference_config.get("recorded_commands", False):
+            from mujoco import mjx
+            if self._domain_randomizer.sheath is not None and not self._domain_randomizer.nominal:
+                model = self._domain_randomizer.sheath.apply(model, data, carry.domain_randomizer_state.sheath_mu, jnp)
+            data = mjx.forward(model, data)
+        return data, carry
+
+    def _advance_walking(self, data, carry, backend):
+        if self.walking_commands is not None:
+            carry = advance_commands(self, data, carry, backend)
+            if self.reference_config.get("recorded_commands", False):
+                # Publish the current landing state before critic observations and metrics.
+                carry = self.obs_container["amp_features"].advance_history(self, data, carry, backend)
+                carry = self._reward_function.advance(self, data, carry, backend)
+        return carry
 
     def _simulation_post_step(self, model, data, carry):
         data, carry = super()._simulation_post_step(model, data, carry)
-        if self.walking_commands is not None:
-            carry = advance_commands(self, data, carry, np)
-        return data, carry
+        return data, self._advance_walking(data, carry, np)
 
     def _mjx_simulation_post_step(self, model, data, carry):
         data, carry = super()._mjx_simulation_post_step(model, data, carry)
-        if self.walking_commands is not None:
-            carry = advance_commands(self, data, carry, jnp)
-        return data, carry
+        return data, self._advance_walking(data, carry, jnp)
 
     def _reset_carry(self, model, data, carry):
         self._manual_heading_request = None
@@ -670,7 +795,7 @@ class LYTRobot(LocoEnv):
         from mujoco import mjx
         data, carry = super()._mjx_reset_carry(model, data, carry)
         model, data, carry = self._domain_randomizer._apply(model, data, carry, jnp)
-        if self._domain_randomizer.sheath is not None:
+        if self._domain_randomizer.sheath is not None and not self._domain_randomizer.nominal:
             model = self._domain_randomizer.sheath.apply(model, data, carry.domain_randomizer_state.sheath_mu, jnp)
         return mjx.forward(model, data), carry
 

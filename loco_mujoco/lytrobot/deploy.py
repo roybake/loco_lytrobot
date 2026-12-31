@@ -9,16 +9,12 @@ import numpy as np
 from .components import (sensor_frame, reference_at_phase, tendon_velocity_from_lengths,
                          standing_tendon_lengths, filter_tendon_action)
 from .walking import (walking_policy_command, slew_walking_command, walking_turn_rate,
-                      STANDING_TRANSITION_SPEED, walking_weight, walking_gait_speed,
+                      heading_turn_rate, wrap_angle, STANDING_TRANSITION_SPEED, walking_weight, walking_gait_speed,
                       walking_phase_rate, walking_reference_command)
 from .reference_walking import walking_phase_step, reference_walking_policy_command
 
 
 def export_actor(checkpoint, output, numpy_runtime=False):
-    from .checkpoints import resolve_checkpoint
-    checkpoint = resolve_checkpoint(checkpoint)
-    if numpy_runtime:
-        return _export_numpy_actor(checkpoint, output)
     from loco_mujoco.algorithms import AMPJax, PPOJax
     from omegaconf import OmegaConf
     from .checkpoints import load_checkpoint, save_checkpoint
@@ -36,12 +32,17 @@ def export_actor(checkpoint, output, numpy_runtime=False):
     elif config.environment.get("walking_commands") is not None:
         from .amp import LYTWalkingAMPJax
         algorithm = LYTWalkingAMPJax
-    env = LYTRobot(**OmegaConf.to_container(conf.config.environment, resolve=True), headless=True)
+    env = LYTRobot(**OmegaConf.to_container(config.environment, resolve=True), headless=True,
+                   training=config.environment.reference.get("recorded_commands", False))
     contract = observation_contract(env)
     if metadata.get("observation_contract") != contract:
         raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
                          "export a model trained with the current robot")
     output = Path(output).expanduser().resolve()
+    if numpy_runtime:
+        _write_sensor_runtime(output, conf, state, config, env, contract)
+        print(f"Exported actor to {output}")
+        return output
     walking_reference = env.walking_reference_commands if env.walking_commands and env.reference_control else None
     save_checkpoint(output, "model", algorithm, conf, state, config,
                     contract, metadata, walking_reference=walking_reference)
@@ -59,8 +60,7 @@ def export_actor(checkpoint, output, numpy_runtime=False):
         "reference_commands_sha256": contract["reference_commands_sha256"],
         "walking_commands": contract.get("walking_commands"),
         "control": dict(config.environment.control, max_length_rate=contract["max_length_rate_m_s"]),
-        **({key: contract[key] for key in ("action_offset_m", "action_scale_m")}
-           if contract["control_mode"] == "standing_length_offset" else {}),
+        **{key: contract[key] for key in ("action_offset_m", "action_scale_m") if key in contract},
     }, indent=2)+"\n")
     _write_sensor_runtime(output, conf, state, config, env, contract)
     print(f"Exported model.pt, model.onnx, sensor_policy.py and control metadata to {output}")
@@ -84,23 +84,6 @@ def export_walking_controller(checkpoint, output):
     return target
 
 
-def _export_numpy_actor(checkpoint, output):
-    from .env import LYTRobot
-    from .train import observation_contract
-    from omegaconf import OmegaConf
-    from .checkpoints import load_checkpoint
-
-    conf, state, metadata = load_checkpoint(checkpoint)
-    env = LYTRobot(**OmegaConf.to_container(conf.config.environment, resolve=True), headless=True)
-    contract = observation_contract(env)
-    if metadata.get("observation_contract") != contract:
-        raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
-                         "export a model trained with the current controller")
-    _write_sensor_runtime(output, conf, state, conf.config, env, contract)
-    print(f"Exported actor to {Path(output).resolve()}")
-    return Path(output).resolve()
-
-
 def _write_sensor_runtime(output, conf, state, config, env, contract):
     from .checkpoints import actor_arrays
 
@@ -113,11 +96,19 @@ def _write_sensor_runtime(output, conf, state, config, env, contract):
                                            else env.reference_tendon_commands)
     if env.task == "deepmimic":
         arrays["reference_clock_features"] = env.obs_container["clock"].reference_features(env)
+    write_runtime_files(output, arrays, config, contract,
+                        reference_source=env.reference_audit["clips"][0]["source"],
+                        route_duration=(env.th.len_trajectory(0)-1)*env.dt if env.task == "deepmimic" else None,
+                        recurrent_hidden_dim=conf.network.recurrent_hidden_dim if recurrent else None)
+
+
+def write_runtime_files(output, arrays, config, contract, *, reference_source, route_duration=None,
+                        recurrent_hidden_dim=None):
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     np.savez(output / "actor.npz", **arrays)
-    sensor = env.obs_container["sensors"]
-    manifest = {key: value for key, value in contract.items() if not key.endswith("indices") and key != "full_observation_dim"}
+    manifest = {key: value for key, value in contract.items()
+                if not key.endswith("indices") and key not in ("full_observation_dim", "critic_walking_context")}
     manifest.update({"format": "lytrobot_sensor_actor_v5",
                      "activation": str(config.experiment.activation),
                      "layers": len(config.experiment.hidden_layers)+1,
@@ -125,21 +116,21 @@ def _write_sensor_runtime(output, conf, state, config, env, contract):
                      "history_order": "oldest_to_newest", "imu_units": ["m/s^2", "rad/s"],
                      "length_units": "m", "command": "target_speed/3, sin(2*pi*route_phase), cos(2*pi*route_phase); phase terms zero for AMP",
                      "control": dict(config.environment.control, max_length_rate=contract["max_length_rate_m_s"]),
-                     "default_target_speed": 0.0 if env.walking_commands is not None else float(config.environment.target_speed),
-                     "route_duration": float((env.th.len_trajectory(0)-1)*env.dt) if env.task == "deepmimic" else None,
-                     "reference_source": env.reference_audit["clips"][0]["source"],
-                     "sensor_noise_in_export": False, "imu_names": list(sensor.imu_names)})
-    if env.walking_commands is not None:
+                     "default_target_speed": 0.0 if "walking_commands" in contract else float(config.environment.target_speed),
+                     "route_duration": float(route_duration) if route_duration is not None else None,
+                     "reference_source": reference_source, "sensor_noise_in_export": False})
+    if "walking_commands" in contract:
         manifest["command"] = contract["walking_commands"]["frame_command"]
-    if recurrent:
-        manifest.update({"recurrent": True, "recurrent_hidden_dim": conf.network.recurrent_hidden_dim,
+    if recurrent_hidden_dim is not None:
+        manifest.update({"recurrent": True, "recurrent_hidden_dim": recurrent_hidden_dim,
                          "frame_order": contract["frame_order"],
                          "command": "phase sin/cos, progress=1, target_speed/3, tendon commands at 0/0.1/0.2s"})
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     runtime_functions = (
         sensor_frame, reference_at_phase, tendon_velocity_from_lengths,
-        standing_tendon_lengths, filter_tendon_action, walking_policy_command, walking_turn_rate, slew_walking_command)
-    if env.walking_commands is not None and env.reference_control:
+        standing_tendon_lengths, filter_tendon_action, walking_policy_command, walking_turn_rate,
+        wrap_angle, heading_turn_rate, slew_walking_command)
+    if "walking_commands" in contract and contract["control_mode"] == "reference_length_residual":
         runtime_functions += (walking_weight, walking_gait_speed, walking_phase_rate,
                               walking_reference_command, walking_phase_step, reference_walking_policy_command)
     (output / "sensor_policy.py").write_text(
@@ -153,8 +144,8 @@ class SensorPolicy:
     """Onboard interface; no simulator, joint encoders or terrain map required.
 
     IMU samples must match the model's site frames and the exported order.
-    Walking requires the root IMU heading estimate in radians. Desired heading
-    is maintained onboard.
+    Walking requires the pelvis yaw estimate in radians, corrected for IMU mounting.
+    Supply target_heading in the same frame.
     Outputs are commanded tendon lengths in metres, in actuator_names order.
     """
     def __init__(self, directory):
@@ -168,10 +159,12 @@ class SensorPolicy:
         self.mid, self.half = (self.high+self.low)/2, (self.high-self.low)/2
         self.length_rates = np.asarray(self.manifest["control"]["max_length_rate"], dtype=np.float32)
         self.control_mode = self.manifest["control_mode"]
+        if self.control_mode not in ("standing_length_offset", "reference_length_residual"):
+            raise ValueError("Unsupported tendon control mode")
         self.walking = self.manifest.get("walking_commands")
         self.reference = self.weights.get("reference_commands_m")
         self.action_offset = (np.asarray(self.manifest["action_offset_m"], dtype=np.float32)
-                              if self.control_mode == "standing_length_offset" else None)
+                              if "action_offset_m" in self.manifest else None)
         self.action_scale = (np.asarray(self.manifest["action_scale_m"], dtype=np.float32)
                              if self.control_mode == "standing_length_offset" else None)
         self.residual_scale = (np.asarray(self.manifest["residual_scale_m"], dtype=np.float32)
@@ -199,6 +192,10 @@ class SensorPolicy:
         if (lengths.shape != self.low.shape or not np.isfinite(lengths).all()
                 or not np.isfinite(elapsed) or elapsed < 0):
             raise ValueError("reset requires finite tendon lengths in actuator order and elapsed >= 0")
+        if self.walking and (root_heading is None or not np.isfinite(root_heading)):
+            raise ValueError("Walking reset requires a finite pelvis heading")
+        if self.control_mode == "standing_length_offset" and np.any((lengths < self.low) | (lengths > self.high)):
+            raise ValueError("Initial tendon lengths are outside the actuator control ranges")
         self.applied = np.clip((lengths-self.mid)/self.half, -1, 1)
         self.history = None
         self.elapsed = float(elapsed)
@@ -209,8 +206,6 @@ class SensorPolicy:
         self.yaw_rate = 0.0
         self.goal_speed = self.speed
         if self.walking:
-            if root_heading is None or not np.isfinite(root_heading):
-                raise ValueError("Walking reset requires a finite root_heading")
             self.target_heading = float(root_heading)
             self.command_heading = float(root_heading)
             self.phase = float(phase)
@@ -244,7 +239,13 @@ class SensorPolicy:
             x = x @ self.weights[f"kernel_{i}"] + self.weights[f"bias_{i}"]
             if i+1 < self.manifest["layers"]:
                 activation = self.manifest["activation"]
-                if activation == "tanh":
+                if f"norm_scale_{i}" in self.weights:
+                    x = (x-x.mean()) / np.sqrt(x.var()+1e-5)
+                    x = x*self.weights[f"norm_scale_{i}"] + self.weights[f"norm_bias_{i}"]
+                if activation == "gelu":
+                    import math
+                    x = 0.5*x*(1 + np.vectorize(math.erf)(x/np.sqrt(2)))
+                elif activation == "tanh":
                     x = np.tanh(x)
                 elif activation == "relu":
                     x = np.maximum(x, 0)
@@ -277,7 +278,7 @@ class SensorPolicy:
         command = [target/3, np.sin(2*np.pi*phase), np.cos(2*np.pi*phase)] if self.manifest["task"] == "deepmimic" else [target/3, 0, 0]
         if self.walking:
             if root_heading is None or not np.isfinite([root_heading, yaw_rate]).all():
-                raise ValueError("Walking requires a finite root IMU heading and yaw-rate command")
+                raise ValueError("Walking requires a finite pelvis heading and yaw-rate command")
             if target_heading is not None:
                 if not np.isfinite(target_heading):
                     raise ValueError("target_heading must be finite")
@@ -288,9 +289,7 @@ class SensorPolicy:
             starting = tick < self.walking["initial_stand_steps"]
             maximum = self.walking["max_yaw_rate_rad_s"]
             if self.walking.get("heading_control") == "continuous_relative_target":
-                error = self.target_heading-self.command_heading
-                yaw_rate = (float(np.clip(2*np.arctan2(np.sin(error), np.cos(error)),
-                                          -maximum, maximum)) if target > 0 else 0.0)
+                yaw_rate = heading_turn_rate(target, self.target_heading, self.command_heading, maximum)
             turn = float(np.clip(yaw_rate, -maximum, maximum))
             goal = (float(np.clip(target, *self.walking["walking_speed_range_m_s"]))
                     if target > 0 or turn != 0 else 0.0)
@@ -299,7 +298,8 @@ class SensorPolicy:
             self.speed, self.yaw_rate, self.goal_speed = slew_walking_command(
                 self.speed, self.yaw_rate, goal, turn, self.walking["max_turn_speed_m_s"], maximum,
                 speed_delta, turn_delta,
-                start_speed=float(self.walking.get("walking_speed_range_m_s", [0.0])[0]))
+                start_speed=float(self.walking["walking_speed_range_m_s"][0]),
+                launch_steps=self.walking.get("launch_steps"))
             if not self.walk_transition:
                 self.walk_blend = 1.0
             if self.control_mode == "reference_length_residual":
@@ -309,7 +309,9 @@ class SensorPolicy:
                     STANDING_TRANSITION_SPEED, self.walking["turn_radius_m"], self.low, self.high,
                     blend=self.walk_blend)
             else:
-                command = walking_policy_command(self.speed, self.yaw_rate, self.target_heading-root_heading)
+                hold = starting and self.walking.get("launch_steps", 0) > 0
+                heading = self.command_heading if hold else self.target_heading
+                command = walking_policy_command(self.speed, self.yaw_rate, heading-root_heading)
         velocity = None
         if self.manifest["include_tendon_velocity"]:
             scale = self.manifest["tendon_velocity_scale"]
@@ -372,10 +374,10 @@ class SensorPolicy:
                     target_blend-self.walk_blend, -delta, delta), 0.0, 1.0))
             if self.walking.get("heading_control") == "continuous_relative_target":
                 heading = self.command_heading+self.yaw_rate*self.manifest["dt"]
-                self.command_heading = float(np.arctan2(np.sin(heading), np.cos(heading)))
+                self.command_heading = float(wrap_angle(heading, np))
             else:
                 heading = self.target_heading+self.yaw_rate*self.manifest["dt"]
-                self.target_heading = float(np.arctan2(np.sin(heading), np.cos(heading)))
+                self.target_heading = float(wrap_angle(heading, np))
         self.elapsed += self.manifest["dt"]
         return np.clip(self.mid+self.half*self.applied, self.low, self.high)
 

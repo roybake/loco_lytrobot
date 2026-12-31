@@ -116,21 +116,12 @@ def write_bin(path, field):
 def main():
   base = Path(__file__).resolve().parent
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--output", type=Path, help="write only this path")
+  parser.add_argument("--output", type=Path, default=base / "robot/terrains/rough_ground.bin")
   args = parser.parse_args()
 
   field = build_heightfield(np.random.default_rng(DEFAULT_SEED))
-  outputs = (
-    [args.output]
-    if args.output
-    else [
-      base / "robot/terrains/rough_ground.bin",
-      base.parent / "robot/terrains/rough_ground.bin",
-    ]
-  )
-  for path in outputs:
-    write_bin(path, field)
-    print(f"wrote {path}")
+  write_bin(args.output, field)
+  print(f"wrote {args.output}")
 
   print(
     f"height {field.min() * 100:.2f}..{field.max() * 100:.2f} cm, "

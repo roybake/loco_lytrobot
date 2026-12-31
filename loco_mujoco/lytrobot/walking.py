@@ -8,8 +8,10 @@ from loco_mujoco.core.observations import ObservationType
 from loco_mujoco.core.reward import Reward
 from .amp_equations import task_reward
 from .components import LYTSensorHistory, LYTTerminal, SensorState, random_uniform, reference_at_phase
-from .contacts import FOOT_GEOM_NAMES, contact_geometry, foot_force_ratio, foot_impact_penalty, reference_ground_distances
+from .contacts import (FOOT_GEOM_NAMES, contact_geometry, foot_force_ratio, foot_impact_penalty, normalized_ground_forces,
+                       reference_ground_distances, sole_regions)
 from .footsteps import mesh_vertices
+from .gait_cycle import first_landing
 
 
 SPEED_RANGE = (0.0, 1.4)
@@ -92,7 +94,8 @@ def sample_walking_command_speed(env, carry, backend, standing_probability=0.2):
     speed, carry = sample_walking_speed(carry, backend, env.walking_commands["walking_speed_range"])
     choice, carry = random_uniform(carry, (), 0, 1, backend)
     if "turn_angle_range" in env.walking_commands:
-        return backend.where(choice < standing_probability, 0.0, speed), carry
+        slow = backend.where(choice < standing_probability + 0.2, env.walking_commands["walking_speed_range"][0], speed)
+        return backend.where(choice < standing_probability, 0.0, slow), carry
     minimum, maximum = env.walking_commands["walking_speed_range"]
     moving_choice = (choice-standing_probability)/(1-standing_probability)
     return backend.where(choice < standing_probability, 0.0,
@@ -119,6 +122,11 @@ def wrap_angle(angle, backend):
     return backend.arctan2(backend.sin(angle), backend.cos(angle))
 
 
+def heading_turn_rate(goal_speed, goal_heading, heading, maximum, backend=np):
+    error = wrap_angle(goal_heading-heading, backend)
+    return backend.where(goal_speed > 0, backend.clip(2*error, -maximum, maximum), 0.0)
+
+
 def walking_command_velocity(speed, heading, backend):
     return speed*backend.stack((backend.cos(heading), backend.sin(heading)))
 
@@ -135,20 +143,26 @@ def rotate_quaternion(quaternion, angle, backend):
 
 
 def slew_walking_command(speed, turn, goal_speed, goal_turn, max_turn_speed, max_yaw_rate,
-                         speed_delta, turn_delta, backend=np, start_speed=0.0):
+                         speed_delta, turn_delta, backend=np, start_speed=0.0, launch_steps=None):
     goal_speed = backend.where(goal_turn != 0, backend.clip(goal_speed, 0.0, max_turn_speed), goal_speed)
     speed_target = backend.where(turn != 0, backend.clip(goal_speed, 0.0, max_turn_speed), goal_speed)
-    next_speed = speed+backend.clip(speed_target-speed, -speed_delta, speed_delta)
-    # Start walking at the lower bound immediately. Ramping through zero to
-    # the lower bound would delay the first step and is not the keyboard
-    # contract (release still decelerates through this range).
-    if start_speed > 0:
-        starting_walk = (speed < start_speed) & (goal_speed > 0)
-        start_cap = backend.where(goal_speed < start_speed, goal_speed, start_speed)
-        next_speed = backend.where(starting_walk, start_cap, next_speed)
+    error = speed_target-speed
+    next_speed = backend.where(backend.abs(error) <= speed_delta, speed_target,
+                               speed+backend.clip(error, -speed_delta, speed_delta))
+    if launch_steps is not None:
+        goal_turn = walking_turn_rate(goal_speed, goal_turn, max_turn_speed, max_yaw_rate, backend)
+        if launch_steps:
+            phase = backend.arccos(1-2*backend.clip(speed/start_speed, 0, 1))/np.pi
+            launch = 0.5*start_speed*(1-backend.cos(np.pi*backend.minimum(1, phase+1/launch_steps)))
+            next_speed = backend.where((speed < start_speed) & (speed_target > speed),
+                                       backend.minimum(launch, speed_target), next_speed)
+    elif start_speed > 0:
+        next_speed = backend.where((speed < start_speed) & (goal_speed > 0),
+                                   backend.minimum(goal_speed, start_speed), next_speed)
     # Finish slowing down before turning; finish turning before accelerating.
     turn_target = backend.where(next_speed <= max_turn_speed, goal_turn, 0.0)
-    next_turn = turn+backend.clip(turn_target-turn, -turn_delta, turn_delta)
+    next_turn = backend.where(backend.abs(turn_target-turn) <= turn_delta, turn_target,
+                              turn+backend.clip(turn_target-turn, -turn_delta, turn_delta))
     next_turn = walking_turn_rate(next_speed, next_turn, max_turn_speed, max_yaw_rate, backend)
     return next_speed, next_turn, goal_speed
 
@@ -222,7 +236,7 @@ class LYTWalkingSensors(LYTSensorHistory):
         previous = carry.observation_states.sensors
         data, carry = super().reset_state(env, model, data, carry, backend)
         state = carry.observation_states.sensors
-        stand_steps = int(np.ceil(env.walking_commands["initial_stand_time"]/env.dt))
+        stand_steps = round(env.walking_commands["initial_stand_time"]/env.dt)
         moving_start = env.reference_config.get("recorded_commands", False) & (previous.target_speed > 0)
         if previous.route is not None:
             wait = backend.where(moving_start, 0, stand_steps)
@@ -250,8 +264,10 @@ class LYTWalkingSensors(LYTSensorHistory):
                 phase = backend.asarray(0.0)
         elif getattr(env, "walk_transition_enabled", False):
             walk_blend = backend.asarray(1.0)
-        turn, carry = sample_walking_turn(env, goal_speed, carry, backend)
-        goal_speed = backend.where(turn != 0, backend.minimum(goal_speed, env.walking_commands["max_turn_speed"]), goal_speed)
+        turn = backend.asarray(0.0)
+        if "turn_angle_range" not in env.walking_commands:
+            turn, carry = sample_walking_turn(env, goal_speed, carry, backend)
+            goal_speed = backend.where(turn != 0, backend.minimum(goal_speed, env.walking_commands["max_turn_speed"]), goal_speed)
         duration, carry = random_uniform(carry, (), *env.walking_commands["resample_time"], backend)
         state = state.replace(phase=phase, target_speed=speed, goal_speed=goal_speed, reward_speed=speed,
                               goal_yaw_rate=turn, remaining=duration,
@@ -259,14 +275,16 @@ class LYTWalkingSensors(LYTSensorHistory):
                               walk_blend=walk_blend, reward_walk_blend=walk_blend)
         if "turn_angle_range" in env.walking_commands:
             angle, carry = random_uniform(carry, (), *env.walking_commands["turn_angle_range"], backend)
-            angle = backend.where(moving_start | (goal_speed == 0), 0.0, angle)
+            angle = backend.where(moving_start | (goal_speed <= env.walking_commands["walking_speed_range"][0]), 0.0, angle)
             goal = wrap_angle(state.heading+angle*np.pi/180, backend)
-            state = state.replace(goal_heading=goal, goal_yaw_rate=backend.asarray(0.0))
+            state = state.replace(goal_heading=goal)
         return data, carry.replace(observation_states=carry.observation_states.replace(sensors=state))
 
     def command(self, env, data, carry, backend):
         state = carry.observation_states.sensors
         target = state.goal_heading if "turn_angle_range" in env.walking_commands else state.heading
+        if env.launch_steps:
+            target = backend.where(state.stand_remaining > 0, state.heading, target)
         error = wrap_angle(target-yaw(data.qpos[3:7], backend), backend)
         return walking_policy_command(state.target_speed, state.yaw_rate, error, backend)
 
@@ -286,6 +304,10 @@ def advance_commands(env, data, carry, backend):
     direction = state.heading+0.5*state.yaw_rate*env.dt
     direction = backend.stack((backend.cos(direction), backend.sin(direction)))
     active = walking_progress_active(state.target_speed, state.goal_speed, state.stand_remaining)
+    if env.reference_config.get("recorded_commands", False):
+        active = (state.stand_remaining <= 0) & (state.goal_speed > 0) & (state.target_speed > 0)
+        if env.course is None:
+            active &= state.target_speed >= settings["walking_speed_range"][0]
     if env.reference_control:
         active &= state.walk_blend >= 1.0
     distance = backend.where(active,
@@ -295,6 +317,8 @@ def advance_commands(env, data, carry, backend):
     steps = backend.where(active, state.progress_steps+1, 0)
     terminal = env._terminal_state_handler
     complete = steps >= terminal.forward_progress_window_steps
+    if env.course is not None:
+        complete &= (state.target_speed >= settings["walking_speed_range"][0]) | (steps >= env.launch_steps)
     elapsed = backend.maximum(steps, 1)*env.dt
     window_speed = distance/elapsed
     minimum_speed = backend.minimum(terminal.min_forward_progress_speed, 0.5*commanded_distance/elapsed)
@@ -308,36 +332,42 @@ def advance_commands(env, data, carry, backend):
         standing_position=backend.where(state.target_speed > 0, data.qpos[:2], state.standing_position))
     if "turn_angle_range" in settings:
         goal_speed, goal_heading, remaining = state.goal_speed, state.goal_heading, state.remaining
-        if state.route is not None and not env.manual_commands:
-            route = state.route.advance(data.qpos[:2], env.course.radius, backend)
+        follow_route = state.route is not None and not env.manual_commands
+        if follow_route:
+            moving = ((state.target_speed > 0) & ~updated.stalled
+                      & ~terminal.health_failed(env, data, backend, carry)
+                      & ~env.course.outside(data.qpos[:2], backend))
+            route = state.route.advance(state.progress_position, data.qpos[:2], moving, env.course.radius, backend)
             goal_heading, goal_speed = route.target(data.qpos[:2], backend)
-            # Allow enough time to brake from maximum speed and hold at zero.
-            stop_duration = settings["walking_speed_range"][1] / settings["acceleration"] + settings["resample_time"][0]
-            since_stop = data.time - route.stop_at
-            stopping = (route.stop_at >= 0) & (since_stop >= 0) & (since_stop < stop_duration)
+            stopping = (route.stop_at >= 0) & (backend.rint(data.time/env.dt) >= backend.rint(route.stop_at/env.dt))
+            goal_heading = backend.where(stopping | route.complete, heading, goal_heading)
             goal_speed = backend.where(stopping, 0.0, goal_speed)
-            updated = updated.replace(route=route)
         elif not env.manual_commands:
             speed, carry = sample_walking_command_speed(env, carry, backend)
             angle, carry = random_uniform(carry, (), *settings["turn_angle_range"], backend)
             duration, carry = random_uniform(carry, (), *settings["resample_time"], backend)
             due = (remaining <= 0) & (updated.stand_remaining <= 0)
             goal_speed = backend.where(due, speed, goal_speed)
-            sampled_heading = backend.where(speed > 0, heading+angle*np.pi/180, heading)
+            sampled_heading = backend.where(speed > settings["walking_speed_range"][0], heading+angle*np.pi/180, heading)
             goal_heading = backend.where(due, wrap_angle(sampled_heading, backend), goal_heading)
             remaining = backend.where(due, duration, remaining)
-        desired = backend.clip(2*wrap_angle(goal_heading-heading, backend),
-                               -settings["max_yaw_rate"], settings["max_yaw_rate"])
-        desired = backend.where(goal_speed > 0, desired, 0.0)
+        desired = heading_turn_rate(goal_speed, goal_heading, heading, settings["max_yaw_rate"], backend)
         speed, turn, goal_speed = slew_walking_command(
             state.target_speed, state.yaw_rate, goal_speed, desired,
             settings["max_turn_speed"], settings["max_yaw_rate"],
             settings["acceleration"]*env.dt, settings["yaw_acceleration"]*env.dt,
-            backend, start_speed=settings["walking_speed_range"][0])
+            backend, start_speed=settings["walking_speed_range"][0], launch_steps=env.launch_steps)
+        if follow_route:
+            # Start the hold when the speed command reaches zero, regardless of entry speed.
+            stopped = stopping & (speed == 0)
+            hold = round(settings["resample_time"][0] / env.dt)
+            updated = updated.replace(
+                route=route.replace(stop_at=backend.where(stopped, -1.0, route.stop_at)),
+                stand_remaining=backend.where(stopped, hold, updated.stand_remaining))
         waiting = updated.stand_remaining > 0
-        reached = (backend.abs(speed-goal_speed) < 1e-5) & (
-            (goal_speed <= 0) | (backend.abs(wrap_angle(goal_heading-heading, backend)) < np.deg2rad(3)))
         if state.route is None:
+            reached = (backend.abs(speed-goal_speed) < 1e-5) & (
+                (goal_speed <= 0) | (backend.abs(wrap_angle(goal_heading-heading, backend)) < np.deg2rad(3)))
             remaining = remaining-backend.where(reached & ~waiting, env.dt, 0.0)
         updated = updated.replace(target_speed=backend.where(waiting, 0.0, speed),
                                   yaw_rate=backend.where(waiting, 0.0, turn),
@@ -367,6 +397,12 @@ class WalkingRewardState:
     air_time: object
     landing_lead: object
     landing_age: object
+    value: object
+    launch_ticks: object
+    launch_travel: object
+    planted: object
+    start_attempts: object
+    first_steps: object
 
 
 def initialize_walking_experts(env):
@@ -378,6 +414,7 @@ def initialize_walking_experts(env):
     pelvis = env.model.body("pelvis").id
     geoms = [env.model.geom(name).id for name in FOOT_GEOM_NAMES]
     feet = (data.geom_xpos[geoms]-data.xpos[pelvis]) @ data.xmat[pelvis].reshape((3, 3))
+    env.standing_knee = env.standing_qpos[env.tracking_qpos_indices[3::6]]
     env.turn_radius = float(np.max(np.linalg.norm(feet[:, :2], axis=1)))
     env.reference_audit["clips"][0]["standing_qpos"] = env.standing_qpos.tolist()
     if env.reference_config.get("recorded_commands", False):
@@ -410,7 +447,7 @@ class LYTWalkingReward(Reward):
                  forward_progress_termination_penalty=2.0, stance_foot_reward_coef=1.0,
                  stance_foot_vel_sigma=0.15, foot_impact_penalty_coef=0.5, torque_penalty_coef=0.0004,
                  action_rate_penalty_coef=0.1, distal_action_rate_penalty_coef=0.12, fall_penalty=10.0,
-                 step_length_reward_coef=0.0, step_length_sigma_m=0.10):
+                 step_length_reward_coef=0.0, step_length_sigma_m=0.10, goal_arrival_reward_coef=0.0):
         super().__init__(env)
         if (not np.isfinite([standing_velocity_tracking_sigma, forward_velocity_tracking_sigma]).all()
                 or not 0 < standing_velocity_tracking_sigma <= forward_velocity_tracking_sigma):
@@ -418,6 +455,7 @@ class LYTWalkingReward(Reward):
         if not np.isfinite(stance_foot_vel_sigma) or stance_foot_vel_sigma <= 0:
             raise ValueError("stance_foot_vel_sigma must be finite and positive")
         for name, value in (("foot_impact_penalty_coef", foot_impact_penalty_coef),
+                            ("goal_arrival_reward_coef", goal_arrival_reward_coef),
                             ("forward_progress_termination_penalty", forward_progress_termination_penalty),
                             ("step_length_reward_coef", step_length_reward_coef)):
             if not np.isfinite(value) or value < 0:
@@ -428,6 +466,7 @@ class LYTWalkingReward(Reward):
         self.forward_velocity_tracking_sigma = forward_velocity_tracking_sigma
         self.standing_velocity_tracking_sigma = standing_velocity_tracking_sigma
         self.forward_progress_reward_coef = forward_progress_reward_coef
+        self.goal_arrival_reward_coef = goal_arrival_reward_coef
         self.forward_velocity_deficit_penalty_coef = forward_velocity_deficit_penalty_coef
         self.forward_velocity_excess_penalty_coef = forward_velocity_excess_penalty_coef
         self.forward_progress_termination_penalty = forward_progress_termination_penalty
@@ -439,13 +478,12 @@ class LYTWalkingReward(Reward):
         self.step_length_reward_coef = step_length_reward_coef
         self.step_length_sigma_m = step_length_sigma_m
         self.pelvis_id = env.model.body("pelvis").id
-        self.foot_body_ids = np.asarray([env.model.body(f"{part}_{side}").id
-                                         for side in ("r", "l") for part in ("foot", "toe")])
         self.foot_geom_ids = np.array([env.model.geom(name).id for name in FOOT_GEOM_NAMES])
-        if env.terrain_types == ["complex"]:
+        if env.reference_config.get("recorded_commands", False):
             # The standing foot and toe frames are tilted relative to the ground.
             standing = mujoco.MjData(env.model)
-            mujoco.mj_kinematics(env.model, standing)
+            standing.qpos[:] = env.model.key("feet_down").qpos
+            mujoco.mj_fwdPosition(env.model, standing)
             sole_points = []
             for geom in self.foot_geom_ids:
                 vertices = mesh_vertices(env.model, geom)
@@ -457,64 +495,119 @@ class LYTWalkingReward(Reward):
         self.force_limits = np.maximum(np.abs(env.model.actuator_forcerange).max(axis=1), 1.0)
 
     def init_state(self, env, key, model, data, backend):
+        zero = backend.asarray(0, dtype=int)
         return WalkingRewardState(backend.array(data.geom_xpos[self.foot_geom_ids]),
                                   backend.zeros(model.nu), backend.zeros(2),
-                                  backend.zeros(2), backend.full(2, 100.0))
+                                  backend.zeros(2), backend.full(2, 100.0), backend.asarray(0.0),
+                                  zero, backend.zeros((2, 2)), backend.ones(2, dtype=bool), zero, zero)
 
     def reset(self, env, model, data, carry, backend):
         return data, carry.replace(reward_state=self.init_state(env, carry.key, model, data, backend))
 
-    def uphill_heel_cost(self, course, data, speed, contact, force_ratio, backend):
+    def sole_positions(self, data):
         rotations = data.geom_xmat[self.foot_geom_ids].reshape(-1, 3, 3)
-        sole = data.geom_xpos[self.foot_geom_ids] + (rotations @ self.sole_points[..., None])[..., 0]
-        height, face = course.surface(sole[:, :2], backend)
+        return data.geom_xpos[self.foot_geom_ids] + (rotations @ self.sole_points[..., None])[..., 0]
+
+    def uphill_heel_cost(self, env, data, speed, contact, force_ratio, backend):
+        sole = self.sole_positions(data)
+        height, face = env.course.surface(sole[:, :2], backend)
         # Per foot: rear sole and toe must lie on the same exposed uphill face.
         uphill = (face[::2] >= 0) & (face[::2] == face[1::2]) & (height[1::2] - height[::2] > 0.002)
         heel_gap = backend.maximum((sole[::2, 2] - height[::2] - 0.01) / 0.01, 0.0)
-        foot_offset = data.xpos[self.foot_body_ids[::2]] - data.xpos[self.pelvis_id]
+        foot_offset = data.xpos[env.foot_body_ids] - data.xpos[self.pelvis_id]
         foot_x = foot_offset @ data.xmat[self.pelvis_id].reshape(3, 3)[:, 0]
         load = backend.clip(force_ratio * backend.maximum(contact[::2], contact[1::2]), 0, 1)
         midstance = backend.maximum(1 - (foot_x / 0.05)**2, 0.0)
         return backend.sum(backend.where((speed > 0) & uphill, load * midstance * heel_gap, 0.0))
 
     def __call__(self, state, action, next_state, absorbing, info, env, model, data, carry, backend):
+        if not env.reference_config.get("recorded_commands", False):
+            carry = self.advance(env, data, carry, backend, action)
+        return carry.reward_state.value, carry
+
+    def _gait_reward(self, env, data, carry, world, contact, stride, failed, backend):
         command = carry.observation_states.sensors
         previous = carry.reward_state
-        rotation = data.xmat[self.pelvis_id].reshape((3, 3))
+        speed = command.reward_speed
+        minimum = env.walking_commands["walking_speed_range"][0]
+        # Integrate foot motion only while accelerating from rest, including a restart.
+        launching = (speed > 0) & (speed < minimum) & (command.target_speed > speed)
+        ticks = backend.where(launching, previous.launch_ticks + 1, 0)
+        travel = backend.where(launching, previous.launch_travel + (world - previous.foot_world)[::2, :2], 0.0)
+        feet = backend.maximum(contact[::2], contact[1::2]) > 0
+        direction = walking_command_velocity(1.0, command.reward_heading, backend)
+        air = backend.minimum(previous.air_time, backend.maximum(ticks - 1, 0) * env.dt)
+        planted, landed = first_landing(previous.planted, feet, air, travel, direction, minimum, backend)
+        landed &= ~failed
+        state = previous.replace(launch_ticks=ticks, launch_travel=travel,
+                                 planted=backend.where(launching, planted, feet),
+                                 start_attempts=previous.start_attempts + (ticks == 1),
+                                 first_steps=previous.first_steps + landed)
+
+        history = carry.observation_states.amp_features.history
+        load = backend.abs(normalized_ground_forces(env, data, carry, backend)[:, 2])
+        support = feet * backend.clip(load, 0, 1)
+        # A missed contact invalidates the first-step metric, not the remaining demonstration.
+        starting = launching & (ticks < len(env.gait.start))
+        first, lateral = env.gait.start_score(ticks, history[-1], travel, direction, support, backend)
+        cycle = env.gait.cycle_score(history, speed, minimum, stride, env.dt, backend)
+        score = backend.where(starting, first, cycle)
+        return state, starting, landed, backend.where(starting, lateral, 0.0), score
+
+    def advance(self, env, data, carry, backend, action=None):
+        command = carry.observation_states.sensors
+        previous = carry.reward_state
+        speed, heading = command.reward_speed, command.reward_heading
+        rotation = data.xmat[self.pelvis_id].reshape(3, 3)
+        angular = rotation @ data.qvel[3:6]
         world = data.geom_xpos[self.foot_geom_ids]
-        pairs, distances, _ = contact_geometry(env, data, backend)
-        bodies = backend.asarray(model.geom_bodyid)[backend.maximum(pairs, 0)]
-        feet = backend.any(bodies[:, :, None] == backend.asarray(self.foot_body_ids), axis=1)
-        terrain = backend.any(pairs[:, :, None] == backend.asarray(env.ground_geom_ids), axis=(1, 2))
-        active = terrain & backend.all(pairs >= 0, axis=1) & (distances <= 0)
-        contact = backend.any(feet & active[:, None], axis=0).astype(float)
-        preferred = (backend.interp(command.reward_speed, backend.asarray(env.step_target_speeds),
-                                    backend.asarray(env.step_target_lengths))
-                     if self.step_length_reward_coef > 0 else None)
-        clipped_action = (carry.control_func_state.applied
-                          if env.reference_config.get("recorded_commands", False)
-                          else backend.clip(action, -1, 1))
-        effort = backend.mean(data.qfrc_actuator[6:]**2)
-        if env.reference_config.get("recorded_commands", False):
-            # Express tendon force as a normalized effort in the existing torque scale.
-            effort = 10000*backend.mean((data.actuator_force/backend.asarray(self.force_limits))**2)
+        ratio = foot_force_ratio(env, data, carry, backend)
         valid = (backend.all(backend.isfinite(data.qpos)) & backend.all(backend.isfinite(data.qvel))
                  & backend.all(backend.isfinite(data.ctrl)))
-        force_ratio = foot_force_ratio(env, data, carry, backend)
-        heel_cost = (self.uphill_heel_cost(env.course, data, command.reward_speed, contact, force_ratio, backend)
+        fallen = env._terminal_state_handler.health_failed(env, data, backend, carry)
+        preferred = motion_score = None
+        starting, landed, lateral, drift = False, False, 0.0, 0.0
+        minimum = STANDING_TRANSITION_SPEED
+        if env.reference_config.get("recorded_commands", False):
+            minimum = env.walking_commands["walking_speed_range"][0]
+            stride = env.gait.stride_scale(speed, backend)
+            preferred = env.gait.preferred * stride
+            regions = sole_regions(env, data, backend)
+            contact = backend.stack((backend.maximum(regions[0], regions[1]), regions[2]), axis=-1).ravel()
+            applied = carry.control_func_state.applied
+            effort = 10000*backend.mean((data.actuator_force/backend.asarray(self.force_limits))**2)
+            failed = fallen | command.stalled | ~valid
+            if env.course is not None:
+                failed |= env.course.outside(data.qpos[:2], backend)
+            previous, starting, landed, lateral, motion_score = self._gait_reward(
+                env, data, carry, world, contact, stride, failed, backend)
+            drift = backend.linalg.norm(data.qpos[:2] - command.standing_position)
+        else:
+            pairs, distance, _ = contact_geometry(env, data, backend)
+            touching = backend.any(pairs[:, :, None] == backend.asarray(self.foot_geom_ids), axis=1)
+            contact = backend.any(touching & (distance <= 0)[:, None], axis=0).astype(float)
+            applied = backend.clip(action, -1, 1)
+            effort = backend.mean(data.qfrc_actuator[6:]**2)
+        heel_cost = (self.uphill_heel_cost(env, data, speed, contact, ratio, backend)
                      if env.course is not None else 0.0)
         reward, state = task_reward(
-            self, backend, dt=env.dt, target=command.reward_speed, heading=command.reward_heading,
+            self, backend, dt=env.dt, target=speed, heading=heading,
             yaw_rate=command.reward_yaw_rate, max_turn_speed=env.walking_commands["max_turn_speed"],
             max_yaw_rate=env.walking_commands["max_yaw_rate"], pelvis_yaw=yaw(data.qpos[3:7], backend),
-            upright=rotation[2, 2], velocity_xy=data.qvel[:2], angular_z=(rotation @ data.qvel[3:6])[2],
-            world=world, contact=contact, applied=clipped_action, effort=effort,
-            impact=foot_impact_penalty(force_ratio, backend), uphill_heel_cost=heel_cost,
-            stalled=command.stalled, fallen=env._terminal_state_handler.health_failed(env, data, backend, carry),
+            upright=rotation[2, 2], velocity_xy=data.qvel[:2], angular_z=angular[2],
+            world=world, contact=contact, applied=applied, effort=effort,
+            walking_min=minimum, launching=previous.launch_ticks > 0, starting=starting, first_landing=landed,
+            route=None if env.manual_commands else command.route,
+            lateral=lateral, motion_score=motion_score, drift=drift,
+            impact=foot_impact_penalty(ratio, backend), uphill_heel_cost=heel_cost,
+            stalled=command.stalled, fallen=fallen,
             valid=valid, preferred=preferred, distal=self.distal_actions,
             previous=(previous.foot_world, previous.previous_action, previous.air_time,
                       previous.landing_lead, previous.landing_age))
-        return reward, carry.replace(reward_state=WalkingRewardState(*state))
+        world, applied, air, lead, age = state
+        return carry.replace(reward_state=previous.replace(
+            foot_world=world, previous_action=applied, air_time=air, landing_lead=lead, landing_age=age,
+            value=reward))
 
 
 class LYTWalkingTerminal(LYTTerminal):
@@ -532,7 +625,7 @@ class LYTWalkingTerminal(LYTTerminal):
         state = carry.observation_states.sensors
         done = super().check(env, data, carry, backend) | state.stalled
         if env.course is not None:
-            done |= env.course.outside(data.qpos[:2], backend) | state.route.complete
+            done |= env.course.outside(data.qpos[:2], backend)
         return done
 
 

@@ -13,8 +13,9 @@ from loco_mujoco.core.utils.env import Box
 
 class LocoMjxWrapper:
 
-    def __init__(self, env):
+    def __init__(self, env, *, autoreset=True):
         self.env = env
+        self.autoreset = autoreset
 
     def __getattr__(self, name):
         """
@@ -27,7 +28,7 @@ class LocoMjxWrapper:
         return state.observation, state
 
     def step(self, state, action):
-        next_state = self.env.mjx_step(state, action)
+        next_state = self.env.mjx_step(state, action, autoreset=self.autoreset)
         # The next action must observe the same (possibly reset) physics state.
         # Terminal observations remain available separately for bootstrapping.
         return (next_state.observation, next_state.reward, next_state.absorbing, next_state.done,
@@ -208,8 +209,8 @@ class VecEnv(BaseWrapper):
 
     def __init__(self, env):
         super().__init__(env)
-        self.reset = jax.vmap(self.env.reset, in_axes=(0,))
-        self.step = jax.vmap(self.env.step, in_axes=(0, 0))
+        self.reset = jax.vmap(self.env.reset, in_axes=(0,), axis_name="env")
+        self.step = jax.vmap(self.env.step, in_axes=(0, 0), axis_name="env")
 
 
 @struct.dataclass

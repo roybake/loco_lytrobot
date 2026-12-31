@@ -1,9 +1,0 @@
-algorithm: amp
-environment:
-  task: amp
-  collision: mesh
-  reference:
-    path: robot/reference_data/prepared/walking_cycle.npz
-    clip_to_joint_limits: false
-  terrain:
-    types: [rough]

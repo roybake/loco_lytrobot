@@ -1,6 +1,5 @@
-"""Evaluate trained terrain policies and automatically record MP4 videos."""
+"""Evaluate trained terrain policies in MuJoCo."""
 import argparse
-from contextlib import nullcontext
 import hashlib
 import itertools
 import json
@@ -22,8 +21,10 @@ from omegaconf import OmegaConf
 
 from .env import LYTRobot
 from .checkpoints import checkpoint_run_directory, load_checkpoint, resolve_checkpoint, timed_directory
+from .command_config import set_checkpoint_timing
 from .preview import KeyboardPolicyViewer, PolicyViewer
 from .components import motion_tracking_errors
+from .tracking import terrain_summary
 
 
 def load_evaluation_policy(checkpoint, num_robots=1):
@@ -83,10 +84,10 @@ class EvaluationEpisode:
         self.env, self.apply, self.robot_index = env, apply, robot_index
         self.seed, self.limit = seed, limit
         self.video_path = video_path
-        with viewer.lock() if viewer is not None else nullcontext():
-            self.obs = env.reset(jax.random.PRNGKey(seed))
-            if isinstance(viewer, KeyboardPolicyViewer):
-                self.obs = env.set_walking_command(0.0, 0.0)
+        self.obs = env.reset(jax.random.PRNGKey(seed))
+        if isinstance(viewer, KeyboardPolicyViewer):
+            self.command = (0.0, 0.0)
+            self.obs = env.set_walking_command(*self.command)
         if hasattr(apply, "reset"):
             apply.reset(robot_index)
         self.initial = env._data.qpos[:3].copy()
@@ -95,19 +96,32 @@ class EvaluationEpisode:
         self.motion_failed = self.route_failed = False
         self.up_complete = self.down_complete = False
         self.root_error, self.joint_error, self.foot_error = [], [], []
+        self.step_errors = {"step_length": 0.0, "step_symmetry": 0.0}
+        self.step_counts = dict.fromkeys(self.step_errors, 0)
 
     @property
     def finished(self):
         return self.done or self.steps_done >= self.limit
 
-    def step(self):
+    def step(self, command=None):
         env = self.env
+        if command is not None:
+            if env.course is not None and env._data.time < env.walking_commands["initial_stand_time"]:
+                command = (0.0, 0.0)
+            # Heading commands advance in the environment between key changes.
+            if "turn_angle_range" not in env.walking_commands or command != self.command:
+                self.obs = env.set_walking_command(*command)
+                self.command = command
         action = np.asarray(self.apply(self.obs, self.robot_index))
         # PolicyViewer renders its own MjData snapshot, so physics does not
         # need to wait for the window's render lock on every control step.
-        self.obs, reward, self.absorbing, self.done, _ = env.step(action)
+        self.obs, reward, self.absorbing, self.done, info = env.step(action)
         self.steps_done += 1
         self.episode_return += float(reward)
+        if env.course is not None and not env.manual_commands:
+            for key in self.step_errors:
+                self.step_errors[key] += float(info[f"{key}_error"])
+                self.step_counts[key] += int(info[f"{key}_active"])
         if env.task == "deepmimic":
             ref = env.th.get_current_traj_data(env._additional_carry, np)
             self.root_error.append(float(np.linalg.norm(env._data.qpos[:3]-ref.qpos[:3])))
@@ -125,13 +139,25 @@ class EvaluationEpisode:
     def result(self, stop_reason=None):
         env = self.env
         final = env._data.qpos[:3].copy()
+        distance = float(final[0]-self.initial[0])
+        route_metrics = {}
         if env.task == "deepmimic":
             target = np.asarray(env.th.traj.data.qpos[-1, :3])
             success = bool(not self.absorbing and not self.motion_failed and np.linalg.norm(final-target) < 0.35
                            and env._additional_carry.traj_state.subtraj_step_no >= env.th.len_trajectory(0)-2)
         elif env.course is not None and not env.manual_commands:
-            route = env._additional_carry.observation_states.sensors.route
-            success = bool(route.complete)
+            carry = env._additional_carry
+            route = carry.observation_states.sensors.route
+            distance = float(route.distance_m)
+            route_metrics = {"goals_reached": int(route.index), "route_complete": bool(route.complete),
+                             "route_fraction": float(route.fraction),
+                             "route_progress_m": float(route.progress_m),
+                             "start_attempts": int(carry.reward_state.start_attempts),
+                             "first_steps": int(carry.reward_state.first_steps)}
+            for key, count in self.step_counts.items():
+                route_metrics[f"{key}_count"] = count
+                route_metrics[f"mean_{key}_error"] = self.step_errors[key] / count if count else None
+            success = bool(self.done and not self.absorbing and route.index > 0)
         elif env.walking_commands is not None:
             # Commanded routes include turns and stationary holds, so a fixed
             # world-X displacement cannot define a successful full episode.
@@ -147,7 +173,7 @@ class EvaluationEpisode:
             termination_reason = stop_reason
         elif outside:
             termination_reason = "terrain_boundary"
-        elif env.course is not None and not env.manual_commands and success:
+        elif route_metrics.get("route_complete"):
             termination_reason = "route_complete"
         elif self.absorbing:
             termination_reason = ("insufficient_progress" if env.walking_commands is not None
@@ -156,14 +182,13 @@ class EvaluationEpisode:
         elif env.task == "deepmimic" and env._additional_carry.traj_state.subtraj_step_no >= env.th.len_trajectory(0)-1:
             termination_reason = "reference_complete"
         else:
-            termination_reason = "horizon" if self.done else "step_limit"
+            termination_reason = "horizon" if self.done or self.steps_done >= env.info.horizon else "step_limit"
         return {"robot_id": self.robot_index+1, "episode": self.seed+1,
                 "steps": self.steps_done, "return": self.episode_return, "fell": fell,
                 "termination_reason": termination_reason,
                 "tracking_failed": self.route_failed,
                 "route_failed": self.route_failed, "motion_failed": self.motion_failed,
-                "distance_m": float(final[0]-self.initial[0]), "success": bool(success),
-                **({"goals_reached": int(route.index)} if env.course is not None and not env.manual_commands else {}),
+                "distance_m": distance, "success": bool(success), **route_metrics,
                 "interrupted": stop_reason is not None,
                 "video": str(self.video_path) if self.video_path is not None else None,
                 "stairs_up_completed": self.up_complete if env.task == "deepmimic" else None,
@@ -194,7 +219,7 @@ def run_episodes(envs, apply, start_seed, episodes, limit, video=None, viewer=No
             active[index] = new_episode(index)
         if video is not None:
             video.capture()
-        playback_start = next_render = time.monotonic()
+        playback_start = time.monotonic()
         ticks = 0
         while any(episode is not None for episode in active):
             command = (viewer.update_commands()
@@ -204,19 +229,13 @@ def run_episodes(envs, apply, start_seed, episodes, limit, video=None, viewer=No
                 break
             for episode in active:
                 if episode is not None:
-                    if command is not None:
-                        episode.obs = episode.env.set_walking_command(*command)
-                    episode.step()
+                    episode.step(command)
             if video is not None:
                 video.capture(envs[0].dt)
             ticks += 1
-            now = time.monotonic()
-            if viewer is not None and (
-                    now >= next_render or all(episode is None or episode.finished for episode in active)):
-                if not viewer.sync():
-                    stop_reason = "window_closed"
-                    break
-                next_render = time.monotonic()+1/60
+            if viewer is not None and not viewer.sync():
+                stop_reason = "window_closed"
+                break
             for index, episode in enumerate(active):
                 if episode is not None and episode.finished:
                     paused_at = time.monotonic()
@@ -228,9 +247,7 @@ def run_episodes(envs, apply, start_seed, episodes, limit, video=None, viewer=No
                         active[index] = new_episode(index)
                     # Report writes and resets are outside simulated time;
                     # resume the clock after they finish.
-                    paused_for = time.monotonic()-paused_at
-                    playback_start += paused_for
-                    next_render += paused_for
+                    playback_start += time.monotonic()-paused_at
             if viewer is not None and any(episode is not None for episode in active):
                 remaining = playback_start+ticks*envs[0].dt-time.monotonic()
                 if remaining > 0:
@@ -248,6 +265,21 @@ def run_episodes(envs, apply, start_seed, episodes, limit, video=None, viewer=No
 def update_report(report, kind, results):
     report["terrains"][kind] = {
         "success_rate": float(np.mean([r["success"] for r in results])), "episodes": results}
+    if results and "route_fraction" in results[0]:
+        attempts = sum(r["start_attempts"] for r in results)
+        summary = report["terrains"][kind]
+        summary.update(
+            start_attempts=attempts,
+            first_step_rate=sum(r["first_steps"] for r in results) / attempts if attempts else None,
+            mean_goals_reached=float(np.mean([r["goals_reached"] for r in results])),
+            mean_route_fraction=float(np.mean([r["route_fraction"] for r in results])),
+            mean_route_distance_m=float(np.mean([r["distance_m"] for r in results])),
+            mean_route_progress_m=float(np.mean([r["route_progress_m"] for r in results])))
+        for key in ("step_length", "step_symmetry"):
+            count = sum(r[f"{key}_count"] for r in results)
+            total = sum(r[f"mean_{key}_error"] * r[f"{key}_count"] for r in results if r[f"{key}_count"])
+            summary[f"{key}_count"] = count
+            summary[f"mean_{key}_error"] = total / count if count else None
     if kind == "stairs":
         for direction in ("up", "down"):
             report["terrains"][f"stairs_{direction}"] = {"completion_rate":
@@ -270,6 +302,7 @@ def record_best_video(checkpoint, output, episodes=5, training_step=None):
     checkpoint, output = Path(checkpoint).resolve(), Path(output).resolve()
     config, apply, saved_contract = load_evaluation_policy(checkpoint)
     env_config = OmegaConf.to_container(config.environment, resolve=True)
+    set_checkpoint_timing(env_config)
     env_config["fixed_start"] = config.environment.get("reward_type") not in (
         "LYTWalkingReward", "LYTReferenceWalkingReward")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -319,8 +352,31 @@ def record_best_video(checkpoint, output, episodes=5, training_step=None):
     return report
 
 
+def evaluation_contract_matches(saved, current):
+    if saved == current:
+        return True
+    if not saved or not current.get("walking_commands") or current["control_mode"] != "standing_length_offset":
+        return False
+
+    # The actor outputs normalized offsets. Only the rear knee tendons changed routing.
+    offsets = current["action_offset_m"].copy()
+    shorten, extend = (row.copy() for row in current["action_scale_m"])
+    saved_offsets = saved.get("action_offset_m", [])
+    if len(saved_offsets) != len(offsets):
+        return False
+    for i, name in enumerate(current["actuator_names"]):
+        if name in ("knee_rb", "knee_lb"):
+            low, high = current["control_ranges"][i]
+            if not low <= saved_offsets[i] <= high:
+                return False
+            offsets[i] = saved_offsets[i]
+            shorten[i] = offsets[i] - low
+            extend[i] = high - offsets[i]
+    return saved == {**current, "action_offset_m": offsets, "action_scale_m": [shorten, extend]}
+
+
 def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False, terrain=None,
-             record=True, output=None, checkpoint_kind="best", video_fps=60, until_closed=False,
+             record=False, output=None, checkpoint_kind="best", video_fps=60, until_closed=False,
              num_robots=1, keyboard=False):
     if episodes < 1:
         raise ValueError("episodes must be positive")
@@ -371,10 +427,12 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
     if record:
         print(f"[录屏] 整次仿真保存为一个视频：{video_path}", flush=True)
     if until_closed:
-        print("[测试] 持续循环，关闭 MuJoCo 窗口后停止并保存视频、报告", flush=True)
+        print("[测试] 持续循环，关闭 MuJoCo 窗口后停止并保存报告", flush=True)
     if keyboard:
-        print("[键盘] 按住 ↑/↓ 连续调速；↓ 到最低 0.6 m/s 后继续按住停车；"
-              "↑↓ 同时按住保持速度直行；←/→ 起步转向；松开全部方向键后减速站立，Esc 退出", flush=True)
+        if "turn_angle_range" in config.environment.walking_commands:
+            print("[键盘] ↑ 直行，←/→ 转向，Shift 配合转向 90°，+/- 调速，↓ 或空格停车，Esc 退出", flush=True)
+        else:
+            print("[键盘] ↑/↓ 调速，←/→ 转向，松开方向键停车，Esc 退出", flush=True)
     environments, results = {}, {kind: [] for kind in terrains}
     viewer, active_kind, stop_reason = None, None, None
     video = None
@@ -387,11 +445,12 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                     break
                 if kind not in environments:
                     env_config = OmegaConf.to_container(config.environment, resolve=True)
-                    env_config["fixed_start"] = kind != "complex" or keyboard
+                    set_checkpoint_timing(env_config)
+                    env_config["fixed_start"] = True
                     if keyboard:
                         env_config["target_speed"] = 0.0
+                    env_config.setdefault("randomization", {})["enabled"] = randomized
                     if not randomized:
-                        env_config.setdefault("randomization", {})["enabled"] = False
                         env_config["sensors"].update(imu_noise_std=0, length_noise_std=0, imu_bias=0,
                             length_bias=0, delay_max_steps=0, normalized_noise_std=0)
                         if not commanded_walking:
@@ -421,7 +480,7 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                         if walking_contract and "turn_speed_limit" not in walking_contract:
                             # The current command driver only narrows the saved command range.
                             current_contract["walking_commands"].pop("turn_speed_limit")
-                        if saved_contract != current_contract:
+                        if not evaluation_contract_matches(saved_contract, current_contract):
                             raise ValueError("Checkpoint robot/observation/action contract differs from the current model; "
                                              "evaluate a model trained with the current robot")
                 envs = environments[kind]
@@ -432,11 +491,10 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                     active_kind = kind
                 if record:
                     from .video import EvaluationVideo
-                    with viewer.lock() if viewer is not None else nullcontext():
-                        if video is None:
-                            video = EvaluationVideo(envs, video_path, fps=video_fps)
-                        else:
-                            video.set_environments(envs)
+                    if video is None:
+                        video = EvaluationVideo(envs, video_path, fps=video_fps)
+                    else:
+                        video.set_environments(envs)
                 limit = steps if steps is not None else (
                     int(envs[0].th.len_trajectory(0))+10 if task == "deepmimic" else int(envs[0].info.horizon))
                 for result, stop_reason in run_episodes(
@@ -444,6 +502,12 @@ def evaluate(checkpoint, episodes=3, steps=None, render=False, randomized=False,
                     results[kind].append(result)
                     update_report(report, kind, results[kind])
                     save_report(report, report_path)
+                    if "route_fraction" in result:
+                        print(f"[回合] {kind} 机器人 {result['robot_id']} #{result['episode']} | "
+                              f"{result['termination_reason']} | 到达 {result['goals_reached']} 个目标 | "
+                              f"行进 {result['distance_m']:.3f}m | 净推进 {result['route_progress_m']:.3f}m", flush=True)
+                        print(f"[地形累计] {terrain_summary(report['terrains'][kind])}", flush=True)
+                        continue
                     print(f"[回合] {kind} 机器人 {result['robot_id']} #{result['episode']}；{result['steps']} 步；"
                           f"回报 {result['return']:.3f}；前进 {result['distance_m']:.3f}m；"
                           f"结束原因 {result['termination_reason']}；成功 {result['success']}；"
@@ -491,11 +555,11 @@ def main():
     display.add_argument("--render", action="store_true", help="Open MuJoCo (the default)")
     display.add_argument("--headless", action="store_true", help="Run a fixed number of episodes without a window")
     parser.add_argument("--keyboard", action="store_true", help="Control a commanded walking policy with the arrow keys")
-    parser.add_argument("--randomized", action="store_true")
+    parser.add_argument("--randomized", action="store_true", help="Enable domain randomization during evaluation")
     parser.add_argument("--terrain", choices=("flat", "slope_up", "slope_down", "rough", "complex", "stairs"))
-    parser.add_argument("--output", help="Optional report JSON path; videos are saved inside the selected run")
+    parser.add_argument("--output", help="Optional report JSON path")
     parser.add_argument("--checkpoint-kind", choices=("best", "latest"), default="best")
-    parser.add_argument("--no-video", action="store_true", help="Skip video recording for metric-only evaluation")
+    parser.add_argument("--video", action="store_true", help="Record the evaluation as an MP4")
     parser.add_argument("--video-fps", type=int, default=60)
     parser.add_argument("--best-video-output", help="Select one complete 1080p episode without a fall for training")
     parser.add_argument("--training-step", type=int, help="Freeze the randomization schedule at this step for the training video")
@@ -504,7 +568,7 @@ def main():
         record_best_video(args.checkpoint, args.best_video_output, args.episodes, args.training_step)
         return
     result = evaluate(args.checkpoint, args.episodes, args.steps, not args.headless, args.randomized, args.terrain,
-                      record=not args.no_video, output=args.output, checkpoint_kind=args.checkpoint_kind,
+                      record=args.video, output=args.output, checkpoint_kind=args.checkpoint_kind,
                       video_fps=args.video_fps, until_closed=not args.headless, num_robots=args.num_robots,
                       keyboard=args.keyboard)
     print(json.dumps({name: {k: v for k, v in entry.items() if k != "episodes"}

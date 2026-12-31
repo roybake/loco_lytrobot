@@ -23,6 +23,8 @@ class TrainingProgress:
         self.first_update = self.completed_updates = 0
         self.stop = threading.Event()
         self.recent = deque(maxlen=average_window)
+        self.update_times = deque(maxlen=average_window)
+        self.steps_per_second = None
 
     @property
     def completed_timesteps(self):
@@ -49,6 +51,7 @@ class TrainingProgress:
         temporary.write_text(json.dumps({"phase": self.phase,
             "completed_timesteps": self.completed_timesteps,
             "total_timesteps": self.total_timesteps,
+            "steps_per_second": self.steps_per_second,
             "elapsed_seconds": time.monotonic()-self.started}, ensure_ascii=False, indent=2) + "\n")
         temporary.replace(path)
 
@@ -70,19 +73,26 @@ class TrainingProgress:
     def on_update(self, local_update, metrics):
         update = self.first_update+int(local_update)
         self.completed_updates = update
-        elapsed = time.monotonic()-self.started
+        now = time.monotonic()
+        elapsed = now-self.started
+        # Do not charge compilation, checkpointing or graph capture to a PPO update.
+        if int(local_update) > 1:
+            self.update_times.append(now - self.last_update_time)
+            self.steps_per_second = round(self.batch * len(self.update_times) / sum(self.update_times))
+        self.last_update_time = now
         self.tracker.log_updates(metrics, update-1, self.batch, elapsed)
         self._save_status()
         reward = float(np.asarray(metrics.mean_episode_return))
+        length = float(np.asarray(metrics.mean_episode_length))
         count = float(np.asarray(getattr(metrics, "completed_episodes", 1)))
-        if np.isfinite(reward) and count > 0:
-            self.recent.append((reward*count, count))
-        else:
-            self.recent.append((0.0, 0.0))
+        valid = count > 0 and np.isfinite(reward) and np.isfinite(length)
+        self.recent.append((reward*count, length*count, count) if valid else (0.0, 0.0, 0))
         if int(local_update) == 1 or update % self.interval == 0 or int(local_update) == self.chunk:
-            total = sum(row[1] for row in self.recent)
-            average = sum(row[0] for row in self.recent)/total if total else None
-            reward_text = f"{average:.3f}" if average is not None else "等待完整回合"
+            total_reward, total_length, total = np.sum(self.recent, axis=0)
+            reward_text = f"{total_reward/total:.3f}" if total else "等待完整回合"
+            length_text = f"{total_length/total:.1f}" if total else "等待完整回合"
+            speed = f" | {self.steps_per_second:,} 步/s" if self.steps_per_second else ""
             print(f"[训练] {self.task_name} {update/self.total_updates:.1%} | 轮次 {update:,}/{self.total_updates:,} | "
                   f"环境步数 {self.completed_timesteps:,}/{self.total_timesteps:,} | "
-                  f"平均回报 {reward_text}（最近 {len(self.recent)} 轮） | 耗时 {elapsed:.1f}s", flush=True)
+                  f"平均回合步数 {length_text} | 平均回报 {reward_text}（最近 {len(self.recent)} 轮） | "
+                  f"耗时 {elapsed:.1f}s{speed}", flush=True)

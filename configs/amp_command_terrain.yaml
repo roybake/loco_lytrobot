@@ -1,25 +1,16 @@
 extends: amp_command.yaml
 run_task: amp_command_terrain
 environment:
-  horizon: 18000
   randomization:
-    enabled: true
-    start_steps: 100000000
-    ramp_steps: 120000000
-    mass_range: [0.85, 1.15]
-    friction_range: [1.0, 1.0]
-    damping_range: [0.9, 1.1]
-    strength_range: [1.0, 1.0]
-    payload_mass_range: [0.0, 3.0]
-    ground_friction_range: [0.55, 1.40]
-    gravity_range: [9.75, 9.85]
-    tendon_length_scale_range: [0.95, 1.05]
-    action_noise_std: 0.01
-    action_delay_ms_range: [20, 150]
-    push_force_range: [0, 30]
-    push_interval_range: [25, 100]
-    push_duration_range: [2, 8]
+    start_steps: 500000000
+    ramp_steps: 1500000000
+  reward:
+    goal_arrival_reward_coef: 0.0
+  walking_commands:
+    launch_time: 3.0
   terrain:
     types: [complex]
     spawn_inset: 0.6
     goal_radius: 0.5
+    files:
+      complex: robot/terrains/scene_terrain.xml

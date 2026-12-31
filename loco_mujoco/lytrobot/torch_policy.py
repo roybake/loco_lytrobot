@@ -2,14 +2,12 @@
 import torch
 from torch import nn
 
-from .checkpoints import read_pt
-
 
 class SensorActor(nn.Module):
     def __init__(self, observation_dim, action_dim, hidden_layers, activation="tanh",
-                 residual_connections=False, **unused):
+                 residual_connections=False, layer_norm=False, **unused):
         super().__init__()
-        activations = {"tanh": nn.Tanh, "relu": nn.ReLU, "elu": nn.ELU, "sigmoid": nn.Sigmoid}
+        activations = {"gelu": nn.GELU, "tanh": nn.Tanh, "relu": nn.ReLU, "elu": nn.ELU, "sigmoid": nn.Sigmoid}
         if activation not in activations:
             raise ValueError(f"Unsupported actor activation: {activation}")
         self.activation = activations[activation]()
@@ -17,6 +15,7 @@ class SensorActor(nn.Module):
         self.register_buffer("variance", torch.ones(observation_dim))
         sizes = [observation_dim, *hidden_layers, action_dim]
         self.layers = nn.ModuleList(nn.Linear(a, b) for a, b in zip(sizes, sizes[1:]))
+        self.norms = nn.ModuleList(nn.LayerNorm(n) for n in hidden_layers) if layer_norm else None
         self.residual_connections = residual_connections
         if residual_connections:
             self.skips = nn.ModuleList(nn.Linear(a, b, bias=False) if a != b else nn.Identity()
@@ -28,6 +27,8 @@ class SensorActor(nn.Module):
             residual = x
             x = layer(x)
             if i+1 < len(self.layers):
+                if self.norms is not None:
+                    x = self.norms[i](x)
                 x = self.activation(x)
                 if self.residual_connections:
                     x = x+self.skips[i](residual)
@@ -52,6 +53,7 @@ class RecurrentSensorActor(nn.Module):
 
 
 def load_actor(path):
+    from .checkpoints import read_pt
     data = read_pt(path)
     actor_type = RecurrentSensorActor if data["actor_config"].get("recurrent", False) else SensorActor
     actor = actor_type(**data["actor_config"])

@@ -1,26 +1,28 @@
 algorithm: amp
 run_task: amp_command
-checkpoint_updates: 10
+checkpoint_interval: 4000  # control steps per environment
 
 environment:
   task: amp
+  timestep: 0.002
+  n_substeps: 5
   collision: mesh
   reward_type: LYTWalkingReward
-  target_speed: 1.0
+  target_speed: 0.9
   horizon: 3000
   rsi_probability: 0.5
   walking_commands:
     initial_stand_time: 1.0
-    walking_speed_range: [0.6, 1.0]
+    walking_speed_range: [0.6, 0.9]
     turn_angle_range: [-90.0, 90.0]
     resample_time: [4.0, 8.0]
     acceleration: 0.2
     max_yaw_rate: 0.6
-    max_turn_speed: 1.0
+    max_turn_speed: 0.9
     yaw_acceleration: 1.2
   sensors:
     history_steps: 19
-    speed_range: [0.0, 1.0]
+    speed_range: [0.0, 0.9]
     include_tendon_velocity: true
     tendon_velocity_scale: 1.0
     tendon_velocity_filter_alpha: 0.25
@@ -32,7 +34,7 @@ environment:
     normalized_noise_std: 0.02
   control:
     smoothing: 0.5
-    max_length_rate: 1.0
+    max_length_rate: 0.0917
     delay_max_steps: 0
   reference:
     recorded_commands: true
@@ -46,12 +48,24 @@ environment:
       - robot/reference_data/command_amp/B10_walk_turn_left_45.npz
       - robot/reference_data/command_amp/B12_walk_turn_right_90.npz
       - robot/reference_data/command_amp/B13_walk_turn_right_45.npz
-    #  - robot/reference_data/command_amp/walk_1p0_straight.npz
     clip_to_joint_limits: false
   randomization:
     enabled: true
-    sheath_mu_range: [0.05, 0.10]    # 每条腱绳与鞘管的摩擦系数范围（估计）
-    sheath_friction_limit_n: 10.0    # 单条肌腱全路径的实测摩擦力上限（N）
+    start_steps: 100000000
+    ramp_steps: 200000000
+    friction_range: [1.0, 1.0]
+    damping_range: [0.9, 1.1]
+    payload_mass_range: [0.0, 2.0]
+    ground_friction_range: [0.55, 1.40]
+    gravity_range: [9.75, 9.85]
+    tendon_length_scale_range: [0.95, 1.05]
+    sheath_mu_range: [0.05, 0.10]
+    sheath_friction_limit_n: 10.0
+    action_noise_std: 0.01
+    action_delay_ms_range: [20, 150]
+    push_force_range: [0, 20]
+    push_interval_range: [25, 100]
+    push_duration_range: [2, 8]
   terrain:
     types: [flat]
   terminal:
@@ -76,23 +90,27 @@ environment:
     action_rate_penalty_coef: 0.02
     distal_action_rate_penalty_coef: 0.0
     fall_penalty: 10.0
+
 experiment:
   num_envs: 1024
+  num_steps: 64
+  num_minibatches: 64
+  total_timesteps: 3000000000
+  update_epochs: 4
   hidden_layers: [512, 256, 128]
   residual_connections: false
   activation: elu
   discriminator_activation: leaky_relu
   lr: 0.0001
-  num_steps: 64
-  num_minibatches: 64
+  disc_lr: 0.0001
   gamma: 0.995
   gae_lambda: 0.95
   clip_eps: 0.2
   target_kl: 0.03
   init_std: 0.075
+  min_action_std: 0.05
   max_action_std: 0.15
   ent_coef: 0.001
-  total_timesteps: 3000000000
   reward_normalization: none
   task_reward_scale: 0.125
   vf_clip_eps: 0.0
